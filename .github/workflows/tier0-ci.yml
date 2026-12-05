@@ -1,0 +1,26 @@
+name: Tier 0 CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tier0-ci:
+    name: tier0-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run commit safety on tracked files
+        run: python3 bin/devkit commit-safety --repo . --tracked
+      - name: Run unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v

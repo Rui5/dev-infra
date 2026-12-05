@@ -1,0 +1,332 @@
+"""Pull-only GitOps deploy watcher: detached worktree verify, risk-tiered reload, and rollback."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+from typing import Any, Callable, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+from dev_infra.commit_safety import scan_git_range
+from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
+from dev_infra.fs import (
+    LockBusy,
+    atomic_private_json,
+    exclusive_lock,
+    is_lock_held,
+    private_directory,
+    read_private,
+    secure_service_log,
+    write_exec_wrapper,
+    write_launch_agent_plist,
+)
+from dev_infra.land_branch import run_verify
+from dev_infra.ops_notify import send_ops_notification
+from dev_infra.watchdog import is_quarantined, probe_health_url
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _in_quiet_window(start_hhmm: str, end_hhmm: str, tz_name: str, *, now: Optional[datetime] = None) -> bool:
+    current = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz_name))
+    cur_min = current.hour * 60 + current.minute
+    sh, sm = (int(x) for x in start_hhmm.split(":"))
+    eh, em = (int(x) for x in end_hhmm.split(":"))
+    s_min, e_min = sh * 60 + sm, eh * 60 + em
+    return (s_min <= cur_min < e_min) if s_min <= e_min else (cur_min >= s_min or cur_min < e_min)
+
+
+def deploy_paths(cfg: ProjectConfig) -> tuple[Path, Path, Path, Path]:
+    log_dir = cfg.paths.data_root / "logs/deploy"
+    return log_dir, log_dir / "state.json", log_dir / "status.json", log_dir / "deploy.lock"
+
+
+def read_status(cfg: ProjectConfig) -> dict[str, Any]:
+    _, _, status_path, _ = deploy_paths(cfg)
+    if not status_path.exists():
+        return {"project": cfg.project, "state": "never_run"}
+    try:
+        return json.loads(read_private(status_path))
+    except (OSError, ValueError):
+        return {"project": cfg.project, "state": "corrupt_status"}
+
+
+def _read_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {"blocked_shas": []}
+    try:
+        data = json.loads(read_private(state_path))
+        return data if isinstance(data, dict) else {"blocked_shas": []}
+    except (OSError, ValueError):
+        return {"blocked_shas": []}
+
+
+def classify_changed_paths(changed_files: Sequence[str], cfg: ProjectConfig) -> str:
+    """Classify a remote update into pull_only, pull_and_reload, or pull_only_manual_reload."""
+    if any(matches_any_path(p, cfg.ops.manual_reload_paths) for p in changed_files):
+        return "pull_only_manual_reload"
+    if any(matches_any_path(p, cfg.ops.app_reload_paths) for p in changed_files):
+        return "pull_and_reload"
+    return "pull_only"
+
+
+def _run_git(
+    cwd: Path,
+    args: Sequence[str],
+    *,
+    check: bool = True,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> subprocess.CompletedProcess:
+    return runner(["git", *args], cwd=cwd, check=check, capture_output=True, text=True)
+
+
+def run_poll(
+    repo: Path,
+    *,
+    dry_run: bool = False,
+    now: Optional[datetime] = None,
+    prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Poll remote branch, verify in detached worktree, fast-forward, and reload or rollback."""
+    cfg = load_project_config(repo)
+    log_dir, state_path, status_path, lock_path = deploy_paths(cfg)
+    private_directory(log_dir, repo_root=cfg.repo_root)
+
+    if is_quarantined(cfg):
+        status = {"project": cfg.project, "state": "quarantined", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    if _in_quiet_window(cfg.ops.backup_quiet_start, cfg.ops.backup_quiet_end, cfg.ops.timezone, now=now):
+        status = {"project": cfg.project, "state": "deferred", "reason": "backup_quiet_window", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    backup_lock = cfg.paths.data_root / cfg.ops.backup_lock_relpath
+    wd_lock = cfg.paths.data_root / "logs/watchdog/watchdog.lock"
+    if is_lock_held(backup_lock) or is_lock_held(wd_lock):
+        status = {"project": cfg.project, "state": "deferred", "reason": "peer_lock_held", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            branch = _run_git(cfg.repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], runner=runner).stdout.strip()
+            if branch != cfg.default_branch:
+                status = {"project": cfg.project, "state": "deferred", "reason": "repo_not_on_default_branch", "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            dirty = _run_git(cfg.repo_root, ["status", "--porcelain"], runner=runner).stdout.strip()
+            if dirty:
+                status = {"project": cfg.project, "state": "deferred", "reason": "repo_dirty", "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            _run_git(cfg.repo_root, ["fetch", cfg.ops.remote, cfg.default_branch], runner=runner)
+            local_sha = _run_git(cfg.repo_root, ["rev-parse", "HEAD"], runner=runner).stdout.strip()
+            remote_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+            remote_sha = _run_git(cfg.repo_root, ["rev-parse", remote_ref], runner=runner).stdout.strip()
+
+            if local_sha == remote_sha:
+                status = {"project": cfg.project, "state": "up_to_date", "sha": local_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            state = _read_state(state_path)
+            blocked = set(state.get("blocked_shas", []))
+            if remote_sha in blocked:
+                status = {"project": cfg.project, "state": "blocked_sha", "sha": remote_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            anc = _run_git(cfg.repo_root, ["merge-base", "--is-ancestor", local_sha, remote_sha], check=False, runner=runner)
+            if anc.returncode != 0:
+                status = {"project": cfg.project, "state": "non_fast_forward", "local_sha": local_sha, "remote_sha": remote_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            findings = scan_git_range(cfg.repo_root, f"{local_sha}..{remote_sha}", cfg=cfg)
+            if findings:
+                blocked.add(remote_sha)
+                state["blocked_shas"] = sorted(blocked)
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                status = {"project": cfg.project, "state": "commit_safety_blocked", "sha": remote_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                send_ops_notification("remote update failed commit safety and was blocked.", project=cfg.project, source="deploy", runner=runner)
+                return status
+
+            changed_out = _run_git(cfg.repo_root, ["diff", "--name-only", f"{local_sha}..{remote_sha}"], runner=runner).stdout
+            changed_files = [line.strip() for line in changed_out.splitlines() if line.strip()]
+            action = classify_changed_paths(changed_files, cfg)
+
+            if dry_run:
+                return {
+                    "project": cfg.project,
+                    "state": "dry_run",
+                    "local_sha": local_sha,
+                    "remote_sha": remote_sha,
+                    "action": action,
+                    "changed_files": changed_files,
+                }
+
+            # Detached worktree verification before touching main checkout.
+            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+            verify_wt = cfg.paths.worktree_root / f"deploy-verify-{secrets.token_hex(4)}"
+            try:
+                _run_git(cfg.repo_root, ["worktree", "add", "--detach", str(verify_wt), remote_sha], runner=runner)
+                ok, verify_msg = run_verify(verify_wt, cfg, tier="1", runner=runner)
+            finally:
+                if verify_wt.exists():
+                    _run_git(cfg.repo_root, ["worktree", "remove", "--force", str(verify_wt)], check=False, runner=runner)
+
+            if not ok:
+                blocked.add(remote_sha)
+                state["blocked_shas"] = sorted(blocked)
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                status = {
+                    "project": cfg.project,
+                    "state": "verify_failed",
+                    "sha": remote_sha,
+                    "detail": verify_msg,
+                    "ts": _now_iso(),
+                }
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                send_ops_notification("remote update failed verification and was not deployed.", project=cfg.project, source="deploy", runner=runner)
+                return status
+
+            _run_git(cfg.repo_root, ["merge", "--ff-only", remote_sha], runner=runner)
+
+            if action == "pull_only":
+                status = {"project": cfg.project, "state": "pulled", "action": action, "sha": remote_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            if action == "pull_only_manual_reload":
+                status = {"project": cfg.project, "state": "manual_reload_required", "action": action, "sha": remote_sha, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                send_ops_notification("updated main; manual service reload required.", project=cfg.project, source="deploy", runner=runner)
+                return status
+
+            # pull_and_reload
+            if cfg.ops.stop_command:
+                runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+            if cfg.ops.start_command:
+                start_proc = runner(
+                    list(cfg.ops.start_command),
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                )
+            else:
+                start_proc = subprocess.CompletedProcess([], 0, "", "")
+
+            health_ok = True
+            health_detail = "no_health_url"
+            if cfg.ops.health_url:
+                health_ok, health_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+
+            if start_proc.returncode == 0 and health_ok:
+                status = {
+                    "project": cfg.project,
+                    "state": "reloaded",
+                    "action": action,
+                    "sha": remote_sha,
+                    "health": health_detail,
+                    "ts": _now_iso(),
+                }
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            # Automatic rollback on reload/health failure.
+            if cfg.ops.stop_command:
+                runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+            _run_git(cfg.repo_root, ["reset", "--hard", local_sha], runner=runner)
+            if cfg.ops.start_command:
+                runner(list(cfg.ops.start_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+            blocked.add(remote_sha)
+            state["blocked_shas"] = sorted(blocked)
+            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+            status = {
+                "project": cfg.project,
+                "state": "rolled_back",
+                "failed_sha": remote_sha,
+                "restored_sha": local_sha,
+                "health": health_detail,
+                "ts": _now_iso(),
+            }
+            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            send_ops_notification("deploy failed health check and rolled back.", project=cfg.project, source="deploy", runner=runner)
+            return status
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def install_launch_agent(
+    repo: Path,
+    *,
+    devkit_bin: str,
+    agents_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Path:
+    cfg = load_project_config(repo)
+    label = f"{cfg.ops.launchd_prefix}.deploy"
+    base_home = Path(home) if home is not None else Path.home()
+    wrapper = write_exec_wrapper(
+        base_home / f".local/bin/{cfg.project}-deploy.sh",
+        [devkit_bin, "deploy-watcher", "run", "--repo", str(cfg.repo_root)],
+    )
+    log_dir, _, _, _ = deploy_paths(cfg)
+    stdout_log = secure_service_log(log_dir / "launchd.out.log", repo_root=cfg.repo_root)
+    stderr_log = secure_service_log(log_dir / "launchd.err.log", repo_root=cfg.repo_root)
+    plist = {
+        "Label": label,
+        "ProgramArguments": [str(wrapper)],
+        "StartInterval": cfg.ops.poll_interval_seconds,
+        "StandardOutPath": str(stdout_log),
+        "StandardErrorPath": str(stderr_log),
+        "RunAtLoad": True,
+    }
+    target_dir = Path(agents_dir) if agents_dir is not None else (base_home / "Library/LaunchAgents")
+    return write_launch_agent_plist(target_dir / f"{label}.plist", plist)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Pull-only GitOps deploy watcher.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "reset", "install"):
+        p = sub.add_parser(name)
+        p.add_argument("--repo", default=".")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo).resolve()
+    cfg = load_project_config(repo)
+    if args.cmd == "status":
+        print(json.dumps(read_status(cfg), indent=2))
+        return 0
+    if args.cmd == "reset":
+        _, state_path, _, _ = deploy_paths(cfg)
+        atomic_private_json(state_path, {"blocked_shas": []}, repo_root=cfg.repo_root)
+        print(json.dumps({"project": cfg.project, "reset": True}, indent=2))
+        return 0
+    if args.cmd == "install":
+        devkit_bin = str(Path(__file__).resolve().parents[2] / "bin/devkit")
+        plist = install_launch_agent(repo, devkit_bin=devkit_bin)
+        print(json.dumps({"installed_plist": str(plist)}, indent=2))
+        return 0
+    result = run_poll(repo, dry_run=args.dry_run)
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("state") not in ("verify_failed", "rolled_back", "commit_safety_blocked", "non_fast_forward") else 1

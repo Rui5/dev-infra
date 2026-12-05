@@ -1,0 +1,42 @@
+{
+  "devkit-low-risk-command-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../../bin/devkit hook command-guard",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "devkit-main-checkout-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../../bin/devkit hook main-checkout-guard",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "devkit-roadmap-sync-guard": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../../bin/devkit hook roadmap-sync",
+        "timeout": 10
+      }
+    ]
+  }
+}

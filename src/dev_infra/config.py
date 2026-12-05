@@ -1,0 +1,513 @@
+"""Declarative per-repository configuration loader for .dev-infra.json."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import subprocess
+from typing import Any, Optional, Sequence
+
+CONFIG_FILENAME = ".dev-infra.json"
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+class ConfigError(ValueError):
+    """Raised when .dev-infra.json is malformed or missing required fields."""
+
+
+@dataclass(frozen=True)
+class ProjectPaths:
+    worktree_root: Path
+    worker_checkout: Optional[Path]
+    live_checkout: Optional[Path]
+    data_root: Path
+
+
+@dataclass(frozen=True)
+class GuardConfig:
+    protect_main_checkout: bool = True
+    enable_command_guard: bool = True
+    use_global_plugin: bool = True
+    sensitive_path_segments: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".env")
+    extra_allowed_binaries: tuple[str, ...] = ()
+    extra_allowed_scripts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CommitSafetyConfig:
+    max_file_bytes: int = 512 * 1024
+    allowed_top_level_paths: Optional[tuple[str, ...]] = None
+    allowed_root_files: Optional[tuple[str, ...]] = None
+    allowed_binary_paths: tuple[str, ...] = ()
+    private_path_markers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VerifyConfig:
+    tier0: tuple[str, ...] = ("python3", "-m", "unittest", "discover", "-s", "tests")
+    tier1: Optional[tuple[str, ...]] = None
+    tier2: Optional[tuple[str, ...]] = None
+    eval_cmd: Optional[tuple[str, ...]] = None
+
+
+@dataclass(frozen=True)
+class RoadmapConfig:
+    path: str = "docs/ROADMAP.md"
+    marker_prefix: str = "dev-infra"
+    section_heading: str = "## Live GitHub Issue Tracker (Auto-Synced)"
+    transient_labels: tuple[str, ...] = ("auto:in-progress",)
+
+
+@dataclass(frozen=True)
+class AutofixConfig:
+    agy_project: Optional[str] = None
+    test_path_prefixes: tuple[str, ...] = ("tests/",)
+    behavioral_paths: tuple[str, ...] = ()
+    max_open_auto_prs: int = 2
+    max_issues_per_run: int = 1
+    max_non_test_loc: int = 400
+    max_fix_retries: int = 1
+    max_consecutive_failures: int = 3
+    phase_timeouts_seconds: dict[str, int] = field(
+        default_factory=lambda: {"red": 600, "green": 900, "review": 300, "design": 450}
+    )
+    phase_models: dict[str, Optional[str]] = field(
+        default_factory=lambda: {"red": None, "green": None, "review": None, "design": None}
+    )
+    phase_efforts: dict[str, Optional[str]] = field(
+        default_factory=lambda: {"red": None, "green": None, "review": None, "design": None}
+    )
+    timezone: str = "America/Los_Angeles"
+    schedule_times: tuple[str, ...] = ("04:30", "10:30", "16:30", "22:30")
+    backup_quiet_start: str = "02:45"
+    backup_quiet_end: str = "03:45"
+    min_free_gib: int = 5
+
+
+@dataclass(frozen=True)
+class OpsConfig:
+    launchd_prefix: str = "org.devkit"
+    remote: str = "origin"
+    poll_interval_seconds: int = 120
+    watchdog_interval_seconds: int = 300
+    max_restarts_per_window: int = 3
+    restart_window_seconds: int = 3600
+    notification_cooldown_seconds: int = 1800
+    restart_timeout_seconds: int = 90
+    health_timeout_seconds: int = 3
+    start_if_stopped: bool = True
+    health_url: Optional[str] = None
+    start_command: Optional[tuple[str, ...]] = None
+    stop_command: Optional[tuple[str, ...]] = None
+    app_reload_paths: tuple[str, ...] = ("src/",)
+    manual_reload_paths: tuple[str, ...] = ()
+    managed_agents: tuple[str, ...] = ()
+    timezone: str = "America/Los_Angeles"
+    backup_quiet_start: str = "02:45"
+    backup_quiet_end: str = "03:45"
+    quarantine_files: tuple[str, ...] = ("recovery.json",)
+    backup_lock_relpath: str = "backups/scheduler/job.lock"
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    repo_root: Path
+    config_path: Optional[Path]
+    project: str
+    repo: Optional[str]
+    allowed_authors: tuple[str, ...]
+    default_branch: str
+    paths: ProjectPaths
+    guards: GuardConfig
+    commit_safety: CommitSafetyConfig
+    verify: VerifyConfig
+    high_risk_paths: tuple[str, ...]
+    roadmap: RoadmapConfig
+    autofix: AutofixConfig
+    ops: OpsConfig
+
+
+def _as_str_tuple(raw: Any, field_name: str, *, allow_none: bool = False) -> Optional[tuple[str, ...]]:
+    if raw is None:
+        return None if allow_none else ()
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ConfigError(f"'{field_name}' must be a list of non-empty strings")
+    return tuple(x.strip() for x in raw)
+
+
+def _as_positive_int(raw: Any, field_name: str) -> int:
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
+        raise ConfigError(f"'{field_name}' must be a positive integer")
+    return raw
+
+
+def _validate_hhmm(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str) or not _HHMM_RE.fullmatch(raw):
+        raise ConfigError(f"'{field_name}' must be HH:MM (got {raw!r})")
+    return raw
+
+
+def find_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+    """Locate the enclosing Git repository root from start (default: cwd)."""
+    base = Path(start).expanduser().resolve() if start is not None else Path.cwd().resolve()
+    if base.is_file():
+        base = base.parent
+    if not base.exists():
+        return None
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=base,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    for candidate in (base, *base.parents):
+        if (candidate / CONFIG_FILENAME).is_file() or (candidate / ".git").exists():
+            return candidate.resolve()
+    return None
+
+
+def resolve_primary_checkout(repo_hint: Path) -> Path:
+    """Resolve the primary checkout root even when repo_hint is a linked git worktree."""
+    hint = Path(repo_hint).resolve()
+    dot_git = hint / ".git"
+    if dot_git.is_dir():
+        return hint
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return hint
+        if content.startswith("gitdir:"):
+            raw_gitdir = content[len("gitdir:") :].strip()
+            gitdir = Path(raw_gitdir).expanduser()
+            if not gitdir.is_absolute():
+                gitdir = hint / gitdir
+            gitdir = gitdir.resolve()
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parent.parent.parent.resolve()
+    return hint
+
+
+def default_config_for_repo(repo_root: Path) -> ProjectConfig:
+    """Construct sensible safe defaults when a repo has no .dev-infra.json."""
+    resolved = Path(repo_root).resolve()
+    slug = re.sub(r"[^a-z0-9._-]+", "-", resolved.name.lower()).strip("-") or "project"
+    base_projects = resolved.parent
+    return ProjectConfig(
+        repo_root=resolved,
+        config_path=None,
+        project=slug,
+        repo=None,
+        allowed_authors=(),
+        default_branch="main",
+        paths=ProjectPaths(
+            worktree_root=(base_projects / f"{slug}-work").resolve(),
+            worker_checkout=None,
+            live_checkout=None,
+            data_root=(base_projects / f"{slug}-data").resolve(),
+        ),
+        guards=GuardConfig(
+            protect_main_checkout=False,
+            enable_command_guard=True,
+            use_global_plugin=True,
+            sensitive_path_segments=(f"{slug}-data", ".ssh", ".gnupg", ".aws", ".env"),
+        ),
+        commit_safety=CommitSafetyConfig(private_path_markers=(f"{slug}-data",)),
+        verify=VerifyConfig(),
+        high_risk_paths=("AGENTS.md", CONFIG_FILENAME, "configs/"),
+        roadmap=RoadmapConfig(marker_prefix=slug),
+        autofix=AutofixConfig(agy_project=f"{slug}-worker"),
+        ops=OpsConfig(launchd_prefix=f"org.{slug}"),
+    )
+
+
+def load_project_config(
+    repo_root: Optional[Path] = None,
+    *,
+    require_file: bool = False,
+) -> ProjectConfig:
+    """Load and validate .dev-infra.json from repo_root (or discovered git root)."""
+    root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
+    if root is None:
+        raise ConfigError("Could not locate repository root")
+    cfg_path = root / CONFIG_FILENAME
+    if not cfg_path.is_file():
+        if require_file:
+            raise ConfigError(f"Missing required {CONFIG_FILENAME} in {root}")
+        return default_config_for_repo(root)
+
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Failed to parse {cfg_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{cfg_path} must contain a JSON object")
+
+    defaults = default_config_for_repo(root)
+
+    project = raw.get("project", defaults.project)
+    if not isinstance(project, str) or not _PROJECT_RE.fullmatch(project):
+        raise ConfigError(f"'project' must match {_PROJECT_RE.pattern}: {project!r}")
+
+    repo = raw.get("repo")
+    if repo is not None:
+        if not isinstance(repo, str) or not _REPO_SLUG_RE.fullmatch(repo):
+            raise ConfigError(f"'repo' must be 'owner/name': {repo!r}")
+
+    allowed_authors = _as_str_tuple(raw.get("allowed_authors", []), "allowed_authors") or ()
+    default_branch = raw.get("default_branch", "main")
+    if not isinstance(default_branch, str) or not default_branch.strip() or any(c.isspace() for c in default_branch):
+        raise ConfigError("'default_branch' must be a valid branch name")
+
+    # Paths
+    raw_paths = raw.get("paths") or {}
+    if not isinstance(raw_paths, dict):
+        raise ConfigError("'paths' must be an object")
+
+    def _opt_path(key: str, default: Optional[Path]) -> Optional[Path]:
+        val = raw_paths.get(key)
+        if val is None:
+            return default
+        if not isinstance(val, str) or not val.strip():
+            raise ConfigError(f"'paths.{key}' must be a non-empty path string or null")
+        return Path(val).expanduser().resolve()
+
+    worktree_root = _opt_path("worktree_root", defaults.paths.worktree_root)
+    assert worktree_root is not None
+    data_root = _opt_path("data_root", defaults.paths.data_root)
+    assert data_root is not None
+    paths = ProjectPaths(
+        worktree_root=worktree_root,
+        worker_checkout=_opt_path("worker_checkout", None),
+        live_checkout=_opt_path("live_checkout", None),
+        data_root=data_root,
+    )
+
+    # Guards
+    raw_guards = raw.get("guards") or {}
+    if not isinstance(raw_guards, dict):
+        raise ConfigError("'guards' must be an object")
+    guards = GuardConfig(
+        protect_main_checkout=bool(raw_guards.get("protect_main_checkout", True)),
+        enable_command_guard=bool(raw_guards.get("enable_command_guard", True)),
+        use_global_plugin=bool(raw_guards.get("use_global_plugin", True)),
+        sensitive_path_segments=_as_str_tuple(
+            raw_guards.get("sensitive_path_segments", [f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"]),
+            "guards.sensitive_path_segments",
+        )
+        or (),
+        extra_allowed_binaries=_as_str_tuple(
+            raw_guards.get("extra_allowed_binaries", []), "guards.extra_allowed_binaries"
+        )
+        or (),
+        extra_allowed_scripts=_as_str_tuple(
+            raw_guards.get("extra_allowed_scripts", []), "guards.extra_allowed_scripts"
+        )
+        or (),
+    )
+
+    # Commit safety
+    raw_cs = raw.get("commit_safety") or {}
+    if not isinstance(raw_cs, dict):
+        raise ConfigError("'commit_safety' must be an object")
+    commit_safety = CommitSafetyConfig(
+        max_file_bytes=_as_positive_int(raw_cs.get("max_file_bytes", 512 * 1024), "commit_safety.max_file_bytes"),
+        allowed_top_level_paths=_as_str_tuple(
+            raw_cs.get("allowed_top_level_paths"), "commit_safety.allowed_top_level_paths", allow_none=True
+        ),
+        allowed_root_files=_as_str_tuple(
+            raw_cs.get("allowed_root_files"), "commit_safety.allowed_root_files", allow_none=True
+        ),
+        allowed_binary_paths=_as_str_tuple(
+            raw_cs.get("allowed_binary_paths", []), "commit_safety.allowed_binary_paths"
+        )
+        or (),
+        private_path_markers=_as_str_tuple(
+            raw_cs.get("private_path_markers", [f"{project}-data"]), "commit_safety.private_path_markers"
+        )
+        or (),
+    )
+
+    # Verify
+    raw_verify = raw.get("verify") or {}
+    if not isinstance(raw_verify, dict):
+        raise ConfigError("'verify' must be an object")
+    tier0 = _as_str_tuple(
+        raw_verify.get("tier0", list(defaults.verify.tier0)), "verify.tier0"
+    )
+    assert tier0 is not None
+    verify = VerifyConfig(
+        tier0=tier0,
+        tier1=_as_str_tuple(raw_verify.get("tier1"), "verify.tier1", allow_none=True),
+        tier2=_as_str_tuple(raw_verify.get("tier2"), "verify.tier2", allow_none=True),
+        eval_cmd=_as_str_tuple(raw_verify.get("eval"), "verify.eval", allow_none=True),
+    )
+
+    high_risk_paths = _as_str_tuple(
+        raw.get("high_risk_paths", ["AGENTS.md", CONFIG_FILENAME, "configs/"]), "high_risk_paths"
+    ) or ()
+
+    # Roadmap
+    raw_rm = raw.get("roadmap") or {}
+    if not isinstance(raw_rm, dict):
+        raise ConfigError("'roadmap' must be an object")
+    roadmap = RoadmapConfig(
+        path=str(raw_rm.get("path", "docs/ROADMAP.md")).strip() or "docs/ROADMAP.md",
+        marker_prefix=str(raw_rm.get("marker_prefix", project)).strip() or project,
+        section_heading=str(
+            raw_rm.get("section_heading", "## Live GitHub Issue Tracker (Auto-Synced)")
+        ).strip(),
+        transient_labels=_as_str_tuple(
+            raw_rm.get("transient_labels", ["auto:in-progress"]), "roadmap.transient_labels"
+        )
+        or (),
+    )
+
+    # Autofix
+    raw_af = raw.get("autofix") or {}
+    if not isinstance(raw_af, dict):
+        raise ConfigError("'autofix' must be an object")
+    phase_timeouts = dict(AutofixConfig().phase_timeouts_seconds)
+    if "phase_timeouts_seconds" in raw_af:
+        if not isinstance(raw_af["phase_timeouts_seconds"], dict):
+            raise ConfigError("'autofix.phase_timeouts_seconds' must be an object")
+        for k, v in raw_af["phase_timeouts_seconds"].items():
+            phase_timeouts[str(k)] = _as_positive_int(v, f"autofix.phase_timeouts_seconds.{k}")
+    phase_models = dict(AutofixConfig().phase_models)
+    if "phase_models" in raw_af and isinstance(raw_af["phase_models"], dict):
+        phase_models.update({str(k): (str(v) if v is not None else None) for k, v in raw_af["phase_models"].items()})
+    phase_efforts = dict(AutofixConfig().phase_efforts)
+    if "phase_efforts" in raw_af and isinstance(raw_af["phase_efforts"], dict):
+        phase_efforts.update(
+            {str(k): (str(v) if v is not None else None) for k, v in raw_af["phase_efforts"].items()}
+        )
+    sched_raw = raw_af.get("schedule_times", ["04:30", "10:30", "16:30", "22:30"])
+    sched_tuple = _as_str_tuple(sched_raw, "autofix.schedule_times") or ()
+    for item in sched_tuple:
+        _validate_hhmm(item, "autofix.schedule_times")
+    autofix = AutofixConfig(
+        agy_project=(
+            str(raw_af["agy_project"]).strip()
+            if raw_af.get("agy_project") is not None
+            else f"{project}-worker"
+        ),
+        test_path_prefixes=_as_str_tuple(
+            raw_af.get("test_path_prefixes", ["tests/"]), "autofix.test_path_prefixes"
+        )
+        or ("tests/",),
+        behavioral_paths=_as_str_tuple(
+            raw_af.get("behavioral_paths", []), "autofix.behavioral_paths"
+        )
+        or (),
+        max_open_auto_prs=_as_positive_int(raw_af.get("max_open_auto_prs", 2), "autofix.max_open_auto_prs"),
+        max_issues_per_run=_as_positive_int(raw_af.get("max_issues_per_run", 1), "autofix.max_issues_per_run"),
+        max_non_test_loc=_as_positive_int(raw_af.get("max_non_test_loc", 400), "autofix.max_non_test_loc"),
+        max_fix_retries=_as_positive_int(raw_af.get("max_fix_retries", 1), "autofix.max_fix_retries"),
+        max_consecutive_failures=_as_positive_int(
+            raw_af.get("max_consecutive_failures", 3), "autofix.max_consecutive_failures"
+        ),
+        phase_timeouts_seconds=phase_timeouts,
+        phase_models=phase_models,
+        phase_efforts=phase_efforts,
+        timezone=str(raw_af.get("timezone", "America/Los_Angeles")),
+        schedule_times=sched_tuple,
+        backup_quiet_start=_validate_hhmm(raw_af.get("backup_quiet_start", "02:45"), "autofix.backup_quiet_start"),
+        backup_quiet_end=_validate_hhmm(raw_af.get("backup_quiet_end", "03:45"), "autofix.backup_quiet_end"),
+        min_free_gib=_as_positive_int(raw_af.get("min_free_gib", 5), "autofix.min_free_gib"),
+    )
+
+    # Ops
+    raw_ops = raw.get("ops") or {}
+    if not isinstance(raw_ops, dict):
+        raise ConfigError("'ops' must be an object")
+    manual_reload = _as_str_tuple(
+        raw_ops.get("manual_reload_paths", list(high_risk_paths)), "ops.manual_reload_paths"
+    ) or ()
+    quiet_window = raw_ops.get("backup_quiet_window")
+    if isinstance(quiet_window, list) and len(quiet_window) == 2:
+        q_start = _validate_hhmm(quiet_window[0], "ops.backup_quiet_window[0]")
+        q_end = _validate_hhmm(quiet_window[1], "ops.backup_quiet_window[1]")
+    else:
+        q_start = _validate_hhmm(raw_ops.get("backup_quiet_start", "02:45"), "ops.backup_quiet_start")
+        q_end = _validate_hhmm(raw_ops.get("backup_quiet_end", "03:45"), "ops.backup_quiet_end")
+
+    ops = OpsConfig(
+        launchd_prefix=str(raw_ops.get("launchd_prefix", f"org.{project}")).strip() or f"org.{project}",
+        remote=str(raw_ops.get("remote", "origin")).strip() or "origin",
+        poll_interval_seconds=_as_positive_int(
+            raw_ops.get("poll_interval_seconds", 120), "ops.poll_interval_seconds"
+        ),
+        watchdog_interval_seconds=_as_positive_int(
+            raw_ops.get("watchdog_interval_seconds", 300), "ops.watchdog_interval_seconds"
+        ),
+        max_restarts_per_window=_as_positive_int(
+            raw_ops.get("max_restarts_per_window", 3), "ops.max_restarts_per_window"
+        ),
+        restart_window_seconds=_as_positive_int(
+            raw_ops.get("restart_window_seconds", 3600), "ops.restart_window_seconds"
+        ),
+        notification_cooldown_seconds=_as_positive_int(
+            raw_ops.get("notification_cooldown_seconds", 1800), "ops.notification_cooldown_seconds"
+        ),
+        restart_timeout_seconds=_as_positive_int(
+            raw_ops.get("restart_timeout_seconds", 90), "ops.restart_timeout_seconds"
+        ),
+        health_timeout_seconds=_as_positive_int(
+            raw_ops.get("health_timeout_seconds", 3), "ops.health_timeout_seconds"
+        ),
+        start_if_stopped=bool(raw_ops.get("start_if_stopped", True)),
+        health_url=(str(raw_ops["health_url"]).strip() if raw_ops.get("health_url") else None),
+        start_command=_as_str_tuple(raw_ops.get("start_command"), "ops.start_command", allow_none=True),
+        stop_command=_as_str_tuple(raw_ops.get("stop_command"), "ops.stop_command", allow_none=True),
+        app_reload_paths=_as_str_tuple(
+            raw_ops.get("app_reload_paths", ["src/"]), "ops.app_reload_paths"
+        )
+        or ("src/",),
+        manual_reload_paths=manual_reload,
+        managed_agents=_as_str_tuple(raw_ops.get("managed_agents", []), "ops.managed_agents") or (),
+        timezone=str(raw_ops.get("timezone", "America/Los_Angeles")),
+        backup_quiet_start=q_start,
+        backup_quiet_end=q_end,
+        quarantine_files=_as_str_tuple(
+            raw_ops.get("quarantine_files", ["recovery.json"]), "ops.quarantine_files"
+        )
+        or (),
+        backup_lock_relpath=str(raw_ops.get("backup_lock_relpath", "backups/scheduler/job.lock")),
+    )
+
+    return ProjectConfig(
+        repo_root=root,
+        config_path=cfg_path,
+        project=project,
+        repo=repo,
+        allowed_authors=allowed_authors,
+        default_branch=default_branch,
+        paths=paths,
+        guards=guards,
+        commit_safety=commit_safety,
+        verify=verify,
+        high_risk_paths=high_risk_paths,
+        roadmap=roadmap,
+        autofix=autofix,
+        ops=ops,
+    )
+
+
+def matches_any_path(path: str, patterns: Sequence[str]) -> bool:
+    """Return True if repo-relative POSIX path matches any exact file or directory prefix."""
+    clean = path.replace("\\", "/").lstrip("./")
+    for pat in patterns:
+        norm = pat.replace("\\", "/").lstrip("./")
+        if norm.endswith("/"):
+            if clean.startswith(norm) or clean == norm.rstrip("/"):
+                return True
+        elif clean == norm or clean.startswith(norm + "/"):
+            return True
+    return False

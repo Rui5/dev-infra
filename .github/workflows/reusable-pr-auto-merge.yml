@@ -1,0 +1,148 @@
+name: Reusable Owner PR Auto-Merge
+
+on:
+  workflow_call:
+    inputs:
+      allowed_actor:
+        type: string
+        required: true
+      base_branch:
+        type: string
+        default: "main"
+      required_check:
+        type: string
+        default: "tier0-ci"
+      roadmap_path:
+        type: string
+        default: "docs/ROADMAP.md"
+      roadmap_workflow:
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  issues: write
+  actions: write
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: >-
+      github.actor == inputs.allowed_actor && (
+        (github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+      )
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      COMMENT_BODY: ${{ github.event.comment.body || '' }}
+      REPO_FULL: ${{ github.repository }}
+      BASE_BRANCH: ${{ inputs.base_branch }}
+      REQUIRED_CHECK: ${{ inputs.required_check }}
+      ROADMAP_PATH: ${{ inputs.roadmap_path }}
+      ROADMAP_WORKFLOW: ${{ inputs.roadmap_workflow }}
+    steps:
+      - name: Validate owner approval, update branch, wait for CI, and squash-merge
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            cmd="$(python3 -c 'import os; print(os.environ.get("COMMENT_BODY", "").strip().lower())')"
+            if [[ "$cmd" != "/ship" && "$cmd" != "/approve" ]]; then
+              echo "Ignoring non-ship PR comment."
+              exit 0
+            fi
+          fi
+
+          merged=false
+          touches_roadmap=false
+
+          for attempt in 1 2; do
+            pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,isDraft,baseRefName,headRefOid,headRefName,headRepository,headRepositoryOwner,mergeStateStatus,files)"
+            read -r is_draft head_sha merge_state touches_roadmap < <(
+              PR_JSON="$pr_json" python3 - <<'PY'
+          import json, os, sys
+
+          pr = json.loads(os.environ["PR_JSON"])
+          expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
+          if pr.get("state") != "OPEN":
+              sys.exit(f"PR is not OPEN (state={pr.get('state')})")
+          if pr.get("baseRefName") != os.environ["BASE_BRANCH"]:
+              sys.exit(f"PR baseRefName must be {os.environ['BASE_BRANCH']}")
+          owner = (pr.get("headRepositoryOwner") or {}).get("login")
+          repo_name = (pr.get("headRepository") or {}).get("name")
+          if owner != expected_owner or repo_name != expected_repo:
+              sys.exit(f"Refusing fork PR ({owner}/{repo_name})")
+          head_oid = pr.get("headRefOid") or ""
+          if not head_oid:
+              sys.exit("Missing headRefOid")
+          files = pr.get("files") or []
+          rm = os.environ.get("ROADMAP_PATH", "")
+          rm_changed = bool(rm) and any(isinstance(f, dict) and f.get("path") == rm for f in files)
+          print(str(bool(pr.get("isDraft"))).lower(), head_oid, pr.get("mergeStateStatus") or "UNKNOWN", str(rm_changed).lower())
+          PY
+            )
+
+            if [[ "$is_draft" == "true" ]]; then
+              gh pr ready "$PR_NUMBER" --repo "$REPO_FULL"
+            fi
+
+            if [[ "$merge_state" == "DIRTY" ]]; then
+              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused: branch has merge conflicts with $BASE_BRANCH. Rebase and re-comment /ship."
+              exit 1
+            fi
+
+            if [[ "$merge_state" == "BEHIND" ]]; then
+              gh api -X PUT "repos/$REPO_FULL/pulls/$PR_NUMBER/update-branch" -f "expected_head_sha=$head_sha" >/dev/null
+              sleep 5
+              continue
+            fi
+
+            deadline=$((SECONDS + 300))
+            while (( SECONDS < deadline )); do
+              check_state="$(
+                gh api "repos/$REPO_FULL/commits/$head_sha/check-runs" \
+                | REQUIRED="$REQUIRED_CHECK" python3 - <<'PY'
+          import json, os, sys
+          data = json.load(sys.stdin)
+          req = os.environ["REQUIRED"]
+          runs = [r for r in data.get("check_runs", []) if r.get("name") == req]
+          if not runs:
+              print("PENDING")
+          else:
+              latest = sorted(runs, key=lambda r: r.get("id", 0))[-1]
+              if latest.get("status") != "completed":
+                  print("PENDING")
+              else:
+                  print((latest.get("conclusion") or "FAILURE").upper())
+          PY
+              )"
+              if [[ "$check_state" == "SUCCESS" ]]; then
+                break
+              fi
+              if [[ "$check_state" != "PENDING" ]]; then
+                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge halted: required check \`$REQUIRED_CHECK\` finished with \`$check_state\`."
+                exit 1
+              fi
+              sleep 10
+            done
+
+            if gh pr merge "$PR_NUMBER" --repo "$REPO_FULL" --squash --delete-branch --match-head-commit "$head_sha"; then
+              merged=true
+              break
+            fi
+            sleep 5
+          done
+
+          if [[ "$merged" != "true" ]]; then
+            echo "Failed to merge PR #$PR_NUMBER after retries." >&2
+            exit 1
+          fi
+
+          if [[ "$touches_roadmap" == "true" && -n "$ROADMAP_WORKFLOW" ]]; then
+            gh workflow run "$ROADMAP_WORKFLOW" --repo "$REPO_FULL" --ref "$BASE_BRANCH" -f mode=both || true
+          fi

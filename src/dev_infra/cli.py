@@ -1,0 +1,80 @@
+"""Unified `devkit` CLI dispatcher for all shared dev-infra tooling."""
+
+from __future__ import annotations
+
+import sys
+from typing import Optional, Sequence
+
+from dev_infra import (
+    autofix_worker,
+    commit_safety,
+    deploy_watcher,
+    init_project,
+    land_branch,
+    live_checkout,
+    ops_notify,
+    roadmap_sync,
+    ship_pr,
+    watchdog,
+)
+from dev_infra.hooks import command_guard, main_checkout_guard, roadmap_sync_hook
+
+_USAGE = """Usage: devkit <command> [args...]
+
+Commands:
+  init            Scaffold .dev-infra.json, GitHub caller workflows, and docs
+  commit-safety   Scan staged/tracked/worktree/range files for secrets and leaks
+  ship-pr         Verify, rebase, push, open/reuse PR, and post /ship from a worktree
+  land-branch     Fast-forward land a verified local branch onto default_branch
+  roadmap-sync    Two-way split-ownership sync between ROADMAP.md and GitHub Issues
+  autofix         Bounded TDD auto-fix & mini-design worker for GitHub Issues
+  ops-notify      Host-level sanitized operational alert relay
+  deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
+  watchdog        Bounded local service health watchdog
+  live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
+  hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync)
+"""
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(_USAGE.strip())
+        return 0
+
+    cmd, rest = args[0], args[1:]
+    dispatch = {
+        "init": init_project.main,
+        "commit-safety": commit_safety.main,
+        "ship-pr": ship_pr.main,
+        "land-branch": land_branch.main,
+        "roadmap-sync": roadmap_sync.main,
+        "autofix": autofix_worker.main,
+        "ops-notify": ops_notify.main,
+        "deploy-watcher": deploy_watcher.main,
+        "watchdog": watchdog.main,
+        "live-checkout": live_checkout.main,
+    }
+    if cmd in dispatch:
+        return dispatch[cmd](rest)
+
+    if cmd == "hook":
+        if not rest or rest[0] in ("-h", "--help"):
+            print("Usage: devkit hook {main-checkout-guard|command-guard|roadmap-sync}")
+            return 0
+        hook_name = rest[0]
+        if hook_name == "main-checkout-guard":
+            return main_checkout_guard.main()
+        if hook_name == "command-guard":
+            return command_guard.main()
+        if hook_name == "roadmap-sync":
+            return roadmap_sync_hook.main()
+        print(f"Unknown hook: {hook_name}", file=sys.stderr)
+        return 2
+
+    print(f"Unknown command: {cmd}\n\n{_USAGE.strip()}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

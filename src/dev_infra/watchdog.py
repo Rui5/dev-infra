@@ -1,0 +1,257 @@
+"""Bounded local self-heal watchdog for macOS LaunchAgent-hosted services."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Optional, Sequence
+import urllib.error
+import urllib.request
+
+from dev_infra.config import ProjectConfig, load_project_config
+from dev_infra.fs import (
+    LockBusy,
+    atomic_private_json,
+    exclusive_lock,
+    is_lock_held,
+    private_directory,
+    read_private,
+    secure_service_log,
+    write_exec_wrapper,
+    write_launch_agent_plist,
+)
+from dev_infra.ops_notify import send_ops_notification
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def watchdog_paths(cfg: ProjectConfig) -> tuple[Path, Path, Path, Path]:
+    log_dir = cfg.paths.data_root / "logs/watchdog"
+    return log_dir, log_dir / "state.json", log_dir / "status.json", log_dir / "watchdog.lock"
+
+
+def is_quarantined(cfg: ProjectConfig) -> bool:
+    return any(
+        (cfg.paths.data_root / rel).exists() or (cfg.paths.data_root / rel).is_symlink()
+        for rel in cfg.ops.quarantine_files
+    )
+
+
+def probe_health_url(url: str, *, timeout: float = 3.0) -> tuple[bool, str]:
+    """Perform a loopback HTTP health probe ignoring system proxies."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 200))
+            return (200 <= code < 300), f"HTTP {code}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)[:180]
+
+
+def read_status(cfg: ProjectConfig) -> dict[str, Any]:
+    _, _, status_path, _ = watchdog_paths(cfg)
+    if not status_path.exists():
+        return {"project": cfg.project, "state": "never_run"}
+    try:
+        return json.loads(read_private(status_path))
+    except (OSError, ValueError):
+        return {"project": cfg.project, "state": "corrupt_status"}
+
+
+def _read_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {"restart_timestamps": [], "last_notified": 0.0}
+    try:
+        data = json.loads(read_private(state_path))
+        return data if isinstance(data, dict) else {"restart_timestamps": [], "last_notified": 0.0}
+    except (OSError, ValueError):
+        return {"restart_timestamps": [], "last_notified": 0.0}
+
+
+def run_check(
+    repo: Path,
+    *,
+    dry_run: bool = False,
+    now_ts: Optional[float] = None,
+    prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Run one bounded watchdog probe and restart cycle."""
+    cfg = load_project_config(repo)
+    log_dir, state_path, status_path, lock_path = watchdog_paths(cfg)
+    private_directory(log_dir, repo_root=cfg.repo_root)
+
+    if is_quarantined(cfg):
+        status = {"project": cfg.project, "state": "quarantined", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    deploy_lock = cfg.paths.data_root / "logs/deploy/deploy.lock"
+    backup_lock = cfg.paths.data_root / cfg.ops.backup_lock_relpath
+    if is_lock_held(deploy_lock):
+        status = {"project": cfg.project, "state": "deferred", "reason": "deploy_in_progress", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+    if is_lock_held(backup_lock):
+        status = {"project": cfg.project, "state": "deferred", "reason": "backup_in_progress", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    if not cfg.ops.health_url:
+        status = {"project": cfg.project, "state": "unconfigured", "reason": "no_health_url", "ts": _now_iso()}
+        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+        return status
+
+    ts = time.time() if now_ts is None else now_ts
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            state = _read_state(state_path)
+            ok, detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+            if ok:
+                status = {"project": cfg.project, "state": "healthy", "detail": detail, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            window_start = ts - cfg.ops.restart_window_seconds
+            recent = [float(x) for x in state.get("restart_timestamps", []) if float(x) >= window_start]
+            state["restart_timestamps"] = recent
+
+            if dry_run:
+                return {
+                    "project": cfg.project,
+                    "state": "dry_run_unhealthy",
+                    "detail": detail,
+                    "recent_restarts": len(recent),
+                    "budget": cfg.ops.max_restarts_per_window,
+                }
+
+            notified = False
+            if len(recent) >= cfg.ops.max_restarts_per_window or not cfg.ops.start_command:
+                reason = "restart_budget_exhausted" if cfg.ops.start_command else "no_start_command"
+                status = {
+                    "project": cfg.project,
+                    "state": "attention_required",
+                    "reason": reason,
+                    "detail": detail,
+                    "recent_restarts": len(recent),
+                    "ts": _now_iso(),
+                }
+                if ts - float(state.get("last_notified", 0.0)) >= cfg.ops.notification_cooldown_seconds:
+                    send_ops_notification(
+                        f"service unhealthy ({reason}). Run devkit watchdog status for details.",
+                        project=cfg.project,
+                        source="watchdog",
+                        runner=runner,
+                    )
+                    state["last_notified"] = ts
+                    notified = True
+                status["notified"] = notified
+            else:
+                proc = runner(
+                    list(cfg.ops.start_command),
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                )
+                recent.append(ts)
+                state["restart_timestamps"] = recent
+                post_ok, post_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                if proc.returncode == 0 and post_ok:
+                    status = {
+                        "project": cfg.project,
+                        "state": "restarted_healthy",
+                        "detail": post_detail,
+                        "recent_restarts": len(recent),
+                        "ts": _now_iso(),
+                    }
+                else:
+                    status = {
+                        "project": cfg.project,
+                        "state": "restart_failed",
+                        "returncode": proc.returncode,
+                        "detail": post_detail,
+                        "recent_restarts": len(recent),
+                        "ts": _now_iso(),
+                    }
+                    if ts - float(state.get("last_notified", 0.0)) >= cfg.ops.notification_cooldown_seconds:
+                        send_ops_notification(
+                            "service restart failed health probe. Run devkit watchdog status for details.",
+                            project=cfg.project,
+                            source="watchdog",
+                            runner=runner,
+                        )
+                        state["last_notified"] = ts
+                        status["notified"] = True
+
+            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            return status
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def install_launch_agent(
+    repo: Path,
+    *,
+    devkit_bin: str,
+    agents_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Path:
+    cfg = load_project_config(repo)
+    label = f"{cfg.ops.launchd_prefix}.watchdog"
+    base_home = Path(home) if home is not None else Path.home()
+    wrapper = write_exec_wrapper(
+        base_home / f".local/bin/{cfg.project}-watchdog.sh",
+        [devkit_bin, "watchdog", "run", "--repo", str(cfg.repo_root)],
+    )
+    log_dir, _, _, _ = watchdog_paths(cfg)
+    stdout_log = secure_service_log(log_dir / "launchd.out.log", repo_root=cfg.repo_root)
+    stderr_log = secure_service_log(log_dir / "launchd.err.log", repo_root=cfg.repo_root)
+    plist = {
+        "Label": label,
+        "ProgramArguments": [str(wrapper)],
+        "StartInterval": cfg.ops.watchdog_interval_seconds,
+        "StandardOutPath": str(stdout_log),
+        "StandardErrorPath": str(stderr_log),
+        "RunAtLoad": True,
+    }
+    target_dir = Path(agents_dir) if agents_dir is not None else (base_home / "Library/LaunchAgents")
+    return write_launch_agent_plist(target_dir / f"{label}.plist", plist)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Bounded local health watchdog.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "install"):
+        p = sub.add_parser(name)
+        p.add_argument("--repo", default=".")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo).resolve()
+    cfg = load_project_config(repo)
+    if args.cmd == "status":
+        print(json.dumps(read_status(cfg), indent=2))
+        return 0
+    if args.cmd == "install":
+        devkit_bin = str(Path(__file__).resolve().parents[2] / "bin/devkit")
+        plist = install_launch_agent(repo, devkit_bin=devkit_bin)
+        print(json.dumps({"installed_plist": str(plist)}, indent=2))
+        return 0
+    result = run_check(repo, dry_run=args.dry_run)
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("state") not in ("attention_required", "restart_failed") else 1

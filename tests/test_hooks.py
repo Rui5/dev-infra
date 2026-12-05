@@ -1,0 +1,142 @@
+"""Tests for Antigravity hooks (main-checkout-guard, command-guard, roadmap-sync)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from dev_infra.config import load_project_config
+from dev_infra.hooks import command_guard, main_checkout_guard, roadmap_sync_hook
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+class HooksTests(unittest.TestCase):
+    def _make_repo_with_worktree(self, base: Path) -> tuple[Path, Path]:
+        repo = base / "proj"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.name", "Synthetic")
+        _git(repo, "config", "user.email", "dev@example.invalid")
+        (repo / ".dev-infra.json").write_text(
+            json.dumps(
+                {
+                    "project": "proj",
+                    "guards": {"protect_main_checkout": True, "sensitive_path_segments": ["proj-data", ".ssh"]},
+                    "roadmap": {"path": "docs/ROADMAP.md", "marker_prefix": "proj"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (repo / "docs").mkdir()
+        (repo / "docs/ROADMAP.md").write_text(
+            "# Roadmap\n\n## Backlog\n\n<!-- proj-issues-sync:start -->\n<!-- proj-issues-sync:end -->\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        wt = base / "proj-work/feat-a"
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "worktree", "add", str(wt), "-b", "feat/a")
+        return repo.resolve(), wt.resolve()
+
+    def test_main_checkout_guard_blocks_primary_and_allows_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, wt = self._make_repo_with_worktree(Path(tmp))
+
+            # Direct edit in primary checkout -> deny
+            res_primary = main_checkout_guard.evaluate_hook(
+                {
+                    "cwd": str(repo),
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "README.md")}},
+                }
+            )
+            self.assertEqual(res_primary["decision"], "deny")
+
+            # Edit inside linked worktree -> allow
+            res_wt = main_checkout_guard.evaluate_hook(
+                {
+                    "cwd": str(wt),
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(wt / "README.md")}},
+                }
+            )
+            self.assertEqual(res_wt["decision"], "allow")
+
+            # Mutating git command targeting primary -> deny
+            res_git = main_checkout_guard.evaluate_hook(
+                {
+                    "cwd": str(wt),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": f"git -C {repo} commit -m nope"}},
+                }
+            )
+            self.assertEqual(res_git["decision"], "deny")
+
+            # Read-only git command in primary -> allow
+            res_status = main_checkout_guard.evaluate_hook(
+                {
+                    "cwd": str(repo),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short"}},
+                }
+            )
+            self.assertEqual(res_status["decision"], "allow")
+
+    def test_global_plugin_defers_to_repo_with_own_evermind_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "legacy"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / ".agents").mkdir()
+            (repo / ".agents/hooks.json").write_text(
+                json.dumps({"evermind-main-checkout-guard": {"enabled": True}, "evermind-low-risk-command-guard": {"enabled": True}}),
+                encoding="utf-8",
+            )
+            res = main_checkout_guard.evaluate_hook(
+                {"cwd": str(repo), "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "x.py")}}}
+            )
+            self.assertEqual(res["decision"], "allow")
+
+    def test_command_guard_allowlist_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self._make_repo_with_worktree(Path(tmp))
+            cfg = load_project_config(repo)
+
+            self.assertTrue(command_guard.is_low_risk_command("git status --short", cfg=cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("python3 -m unittest discover -s tests", cfg=cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit commit-safety --staged", cfg=cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit ship-pr --dry-run", cfg=cfg)[0])
+
+            # Fail closed on pipes, sensitive paths, mutating commands
+            self.assertFalse(command_guard.is_low_risk_command("git status | cat", cfg=cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("cat ../proj-data/secret.json", cfg=cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("git push origin main", cfg=cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("rm -rf /tmp/x", cfg=cfg)[0])
+
+    def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, wt = self._make_repo_with_worktree(Path(tmp))
+            rm = wt / "docs/ROADMAP.md"
+            rm.write_text(
+                "# Roadmap\n\n## Backlog\n\n1. **Unlinked Task**: missing issue link\n\n"
+                "<!-- proj-issues-sync:start -->\n<!-- proj-issues-sync:end -->\n",
+                encoding="utf-8",
+            )
+            out = roadmap_sync_hook.evaluate_stop_hook({"cwd": str(wt), "terminationReason": "NO_TOOL_CALL"})
+            self.assertEqual(out.get("decision"), "block")
+
+            # Link the item -> hook passes silently
+            rm.write_text(
+                "# Roadmap\n\n## Backlog\n\n1. **Linked Task**: tracked in [#7](https://github.com/example/proj/issues/7)\n\n"
+                "<!-- proj-issues-sync:start -->\n<!-- proj-issues-sync:end -->\n",
+                encoding="utf-8",
+            )
+            out_ok = roadmap_sync_hook.evaluate_stop_hook({"cwd": str(wt), "terminationReason": "NO_TOOL_CALL"})
+            self.assertEqual(out_ok, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

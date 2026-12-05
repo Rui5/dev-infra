@@ -1,0 +1,38 @@
+{
+  "project": "dev-infra",
+  "repo": "Rui5/dev-infra",
+  "allowed_authors": ["Rui5"],
+  "default_branch": "main",
+  "paths": {
+    "worktree_root": "~/Projects/dev-infra-work",
+    "worker_checkout": null,
+    "live_checkout": null,
+    "data_root": "~/Projects/dev-infra-data"
+  },
+  "guards": {
+    "protect_main_checkout": true,
+    "enable_command_guard": true,
+    "use_global_plugin": true,
+    "sensitive_path_segments": ["dev-infra-data", ".ssh", ".gnupg", ".aws", ".env"],
+    "extra_allowed_binaries": [],
+    "extra_allowed_scripts": []
+  },
+  "commit_safety": {
+    "max_file_bytes": 524288,
+    "allowed_top_level_paths": null,
+    "allowed_root_files": null,
+    "allowed_binary_paths": [],
+    "private_path_markers": ["dev-infra-data"]
+  },
+  "verify": {
+    "tier0": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+    "tier1": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+    "tier2": null,
+    "eval": null
+  },
+  "high_risk_paths": ["AGENTS.md", ".dev-infra.json", "plugins/devkit-infra/hooks.json", "src/dev_infra/fs.py"],
+  "roadmap": {
+    "path": "docs/ROADMAP.md",
+    "marker_prefix": "dev-infra"
+  }
+}

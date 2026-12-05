@@ -1,0 +1,199 @@
+"""Tests for ops_notify, watchdog, deploy_watcher, live_checkout, and init_project."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import unittest
+
+from dev_infra import deploy_watcher, init_project, live_checkout, ops_notify, watchdog
+from dev_infra.fs import write_exec_wrapper, write_launch_agent_plist
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+class OpsAndInitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_ext = os.environ.get("DEV_INFRA_DISABLE_EXTERNAL_NOTIFY")
+        self._old_desk = os.environ.get("DEV_INFRA_DISABLE_DESKTOP_NOTIFY")
+        os.environ["DEV_INFRA_DISABLE_DESKTOP_NOTIFY"] = "1"
+        os.environ.pop("DEV_INFRA_DISABLE_EXTERNAL_NOTIFY", None)
+
+    def tearDown(self) -> None:
+        for key, old in (
+            ("DEV_INFRA_DISABLE_EXTERNAL_NOTIFY", self._old_ext),
+            ("DEV_INFRA_DISABLE_DESKTOP_NOTIFY", self._old_desk),
+        ):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+    def test_ops_notify_loads_0600_config_and_invokes_relay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out_file = root / "relay.out"
+            relay = root / "relay.sh"
+            relay.write_text(f'#!/bin/sh\nprintf "%s" "$1" > "{out_file}"\n', encoding="utf-8")
+            os.chmod(relay, 0o700)
+
+            cfg_file = root / "ops-notify.json"
+            cfg_file.write_text(
+                json.dumps({"enabled": True, "channel": "synthetic", "command": str(relay)}),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_file, 0o600)
+
+            res = ops_notify.send_ops_notification(
+                "line1\nline2",
+                project="svc",
+                source="watchdog",
+                config_path=cfg_file,
+                desktop=False,
+            )
+            self.assertTrue(res["external_sent"])
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "[svc:watchdog] line1 line2")
+
+            # World-readable config must fail closed
+            os.chmod(cfg_file, 0o644)
+            self.assertIsNone(ops_notify.load_ops_notify_config(cfg_file))
+
+    def test_watchdog_restarts_within_budget_and_alerts_when_exhausted(self) -> None:
+        os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "svc",
+                        "paths": {"data_root": str(root / "svc-data")},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9999/health",
+                            "start_command": ["python3", "-c", "print('started')"],
+                            "max_restarts_per_window": 1,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # First unhealthy probe -> restarts and becomes healthy
+            calls = iter([(False, "down"), (True, "HTTP 200")])
+            r1 = watchdog.run_check(repo, now_ts=1000.0, prober=lambda u, t: next(calls))
+            self.assertEqual(r1["state"], "restarted_healthy")
+
+            # Second unhealthy probe inside window -> budget exhausted
+            r2 = watchdog.run_check(repo, now_ts=1100.0, prober=lambda u, t: (False, "down"))
+            self.assertEqual(r2["state"], "attention_required")
+            self.assertEqual(r2["reason"], "restart_budget_exhausted")
+
+    def test_deploy_watcher_verifies_and_rolls_back_on_failed_health(self) -> None:
+        os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin.git"
+            _git(root, "init", "--bare", str(origin))
+
+            repo = root / "app"
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "paths": {
+                            "worktree_root": str(root / "app-work"),
+                            "data_root": str(root / "app-data"),
+                        },
+                        "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9998/health",
+                            "start_command": ["python3", "-c", "print('reloaded')"],
+                            "app_reload_paths": ["src/"],
+                            "manual_reload_paths": ["configs/"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src/app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "v1")
+            _git(repo, "push", "-u", "origin", "main")
+
+            # Push v2 from a second clone
+            pusher = root / "pusher"
+            _git(root, "clone", str(origin), str(pusher))
+            _git(pusher, "config", "user.name", "Synthetic")
+            _git(pusher, "config", "user.email", "dev@example.invalid")
+            (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v2")
+            _git(pusher, "push", "origin", "main")
+
+            # Non-quiet UTC time (18:00 UTC = 10:00 PT)
+            daytime = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            res = deploy_watcher.run_poll(repo, now=daytime, prober=lambda u, t: (False, "HTTP 503"))
+            self.assertEqual(res["state"], "rolled_back")
+            self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "v = 1\n")
+
+            # Re-poll same failed SHA -> blocked by circuit breaker
+            res2 = deploy_watcher.run_poll(repo, now=daytime, prober=lambda u, t: (True, "HTTP 200"))
+            self.assertEqual(res2["state"], "blocked_sha")
+
+    def test_live_checkout_and_project_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "new-app"
+            written = init_project.scaffold_project(
+                proj,
+                project="new-app",
+                repo_slug="example-owner/new-app",
+                owner="example-owner",
+                with_local_plugin=True,
+            )
+            self.assertTrue((proj / ".dev-infra.json").is_file())
+            self.assertTrue((proj / ".github/workflows/pr-auto-merge.yml").is_file())
+            self.assertTrue((proj / ".agents/plugins.json").is_file())
+            self.assertGreaterEqual(len(written), 6)
+
+            _git(proj, "init", "-b", "main")
+            _git(proj, "config", "user.name", "Synthetic")
+            _git(proj, "config", "user.email", "dev@example.invalid")
+            _git(proj, "add", ".")
+            _git(proj, "commit", "-m", "init")
+
+            live_dir = root / "new-app-live"
+            init_res = live_checkout.init_live_checkout(proj, target_dir=live_dir)
+            self.assertTrue(init_res["status"]["independent_clone"])
+
+            agents_dir = root / "LaunchAgents"
+            write_launch_agent_plist(
+                agents_dir / "org.new-app.deploy.plist",
+                {"Label": "org.new-app.deploy", "ProgramArguments": ["devkit", "deploy-watcher", "run", "--repo", str(proj)]},
+            )
+            mig = live_checkout.migrate_launch_agents(
+                proj,
+                live_dir,
+                labels=["org.new-app.deploy"],
+                agents_dir=agents_dir,
+                apply=True,
+            )
+            self.assertEqual(mig["agents"][0]["status"], "migrated")
+            updated_plist = plistlib.loads((agents_dir / "org.new-app.deploy.plist").read_bytes())
+            self.assertIn(str(live_dir), updated_plist["ProgramArguments"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dev-infra"
+version = "0.1.0"
+description = "Shared Antigravity guardrails, GitHub PR/issue automation, and Mac mini ops tooling."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+devkit = "dev_infra.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,51 @@
+name: Reusable Tier 0 CI
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        type: string
+        default: "3.11"
+      verify_command:
+        type: string
+        required: true
+      infra_repo:
+        type: string
+        default: "Rui5/dev-infra"
+      infra_ref:
+        type: string
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  tier0-ci:
+    name: tier0-ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout dev-infra tooling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.infra_repo }}
+          ref: ${{ inputs.infra_ref }}
+          path: .dev-infra-tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Run commit safety check on tracked files
+        run: python3 .dev-infra-tools/bin/devkit commit-safety --repo . --tracked
+
+      - name: Run verification command
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "${{ inputs.verify_command }}"
