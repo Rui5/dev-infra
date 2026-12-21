@@ -617,6 +617,11 @@ def run_once(
                             ok, verify_msg = run_verify(work_dir, cfg, tier="1", runner=runner)
                             if not ok:
                                 raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                            if cfg.verify.smoke:
+                                from dev_infra import smoke
+                                sm = smoke.run_smoke(work_dir, runner=runner)
+                                if not sm.get("ok"):
+                                    raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
                             if green_info["behavioral_touched"] and cfg.verify.eval_cmd:
                                 ev = runner(list(cfg.verify.eval_cmd), cwd=work_dir, check=False, capture_output=True, text=True)
                                 if ev.returncode != 0:
@@ -944,14 +949,28 @@ def coder_main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
 
+    from dev_infra import design_reviewer
+
     if args.pr is not None:
-        result = run_pr_revision(repo, pr_override=args.pr, dry_run=args.dry_run)
+        result = run_pr_revision(repo, pr_override=args.pr, dry_run=args.dry_run, arbiter_fn=design_reviewer.run_arbiter)
     elif args.issue is not None or args.design_only:
-        result = run_once(repo, dry_run=args.dry_run, design_only=args.design_only, issue_override=args.issue, split_review=True)
+        result = run_once(
+            repo,
+            dry_run=args.dry_run,
+            design_only=args.design_only,
+            issue_override=args.issue,
+            split_review=True,
+            design_reviewer_fn=design_reviewer.review_design,
+        )
     else:
-        result = run_pr_revision(repo, dry_run=args.dry_run)
+        result = run_pr_revision(repo, dry_run=args.dry_run, arbiter_fn=design_reviewer.run_arbiter)
         if result.get("state") == "idle":
-            result = run_once(repo, dry_run=args.dry_run, split_review=True)
+            result = run_once(
+                repo,
+                dry_run=args.dry_run,
+                split_review=True,
+                design_reviewer_fn=design_reviewer.review_design,
+            )
     print(json.dumps(result, indent=2))
     return 0 if result.get("state") not in ("failed", "paused") else 1
 

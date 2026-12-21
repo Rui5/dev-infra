@@ -18,6 +18,18 @@ on:
       roadmap_workflow:
         type: string
         default: ""
+      enable_tier3_auto_ship:
+        type: boolean
+        default: false
+      high_risk_paths_json:
+        type: string
+        default: '["AGENTS.md",".dev-infra.json","plugins/devkit-infra/hooks.json","src/dev_infra/fs.py"]'
+      tier3_max_non_test_loc:
+        type: number
+        default: 200
+      test_path_prefixes_json:
+        type: string
+        default: '["tests/"]'
 
 permissions:
   contents: write
@@ -30,9 +42,16 @@ jobs:
   auto-merge:
     runs-on: ubuntu-latest
     if: >-
-      github.actor == inputs.allowed_actor && (
-        (github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
-        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+      (
+        github.actor == inputs.allowed_actor && (
+          (github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
+          (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+        )
+      ) || (
+        inputs.enable_tier3_auto_ship == true &&
+        github.event_name == 'pull_request' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'review:passed'
       )
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -44,6 +63,9 @@ jobs:
       REQUIRED_CHECK: ${{ inputs.required_check }}
       ROADMAP_PATH: ${{ inputs.roadmap_path }}
       ROADMAP_WORKFLOW: ${{ inputs.roadmap_workflow }}
+      HIGH_RISK_PATHS_JSON: ${{ inputs.high_risk_paths_json }}
+      TEST_PREFIXES_JSON: ${{ inputs.test_path_prefixes_json }}
+      TIER3_MAX_LOC: ${{ inputs.tier3_max_non_test_loc }}
     steps:
       - name: Validate owner approval, update branch, wait for CI, and squash-merge
         shell: bash
@@ -56,6 +78,66 @@ jobs:
               echo "Ignoring non-ship PR comment."
               exit 0
             fi
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+            comments_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json comments | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("comments", [])))')"
+            TIER3_PR_JSON="$pr_json" TIER3_COMMENTS_JSON="$comments_json" HIGH_RISK_JSON="$HIGH_RISK_PATHS_JSON" TEST_PREFIXES_JSON="$TEST_PREFIXES_JSON" TIER3_MAX_LOC="$TIER3_MAX_LOC" python3 - <<'PY'
+          import json, os, sys
+
+          pr = json.loads(os.environ["TIER3_PR_JSON"])
+          comments = json.loads(os.environ["TIER3_COMMENTS_JSON"])
+          high_risk = json.loads(os.environ["HIGH_RISK_JSON"])
+          test_prefixes = json.loads(os.environ["TEST_PREFIXES_JSON"])
+          max_loc = int(os.environ["TIER3_MAX_LOC"])
+          expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
+
+          if pr.get("state") != "OPEN":
+              sys.exit("PR not OPEN")
+          if pr.get("baseRefName") != os.environ["BASE_BRANCH"]:
+              sys.exit("Unexpected base branch")
+          owner = (pr.get("headRepositoryOwner") or {}).get("login")
+          repo_name = (pr.get("headRepository") or {}).get("name")
+          if owner != expected_owner or repo_name != expected_repo:
+              sys.exit(f"Refusing fork PR ({owner}/{repo_name})")
+
+          labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
+          if "review:passed" not in labels or "tier:3" not in labels:
+              sys.exit("Missing review:passed or tier:3 label")
+          for forbidden in ("risk:high", "auto:needs-human", "review:changes-requested"):
+              if forbidden in labels:
+                  sys.exit(f"Forbidden label present: {forbidden}")
+
+          head_sha = str(pr.get("headRefOid") or "")
+          marker = f"<!-- devkit-review-passed: sha={head_sha} tier=3"
+          if not head_sha or not any(marker in str(c.get("body") or "") for c in comments if isinstance(c, dict)):
+              sys.exit("Missing matching devkit-review-passed marker for headRefOid")
+
+          def _matches(path, patterns):
+              clean = path.replace("\\", "/").lstrip("./")
+              for pat in patterns:
+                  norm = pat.replace("\\", "/").lstrip("./")
+                  if norm.endswith("/"):
+                      if clean.startswith(norm) or clean == norm.rstrip("/"):
+                          return True
+                  elif clean == norm or clean.startswith(norm + "/"):
+                      return True
+              return False
+
+          non_test_loc = 0
+          for f in (pr.get("files") or []):
+              if not isinstance(f, dict):
+                  continue
+              p = str(f.get("path") or "")
+              if _matches(p, high_risk):
+                  sys.exit(f"High-risk path touched: {p}")
+              if not _matches(p, test_prefixes):
+                  non_test_loc += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+          if non_test_loc > max_loc:
+              sys.exit(f"Tier 3 LOC cap exceeded: {non_test_loc} > {max_loc}")
+          print("TIER3_OK")
+          PY
           fi
 
           merged=false

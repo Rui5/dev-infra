@@ -656,6 +656,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
 
-    result = run_once(repo, pr_override=args.pr, dry_run=args.dry_run)
+    from dev_infra import design_reviewer
+
+    result = run_once(repo, pr_override=args.pr, dry_run=args.dry_run, arbiter_fn=design_reviewer.run_arbiter)
     print(json.dumps(result, indent=2))
     return 0 if result.get("state") not in ("failed",) else 1

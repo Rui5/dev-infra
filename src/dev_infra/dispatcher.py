@@ -184,12 +184,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
 
+    from dev_infra import design_reviewer
+
+    def _rev(r, **kw):
+        return reviewer_worker.run_once(r, arbiter_fn=design_reviewer.run_arbiter, **kw)
+
+    def _revs(r, **kw):
+        return autofix_worker.run_pr_revision(r, arbiter_fn=design_reviewer.run_arbiter, **kw)
+
+    def _cod(r, **kw):
+        return autofix_worker.run_once(r, design_reviewer_fn=design_reviewer.review_design, **kw)
+
     if args.once or args.dry_run:
-        res = run_once(repo, dry_run=args.dry_run)
+        res = run_once(repo, dry_run=args.dry_run, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod)
         print(json.dumps(res, indent=2))
         return 0
 
     interval = max(15, cfg.autofix.dispatch_interval_seconds)
     while True:
-        run_once(repo)
+        run_once(repo, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod)
         time.sleep(interval)
