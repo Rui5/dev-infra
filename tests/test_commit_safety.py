@@ -57,6 +57,12 @@ class CommitSafetyTests(unittest.TestCase):
             priv_path = b"path = '/Users/alice/Projects/sample-data/db.sqlite'\n"
             self.assertTrue(any(f.rule == "private_data_path" for f in scan_content("src/p.py", priv_path, cfg=cfg)))
 
+            split_data_path = b"path = '/Users/alice/Data/sample/ledger.sqlite3'\n"
+            self.assertTrue(any(f.rule == "private_data_path" for f in scan_content("src/p2.py", split_data_path, cfg=cfg)))
+
+            synthetic_data_path = b"path = '/Users/example/Data/sample/ledger.sqlite3'\n"
+            self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("src/p3.py", synthetic_data_path, cfg=cfg)))
+
             self.assertTrue(any(f.rule == "binary_file" for f in scan_content("src/b.bin", b"\x00\x01\x02", cfg=cfg)))
             self.assertTrue(any(f.rule == "path_allowlist" for f in scan_content("extra/x.py", b"x=1\n", cfg=cfg)))
 

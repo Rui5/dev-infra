@@ -103,9 +103,23 @@ def _path_allowed(relpath: str, cfg: ProjectConfig) -> bool:
 
 def _private_path_regexes(cfg: ProjectConfig) -> list[re.Pattern[str]]:
     patterns: list[re.Pattern[str]] = []
-    for marker in cfg.commit_safety.private_path_markers:
+    markers = set(cfg.commit_safety.private_path_markers)
+    if cfg.project:
+        markers.add(cfg.project)
+    for marker in sorted(markers):
+        if not marker:
+            continue
         escaped = re.escape(marker)
         patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Projects/{escaped}(?:/|\b)"))
+        patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Data/{escaped}(?:/|\b)"))
+
+    # Derive an explicit regex directly from paths.data_root (supports custom split layouts).
+    data_root_parts = cfg.paths.data_root.parts
+    if len(data_root_parts) >= 4 and data_root_parts[0] == "/" and data_root_parts[1] == "Users":
+        rel_after_user = "/".join(data_root_parts[3:])
+        if rel_after_user:
+            escaped_rel = re.escape(rel_after_user)
+            patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/{escaped_rel}(?:/|\b)"))
     return patterns
 
 
