@@ -102,6 +102,8 @@ def _path_allowed(relpath: str, cfg: ProjectConfig) -> bool:
 
 
 def _private_path_regexes(cfg: ProjectConfig) -> list[re.Pattern[str]]:
+    if not cfg.commit_safety.private_path_markers:
+        return []
     patterns: list[re.Pattern[str]] = []
     markers = set(cfg.commit_safety.private_path_markers)
     if cfg.project:
