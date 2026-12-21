@@ -140,6 +140,14 @@ def send_ops_notification(
     title: Optional[str] = None,
     config_path: Optional[Path] = None,
     desktop: bool = True,
+    severity: str = "action",
+    url: Optional[str] = None,
+    actions: Optional[Sequence[dict[str, Any]]] = None,
+    thread_id: Optional[int] = None,
+    repo: Optional[str] = None,
+    target_kind: Optional[str] = None,
+    target_number: Optional[int] = None,
+    now: Optional[Any] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Emit a sanitized alert to macOS Notification Center and any enabled external relay."""

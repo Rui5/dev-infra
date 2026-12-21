@@ -9,10 +9,12 @@ from dev_infra import (
     autofix_worker,
     commit_safety,
     deploy_watcher,
+    dispatcher,
     init_project,
     land_branch,
     live_checkout,
     ops_notify,
+    reviewer_worker,
     roadmap_sync,
     ship_pr,
     watchdog,
@@ -28,6 +30,9 @@ Commands:
   land-branch     Fast-forward land a verified local branch onto default_branch
   roadmap-sync    Two-way split-ownership sync between ROADMAP.md and GitHub Issues
   autofix         Bounded TDD auto-fix & mini-design worker for GitHub Issues
+  coder           Specialized Coder worker (issues + PR review revisions)
+  reviewer        Read-only adversarial PR Reviewer worker (monotonic ratchet)
+  dispatch        Outbound event dispatcher waking coder/reviewer workers
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
   watchdog        Bounded local service health watchdog
@@ -50,6 +55,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "land-branch": land_branch.main,
         "roadmap-sync": roadmap_sync.main,
         "autofix": autofix_worker.main,
+        "coder": autofix_worker.coder_main,
+        "reviewer": reviewer_worker.main,
+        "dispatch": dispatcher.main,
         "ops-notify": ops_notify.main,
         "deploy-watcher": deploy_watcher.main,
         "watchdog": watchdog.main,
