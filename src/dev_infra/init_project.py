@@ -488,6 +488,7 @@ def bootstrap_project(
     template: str = "base",
     layout: str = "split",
     ports_path: Optional[Path] = None,
+    projects_registry_path: Optional[Path] = None,
     create_dirs: bool = True,
     create_github_repo: bool = True,
     seed_labels: bool = True,
@@ -531,6 +532,11 @@ def bootstrap_project(
     if create_dirs:
         Path(layout_dirs["worktree_root"]).expanduser().mkdir(parents=True, exist_ok=True)
         private_directory(Path(layout_dirs["data_root"]).expanduser(), repo_root=root)
+
+    if projects_registry_path is not None or create_dirs:
+        from dev_infra import fleet
+
+        fleet.register_project(root, registry_path=projects_registry_path)
 
     if not (root / ".git").exists():
         runner(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True, text=True)

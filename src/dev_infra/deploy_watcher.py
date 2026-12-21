@@ -430,6 +430,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plist = install_launch_agent(repo, devkit_bin=devkit_bin)
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
-    result = run_poll(repo, dry_run=args.dry_run)
+    from dev_infra import incidents
+
+    result = run_poll(repo, dry_run=args.dry_run, incident_hook=incidents.file_incident_issue)
     print(json.dumps(result, indent=2))
     return 0 if result.get("state") not in ("verify_failed", "rolled_back", "commit_safety_blocked", "non_fast_forward") else 1

@@ -111,7 +111,7 @@ def is_low_risk_command(command: str, *, cfg: Optional[ProjectConfig] = None) ->
             if "--apply" in tokens or "--install-hook" in tokens:
                 return False, "Mutating devkit flags require approval"
             return True, f"Read-only devkit {tokens[1]}"
-        if len(tokens) >= 3 and tokens[1] in ("ship-pr", "land-branch", "autofix", "coder", "reviewer", "dispatch", "deploy-watcher", "backup", "watchdog", "live-checkout", "ops-notify"):
+        if len(tokens) >= 3 and tokens[1] in ("ship-pr", "land-branch", "autofix", "coder", "reviewer", "dispatch", "deploy-watcher", "backup", "watchdog", "fleet", "live-checkout", "ops-notify"):
             if tokens[2] == "status" or "--dry-run" in tokens:
                 return True, f"Read-only/dry-run devkit {tokens[1]}"
         return False, "Mutating devkit command requires approval"

@@ -84,6 +84,7 @@ def run_check(
     dry_run: bool = False,
     now_ts: Optional[float] = None,
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Run one bounded watchdog probe and restart cycle."""
@@ -151,8 +152,18 @@ def run_check(
                         f"service unhealthy ({reason}). Run devkit watchdog status for details.",
                         project=cfg.project,
                         source="watchdog",
+                        severity="urgent",
                         runner=runner,
                     )
+                    if incident_hook is not None and cfg.ops.auto_file_incidents:
+                        incident_hook(
+                            cfg,
+                            source="watchdog",
+                            fingerprint=f"watchdog:{cfg.project}:{reason}",
+                            title=f"Watchdog {reason} for {cfg.project}",
+                            detail=f"Health probe failed ({detail}); restarts in window={len(recent)}",
+                            runner=runner,
+                        )
                     state["last_notified"] = ts
                     notified = True
                 status["notified"] = notified
@@ -252,6 +263,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plist = install_launch_agent(repo, devkit_bin=devkit_bin)
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
-    result = run_check(repo, dry_run=args.dry_run)
+    from dev_infra import incidents
+
+    result = run_check(repo, dry_run=args.dry_run, incident_hook=incidents.file_incident_issue)
     print(json.dumps(result, indent=2))
     return 0 if result.get("state") not in ("attention_required", "restart_failed") else 1

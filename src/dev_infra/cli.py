@@ -11,6 +11,7 @@ from dev_infra import (
     commit_safety,
     deploy_watcher,
     dispatcher,
+    fleet,
     init_project,
     land_branch,
     live_checkout,
@@ -40,6 +41,7 @@ Commands:
   backup          Online SQLite backups, retention pruning, and log rotation
   smoke           Lightweight synthetic smoke checks for CLIs/daemons/MCP
   watchdog        Bounded local service health watchdog
+  fleet           Host-level project registry and status dashboard
   live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
   hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync)
 """
@@ -67,6 +69,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "backup": backup.main,
         "smoke": smoke.main,
         "watchdog": watchdog.main,
+        "fleet": fleet.main,
         "live-checkout": live_checkout.main,
     }
     if cmd in dispatch:
