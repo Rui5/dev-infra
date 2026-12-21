@@ -7,6 +7,7 @@ from typing import Optional, Sequence
 
 from dev_infra import (
     autofix_worker,
+    backup,
     commit_safety,
     deploy_watcher,
     dispatcher,
@@ -17,6 +18,7 @@ from dev_infra import (
     reviewer_worker,
     roadmap_sync,
     ship_pr,
+    smoke,
     watchdog,
 )
 from dev_infra.hooks import command_guard, main_checkout_guard, roadmap_sync_hook
@@ -35,6 +37,8 @@ Commands:
   dispatch        Outbound event dispatcher waking coder/reviewer workers
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
+  backup          Online SQLite backups, retention pruning, and log rotation
+  smoke           Lightweight synthetic smoke checks for CLIs/daemons/MCP
   watchdog        Bounded local service health watchdog
   live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
   hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync)
@@ -60,6 +64,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dispatch": dispatcher.main,
         "ops-notify": ops_notify.main,
         "deploy-watcher": deploy_watcher.main,
+        "backup": backup.main,
+        "smoke": smoke.main,
         "watchdog": watchdog.main,
         "live-checkout": live_checkout.main,
     }
