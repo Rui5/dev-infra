@@ -41,7 +41,7 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
 
     def _setup_repo(self, base: Path) -> tuple[Path, Path]:
         origin = base / "origin.git"
-        _git(base, "init", "--bare", str(origin))
+        _git(base, "init", "-b", "main", "--bare", str(origin))
         repo = base / "app"
         _git(base, "clone", str(origin), str(repo))
         _git(repo, "checkout", "-b", "main")

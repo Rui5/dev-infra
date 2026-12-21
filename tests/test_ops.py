@@ -193,7 +193,7 @@ class OpsAndInitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             origin = root / "origin.git"
-            _git(root, "init", "--bare", str(origin))
+            _git(root, "init", "-b", "main", "--bare", str(origin))
 
             repo = root / "app"
             _git(root, "clone", str(origin), str(repo))
@@ -227,7 +227,7 @@ class OpsAndInitTests(unittest.TestCase):
 
             # Push v2 from a second clone
             pusher = root / "pusher"
-            _git(root, "clone", str(origin), str(pusher))
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
             _git(pusher, "config", "user.name", "Synthetic")
             _git(pusher, "config", "user.email", "dev@example.invalid")
             (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")
