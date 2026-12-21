@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 
 from dev_infra.land_branch import land_branch
@@ -70,6 +73,39 @@ class ShipAndLandTests(unittest.TestCase):
             landed = land_branch(repo, "feat/x", push=False, verify_tier="1")
             self.assertTrue(landed["deleted_branch"])
             self.assertTrue((repo / "hello.txt").is_file())
+
+    def test_reusable_pr_auto_merge_workflow_check_run_script(self) -> None:
+        workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+        text = workflow_path.read_text(encoding="utf-8")
+        self.assertNotIn('| REQUIRED="$REQUIRED_CHECK" python3 - <<', text)
+        self.assertIn("CHECKS_JSON", text)
+
+        start_marker = "CHECKS_JSON=\"$checks_json\" REQUIRED=\"$REQUIRED_CHECK\" python3 - <<'PY'\n"
+        start = text.index(start_marker) + len(start_marker)
+        end = text.index("\n          PY\n", start)
+        snippet = textwrap.dedent(text[start:end])
+
+        cases = [
+            ([{"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": "success"}], "SUCCESS"),
+            ([{"id": 2, "name": "tier0-ci / tier0-ci", "status": "completed", "conclusion": "success"}], "SUCCESS"),
+            ([{"id": 3, "name": "tier0-ci / tier0-ci", "status": "in_progress", "conclusion": None}], "PENDING"),
+            ([{"id": 4, "name": "tier0-ci / tier0-ci", "status": "completed", "conclusion": "failure"}], "FAILURE"),
+            ([{"id": 5, "name": "other / job", "status": "completed", "conclusion": "success"}], "PENDING"),
+        ]
+        for check_runs, expected in cases:
+            env = {
+                **os.environ,
+                "CHECKS_JSON": json.dumps({"check_runs": check_runs}),
+                "REQUIRED": "tier0-ci",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", snippet],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.stdout.strip(), expected, msg=str(check_runs))
 
 
 if __name__ == "__main__":

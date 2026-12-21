@@ -103,14 +103,18 @@ jobs:
             fi
 
             deadline=$((SECONDS + 300))
+            check_state="PENDING"
             while (( SECONDS < deadline )); do
+              checks_json="$(gh api "repos/$REPO_FULL/commits/$head_sha/check-runs?per_page=100")"
               check_state="$(
-                gh api "repos/$REPO_FULL/commits/$head_sha/check-runs" \
-                | REQUIRED="$REQUIRED_CHECK" python3 - <<'PY'
-          import json, os, sys
-          data = json.load(sys.stdin)
+                CHECKS_JSON="$checks_json" REQUIRED="$REQUIRED_CHECK" python3 - <<'PY'
+          import json, os
+          data = json.loads(os.environ["CHECKS_JSON"])
           req = os.environ["REQUIRED"]
-          runs = [r for r in data.get("check_runs", []) if r.get("name") == req]
+          runs = [
+              r for r in data.get("check_runs", [])
+              if r.get("name") == req or str(r.get("name") or "").endswith(f" / {req}")
+          ]
           if not runs:
               print("PENDING")
           else:
@@ -130,6 +134,11 @@ jobs:
               fi
               sleep 10
             done
+
+            if [[ "$check_state" != "SUCCESS" ]]; then
+              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge timed out waiting for required check \`$REQUIRED_CHECK\` (last state: \`${check_state:-UNKNOWN}\`)."
+              exit 1
+            fi
 
             if gh pr merge "$PR_NUMBER" --repo "$REPO_FULL" --squash --delete-branch --match-head-commit "$head_sha"; then
               merged=true
