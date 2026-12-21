@@ -12,6 +12,7 @@ import sys
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from dev_infra import backup
 from dev_infra.commit_safety import scan_git_range
 from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
 from dev_infra.fs import (
@@ -93,6 +94,7 @@ def run_poll(
     dry_run: bool = False,
     now: Optional[datetime] = None,
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Poll remote branch, verify in detached worktree, fast-forward, and reload or rollback."""
@@ -178,12 +180,29 @@ def run_poll(
                     "changed_files": changed_files,
                 }
 
-            # Detached worktree verification before touching main checkout.
+            # Detached worktree verification (build + tier1) before touching main checkout.
             cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
             verify_wt = cfg.paths.worktree_root / f"deploy-verify-{secrets.token_hex(4)}"
+            build_ok = True
+            build_msg = ""
             try:
                 _run_git(cfg.repo_root, ["worktree", "add", "--detach", str(verify_wt), remote_sha], runner=runner)
-                ok, verify_msg = run_verify(verify_wt, cfg, tier="1", runner=runner)
+                if cfg.ops.build_command:
+                    bproc = runner(
+                        list(cfg.ops.build_command),
+                        cwd=verify_wt,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=cfg.ops.restart_timeout_seconds,
+                    )
+                    if bproc.returncode != 0:
+                        build_ok = False
+                        build_msg = (bproc.stderr or bproc.stdout or f"build exit {bproc.returncode}").strip()[-400:]
+                if build_ok:
+                    ok, verify_msg = run_verify(verify_wt, cfg, tier="1", runner=runner)
+                else:
+                    ok, verify_msg = False, build_msg
             finally:
                 if verify_wt.exists():
                     _run_git(cfg.repo_root, ["worktree", "remove", "--force", str(verify_wt)], check=False, runner=runner)
@@ -192,15 +211,32 @@ def run_poll(
                 blocked.add(remote_sha)
                 state["blocked_shas"] = sorted(blocked)
                 atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                fail_state = "build_failed" if not build_ok else "verify_failed"
                 status = {
                     "project": cfg.project,
-                    "state": "verify_failed",
+                    "state": fail_state,
                     "sha": remote_sha,
                     "detail": verify_msg,
                     "ts": _now_iso(),
                 }
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-                send_ops_notification("remote update failed verification and was not deployed.", project=cfg.project, source="deploy", runner=runner)
+                send_ops_notification(
+                    f"remote update failed ({fail_state}) and was not deployed.",
+                    project=cfg.project,
+                    source="deploy",
+                    severity="urgent",
+                    runner=runner,
+                )
+                if incident_hook is not None and cfg.ops.auto_file_incidents:
+                    incident_hook(
+                        cfg,
+                        source="deploy",
+                        fingerprint=f"deploy:{fail_state}:{remote_sha[:12]}",
+                        title=f"Deploy {fail_state} for {remote_sha[:8]}",
+                        detail=verify_msg,
+                        failing_sha=remote_sha,
+                        runner=runner,
+                    )
                 return status
 
             _run_git(cfg.repo_root, ["merge", "--ff-only", remote_sha], runner=runner)
@@ -213,13 +249,55 @@ def run_poll(
             if action == "pull_only_manual_reload":
                 status = {"project": cfg.project, "state": "manual_reload_required", "action": action, "sha": remote_sha, "ts": _now_iso()}
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-                send_ops_notification("updated main; manual service reload required.", project=cfg.project, source="deploy", runner=runner)
+                send_ops_notification(
+                    "updated main; manual service reload required.",
+                    project=cfg.project,
+                    source="deploy",
+                    severity="action",
+                    runner=runner,
+                )
                 return status
 
-            # pull_and_reload
+            # pull_and_reload: stop -> pre-deploy DB snapshot -> build -> migrate -> start -> health probe
             if cfg.ops.stop_command:
                 runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
-            if cfg.ops.start_command:
+
+            saved_snapshots: list[tuple[Path, Path]] = []
+            if cfg.ops.pre_deploy_snapshot_dbs:
+                snap_dir = cfg.paths.data_root / "backups/pre-deploy" / (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+                for rel in cfg.ops.pre_deploy_snapshot_dbs:
+                    src_db = cfg.paths.data_root / rel
+                    if src_db.exists():
+                        dest_db = snap_dir / Path(rel).name
+                        backup.snapshot_sqlite_db(src_db, dest_db, repo_root=cfg.repo_root)
+                        saved_snapshots.append((src_db, dest_db))
+
+            fail_reason: Optional[str] = None
+            if cfg.ops.build_command:
+                bp = runner(
+                    list(cfg.ops.build_command),
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                )
+                if bp.returncode != 0:
+                    fail_reason = "build_failed"
+
+            if fail_reason is None and cfg.ops.migrate_command:
+                mp = runner(
+                    list(cfg.ops.migrate_command),
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                )
+                if mp.returncode != 0:
+                    fail_reason = "migrate_failed"
+
+            if fail_reason is None and cfg.ops.start_command:
                 start_proc = runner(
                     list(cfg.ops.start_command),
                     cwd=cfg.repo_root,
@@ -228,30 +306,37 @@ def run_poll(
                     text=True,
                     timeout=cfg.ops.restart_timeout_seconds,
                 )
-            else:
-                start_proc = subprocess.CompletedProcess([], 0, "", "")
+                if start_proc.returncode != 0:
+                    fail_reason = "start_failed"
 
             health_ok = True
             health_detail = "no_health_url"
-            if cfg.ops.health_url:
+            if fail_reason is None and cfg.ops.health_url:
                 health_ok, health_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                if not health_ok:
+                    fail_reason = "health_failed"
 
-            if start_proc.returncode == 0 and health_ok:
+            if fail_reason is None:
                 status = {
                     "project": cfg.project,
                     "state": "reloaded",
                     "action": action,
                     "sha": remote_sha,
                     "health": health_detail,
+                    "snapshots": len(saved_snapshots),
                     "ts": _now_iso(),
                 }
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 return status
 
-            # Automatic rollback on reload/health failure.
+            # Automatic rollback (code + pre-deploy SQLite snapshots) on build/migrate/start/health failure.
             if cfg.ops.stop_command:
                 runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
             _run_git(cfg.repo_root, ["reset", "--hard", local_sha], runner=runner)
+            restored_count = 0
+            for orig_db, snap_db in saved_snapshots:
+                backup.restore_sqlite_snapshot(snap_db, orig_db, repo_root=cfg.repo_root)
+                restored_count += 1
             if cfg.ops.start_command:
                 runner(list(cfg.ops.start_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
             blocked.add(remote_sha)
@@ -260,13 +345,31 @@ def run_poll(
             status = {
                 "project": cfg.project,
                 "state": "rolled_back",
+                "reason": fail_reason,
                 "failed_sha": remote_sha,
                 "restored_sha": local_sha,
+                "restored_snapshots": restored_count,
                 "health": health_detail,
                 "ts": _now_iso(),
             }
             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-            send_ops_notification("deploy failed health check and rolled back.", project=cfg.project, source="deploy", runner=runner)
+            send_ops_notification(
+                f"deploy rolled back ({fail_reason}) for {remote_sha[:8]}.",
+                project=cfg.project,
+                source="deploy",
+                severity="urgent",
+                runner=runner,
+            )
+            if incident_hook is not None and cfg.ops.auto_file_incidents:
+                incident_hook(
+                    cfg,
+                    source="deploy",
+                    fingerprint=f"deploy:rollback:{remote_sha[:12]}",
+                    title=f"Deploy rolled back ({fail_reason}) for {remote_sha[:8]}",
+                    detail=f"Rolled back to {local_sha[:8]}; health={health_detail}; restored_snapshots={restored_count}",
+                    failing_sha=remote_sha,
+                    runner=runner,
+                )
             return status
     except LockBusy:
         return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
@@ -327,6 +430,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plist = install_launch_agent(repo, devkit_bin=devkit_bin)
         print(json.dumps({"installed_plist": str(plist)}, indent=2))
         return 0
-    result = run_poll(repo, dry_run=args.dry_run)
+    from dev_infra import incidents
+
+    result = run_poll(repo, dry_run=args.dry_run, incident_hook=incidents.file_incident_issue)
     print(json.dumps(result, indent=2))
     return 0 if result.get("state") not in ("verify_failed", "rolled_back", "commit_safety_blocked", "non_fast_forward") else 1

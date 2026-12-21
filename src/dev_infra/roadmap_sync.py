@@ -303,11 +303,117 @@ def sync_issues_to_roadmap(
     return {"mode": "issues-to-roadmap", "apply": apply, "changed": changed, "issue_count": len(issues)}
 
 
+_TAG_HINT_RE = re.compile(r"\((risk:(?:high|medium|low)|auto:(?:design|ready)|type:feature)\)")
+
+
+def _infer_issue_labels(line: str, default_label: str) -> list[str]:
+    hints = _TAG_HINT_RE.findall(line)
+    labels: list[str] = []
+    for h in hints:
+        if h not in labels:
+            labels.append(h)
+    has_auto = any(lbl.startswith("auto:") for lbl in labels)
+    if not has_auto:
+        labels.insert(0, "auto:design" if "risk:high" in labels else default_label)
+    return labels
+
+
+def _parse_created_issue_number(output: str) -> int:
+    for token in reversed(output.strip().rstrip("/").split("/")):
+        if token.isdigit():
+            return int(token)
+    return 0
+
+
+def create_issues_from_roadmap(
+    repo: Path,
+    *,
+    repo_slug: Optional[str] = None,
+    apply: bool = False,
+    default_label: str = "auto:ready",
+    gh_bin: Optional[str] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Promote unlinked numbered ROADMAP items into GitHub Issues, deduping by title and rewriting [#N] links."""
+    cfg = load_project_config(repo)
+    slug = repo_slug or cfg.repo
+    if not slug:
+        raise ValueError("GitHub repo slug required (--repo or .dev-infra.json['repo'])")
+    rm_path = repo / cfg.roadmap.path
+    text = rm_path.read_text(encoding="utf-8")
+    parsed = parse_roadmap(text, cfg)
+    if parsed.marker_error:
+        raise SafetyViolation(f"Marker integrity error in {cfg.roadmap.path}: {parsed.marker_error}")
+    if scan_content(cfg.roadmap.path, text.encode("utf-8"), cfg=cfg):
+        raise SafetyViolation(f"{cfg.roadmap.path} failed commit-safety scan")
+
+    existing = _fetch_issues(slug, gh_bin=gh_bin, runner=runner)
+    by_title = {
+        str(item.get("title") or "").strip().lower(): int(item["number"])
+        for item in existing
+        if item.get("title") and item.get("number")
+    }
+
+    lines = text.splitlines()
+    planned: list[dict[str, Any]] = []
+    created_issues: list[int] = []
+    linked_existing: list[int] = []
+    gh = resolve_gh_bin(gh_bin) if apply else ""
+
+    for item in parsed.unlinked_items:
+        idx = item.line_number - 1
+        if idx < 0 or idx >= len(lines):
+            continue
+        raw_line = lines[idx]
+        labels = _infer_issue_labels(raw_line, default_label)
+        norm_title = item.title.strip().lower()
+        body = (
+            f"Promoted from `{cfg.roadmap.path}` ({item.section}).\n\n"
+            f"Context:\n> {raw_line.strip()}\n"
+        )
+        if scan_content("<content>", f"{item.title}\n{body}".encode("utf-8"), cfg=cfg, check_path_allowlist=False):
+            raise SafetyViolation(f"Outgoing issue content for '{item.title}' failed commit-safety scan")
+
+        if norm_title in by_title:
+            num = by_title[norm_title]
+            linked_existing.append(num)
+            lines[idx] = f"{raw_line.rstrip()} ([#{num}](https://github.com/{slug}/issues/{num}))"
+            continue
+
+        planned.append({"title": item.title, "section": item.section, "labels": labels})
+        if apply:
+            cmd = [gh, "issue", "create", "--repo", slug, "--title", item.title, "--body", body]
+            for lbl in labels:
+                cmd.extend(["--label", lbl])
+            proc = runner(cmd, check=True, capture_output=True, text=True)
+            num = _parse_created_issue_number(proc.stdout or "")
+            if num:
+                created_issues.append(num)
+                by_title[norm_title] = num
+                lines[idx] = f"{raw_line.rstrip()} ([#{num}](https://github.com/{slug}/issues/{num}))"
+
+    if apply and (created_issues or linked_existing):
+        new_text = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        if scan_content(cfg.roadmap.path, new_text.encode("utf-8"), cfg=cfg):
+            raise SafetyViolation(f"Updated {cfg.roadmap.path} failed commit-safety scan")
+        rm_path.write_text(new_text, encoding="utf-8")
+
+    return {
+        "mode": "create-issues",
+        "apply": apply,
+        "planned": planned,
+        "created_issues": created_issues,
+        "linked_existing": linked_existing,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Two-way split-ownership sync between ROADMAP.md and GitHub Issues.")
-    parser.add_argument("action", choices=("roadmap-to-issues", "issues-to-roadmap", "check"))
+    parser.add_argument("action", choices=("roadmap-to-issues", "issues-to-roadmap", "create-issues", "check"))
     parser.add_argument("--repo-dir", default=".", help="Local git repo directory (default: cwd)")
     parser.add_argument("--repo", dest="repo_slug", default=None, help="GitHub owner/name override")
+    parser.add_argument("--create-issues", action="store_true", help="Create GitHub issues for unlinked items before syncing")
+    parser.add_argument("--default-label", default="auto:ready", help="Default queue label when creating issues")
     parser.add_argument("--apply", action="store_true", help="Write changes (default is dry-run)")
     args = parser.parse_args(argv)
 
@@ -319,8 +425,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = check_roadmap_offline(text, cfg)
             print(json.dumps(result, indent=2))
             return 0 if result["ok"] else 1
-        if args.action == "roadmap-to-issues":
+        if args.action == "create-issues":
+            result = create_issues_from_roadmap(
+                repo_dir,
+                repo_slug=args.repo_slug,
+                apply=args.apply,
+                default_label=args.default_label,
+            )
+        elif args.action == "roadmap-to-issues":
+            created: Optional[dict[str, Any]] = None
+            if args.create_issues:
+                created = create_issues_from_roadmap(
+                    repo_dir,
+                    repo_slug=args.repo_slug,
+                    apply=args.apply,
+                    default_label=args.default_label,
+                )
             result = sync_roadmap_to_issues(repo_dir, repo_slug=args.repo_slug, apply=args.apply)
+            if created is not None:
+                result["created"] = created
         else:
             result = sync_issues_to_roadmap(repo_dir, repo_slug=args.repo_slug, apply=args.apply)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:

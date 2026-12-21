@@ -1,0 +1,42 @@
+name: Reusable Owner PR and Design Commands
+
+on:
+  workflow_call:
+    inputs:
+      allowed_actor:
+        type: string
+        required: true
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  pr-commands:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'issue_comment' && github.actor == inputs.allowed_actor
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO_FULL: ${{ github.repository }}
+      TARGET_NUMBER: ${{ github.event.issue.number }}
+      IS_PR: ${{ github.event.issue.pull_request != null }}
+      COMMENT_BODY: ${{ github.event.comment.body || '' }}
+    steps:
+      - name: Route /revise and /approve-design commands
+        shell: bash
+        run: |
+          set -euo pipefail
+          first_token="$(python3 -c 'import os; t=os.environ.get("COMMENT_BODY","").strip().split(); print(t[0].lower() if t else "")')"
+          if [[ "$IS_PR" == "true" && "$first_token" == "/revise" ]]; then
+            gh pr edit "$TARGET_NUMBER" --repo "$REPO_FULL" \
+              --remove-label "review:needed" \
+              --remove-label "review:passed" \
+              --add-label "review:changes-requested"
+          elif [[ "$IS_PR" == "false" && "$first_token" == "/approve-design" ]]; then
+            gh issue edit "$TARGET_NUMBER" --repo "$REPO_FULL" \
+              --remove-label "auto:design" \
+              --remove-label "auto:design-posted" \
+              --add-label "auto:ready"
+          else
+            echo "Ignoring non-matching comment."
+          fi

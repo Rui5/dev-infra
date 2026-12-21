@@ -52,6 +52,7 @@ class VerifyConfig:
     tier1: Optional[tuple[str, ...]] = None
     tier2: Optional[tuple[str, ...]] = None
     eval_cmd: Optional[tuple[str, ...]] = None
+    smoke: Optional[tuple[str, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,14 @@ class AutofixConfig:
     max_fix_retries: int = 1
     max_consecutive_failures: int = 3
     phase_timeouts_seconds: dict[str, int] = field(
-        default_factory=lambda: {"red": 600, "green": 900, "review": 300, "design": 450}
+        default_factory=lambda: {
+            "red": 600,
+            "green": 900,
+            "review": 300,
+            "design": 450,
+            "design_review": 300,
+            "arbiter": 300,
+        }
     )
     phase_models: dict[str, Optional[str]] = field(
         default_factory=lambda: {"red": None, "green": None, "review": None, "design": None}
@@ -81,6 +89,21 @@ class AutofixConfig:
     phase_efforts: dict[str, Optional[str]] = field(
         default_factory=lambda: {"red": None, "green": None, "review": None, "design": None}
     )
+    coder_model: Optional[str] = None
+    coder_effort: Optional[str] = None
+    coder_step_up_model: Optional[str] = None
+    coder_step_up_effort: Optional[str] = None
+    reviewer_model: Optional[str] = None
+    reviewer_effort: Optional[str] = None
+    arbiter_model: Optional[str] = None
+    arbiter_effort: Optional[str] = None
+    max_review_rounds: int = 5
+    max_stall_rounds: int = 2
+    dispatch_interval_seconds: int = 45
+    tier3_auto_ship: bool = False
+    tier3_max_non_test_loc: int = 200
+    design_auto_promote: bool = True
+    transient_retries: int = 2
     timezone: str = "America/Los_Angeles"
     schedule_times: tuple[str, ...] = ("04:30", "10:30", "16:30", "22:30")
     backup_quiet_start: str = "02:45"
@@ -103,6 +126,14 @@ class OpsConfig:
     health_url: Optional[str] = None
     start_command: Optional[tuple[str, ...]] = None
     stop_command: Optional[tuple[str, ...]] = None
+    build_command: Optional[tuple[str, ...]] = None
+    migrate_command: Optional[tuple[str, ...]] = None
+    pre_deploy_snapshot_dbs: tuple[str, ...] = ()
+    backup_retention_count: int = 14
+    max_log_bytes: int = 5 * 1024 * 1024
+    auto_file_incidents: bool = False
+    quiet_hours_start: str = "23:00"
+    quiet_hours_end: str = "08:00"
     app_reload_paths: tuple[str, ...] = ("src/",)
     manual_reload_paths: tuple[str, ...] = ()
     managed_agents: tuple[str, ...] = ()
@@ -348,6 +379,7 @@ def load_project_config(
         tier1=_as_str_tuple(raw_verify.get("tier1"), "verify.tier1", allow_none=True),
         tier2=_as_str_tuple(raw_verify.get("tier2"), "verify.tier2", allow_none=True),
         eval_cmd=_as_str_tuple(raw_verify.get("eval"), "verify.eval", allow_none=True),
+        smoke=_as_str_tuple(raw_verify.get("smoke"), "verify.smoke", allow_none=True),
     )
 
     high_risk_paths = _as_str_tuple(
@@ -392,6 +424,19 @@ def load_project_config(
     sched_tuple = _as_str_tuple(sched_raw, "autofix.schedule_times") or ()
     for item in sched_tuple:
         _validate_hhmm(item, "autofix.schedule_times")
+    def _opt_str(val: Any) -> Optional[str]:
+        if val is None:
+            return None
+        s = str(val).strip()
+        return s or None
+
+    coder_model = _opt_str(raw_af.get("coder_model")) or phase_models.get("green")
+    coder_effort = _opt_str(raw_af.get("coder_effort")) or phase_efforts.get("green")
+    reviewer_model = _opt_str(raw_af.get("reviewer_model")) or phase_models.get("review")
+    reviewer_effort = _opt_str(raw_af.get("reviewer_effort")) or phase_efforts.get("review")
+    arbiter_model = _opt_str(raw_af.get("arbiter_model")) or reviewer_model
+    arbiter_effort = _opt_str(raw_af.get("arbiter_effort")) or reviewer_effort
+
     autofix = AutofixConfig(
         agy_project=(
             str(raw_af["agy_project"]).strip()
@@ -409,13 +454,40 @@ def load_project_config(
         max_open_auto_prs=_as_positive_int(raw_af.get("max_open_auto_prs", 2), "autofix.max_open_auto_prs"),
         max_issues_per_run=_as_positive_int(raw_af.get("max_issues_per_run", 1), "autofix.max_issues_per_run"),
         max_non_test_loc=_as_positive_int(raw_af.get("max_non_test_loc", 400), "autofix.max_non_test_loc"),
-        max_fix_retries=_as_positive_int(raw_af.get("max_fix_retries", 1), "autofix.max_fix_retries"),
+        max_fix_retries=(
+            raw_af["max_fix_retries"]
+            if isinstance(raw_af.get("max_fix_retries"), int) and not isinstance(raw_af.get("max_fix_retries"), bool) and raw_af["max_fix_retries"] >= 0
+            else _as_positive_int(raw_af.get("max_fix_retries", 1), "autofix.max_fix_retries")
+        ),
         max_consecutive_failures=_as_positive_int(
             raw_af.get("max_consecutive_failures", 3), "autofix.max_consecutive_failures"
         ),
         phase_timeouts_seconds=phase_timeouts,
         phase_models=phase_models,
         phase_efforts=phase_efforts,
+        coder_model=coder_model,
+        coder_effort=coder_effort,
+        coder_step_up_model=_opt_str(raw_af.get("coder_step_up_model")),
+        coder_step_up_effort=_opt_str(raw_af.get("coder_step_up_effort")),
+        reviewer_model=reviewer_model,
+        reviewer_effort=reviewer_effort,
+        arbiter_model=arbiter_model,
+        arbiter_effort=arbiter_effort,
+        max_review_rounds=_as_positive_int(raw_af.get("max_review_rounds", 5), "autofix.max_review_rounds"),
+        max_stall_rounds=_as_positive_int(raw_af.get("max_stall_rounds", 2), "autofix.max_stall_rounds"),
+        dispatch_interval_seconds=_as_positive_int(
+            raw_af.get("dispatch_interval_seconds", 45), "autofix.dispatch_interval_seconds"
+        ),
+        tier3_auto_ship=bool(raw_af.get("tier3_auto_ship", False)),
+        tier3_max_non_test_loc=_as_positive_int(
+            raw_af.get("tier3_max_non_test_loc", 200), "autofix.tier3_max_non_test_loc"
+        ),
+        design_auto_promote=bool(raw_af.get("design_auto_promote", True)),
+        transient_retries=(
+            raw_af["transient_retries"]
+            if isinstance(raw_af.get("transient_retries"), int) and not isinstance(raw_af.get("transient_retries"), bool) and raw_af["transient_retries"] >= 0
+            else _as_positive_int(raw_af.get("transient_retries", 2), "autofix.transient_retries")
+        ),
         timezone=str(raw_af.get("timezone", "America/Los_Angeles")),
         schedule_times=sched_tuple,
         backup_quiet_start=_validate_hhmm(raw_af.get("backup_quiet_start", "02:45"), "autofix.backup_quiet_start"),
@@ -466,6 +538,19 @@ def load_project_config(
         health_url=(str(raw_ops["health_url"]).strip() if raw_ops.get("health_url") else None),
         start_command=_as_str_tuple(raw_ops.get("start_command"), "ops.start_command", allow_none=True),
         stop_command=_as_str_tuple(raw_ops.get("stop_command"), "ops.stop_command", allow_none=True),
+        build_command=_as_str_tuple(raw_ops.get("build_command"), "ops.build_command", allow_none=True),
+        migrate_command=_as_str_tuple(raw_ops.get("migrate_command"), "ops.migrate_command", allow_none=True),
+        pre_deploy_snapshot_dbs=_as_str_tuple(
+            raw_ops.get("pre_deploy_snapshot_dbs", []), "ops.pre_deploy_snapshot_dbs"
+        )
+        or (),
+        backup_retention_count=_as_positive_int(
+            raw_ops.get("backup_retention_count", 14), "ops.backup_retention_count"
+        ),
+        max_log_bytes=_as_positive_int(raw_ops.get("max_log_bytes", 5 * 1024 * 1024), "ops.max_log_bytes"),
+        auto_file_incidents=bool(raw_ops.get("auto_file_incidents", False)),
+        quiet_hours_start=_validate_hhmm(raw_ops.get("quiet_hours_start", "23:00"), "ops.quiet_hours_start"),
+        quiet_hours_end=_validate_hhmm(raw_ops.get("quiet_hours_end", "08:00"), "ops.quiet_hours_end"),
         app_reload_paths=_as_str_tuple(
             raw_ops.get("app_reload_paths", ["src/"]), "ops.app_reload_paths"
         )

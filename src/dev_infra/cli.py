@@ -7,14 +7,19 @@ from typing import Optional, Sequence
 
 from dev_infra import (
     autofix_worker,
+    backup,
     commit_safety,
     deploy_watcher,
+    dispatcher,
+    fleet,
     init_project,
     land_branch,
     live_checkout,
     ops_notify,
+    reviewer_worker,
     roadmap_sync,
     ship_pr,
+    smoke,
     watchdog,
 )
 from dev_infra.hooks import command_guard, main_checkout_guard, roadmap_sync_hook
@@ -28,9 +33,15 @@ Commands:
   land-branch     Fast-forward land a verified local branch onto default_branch
   roadmap-sync    Two-way split-ownership sync between ROADMAP.md and GitHub Issues
   autofix         Bounded TDD auto-fix & mini-design worker for GitHub Issues
+  coder           Specialized Coder worker (issues + PR review revisions)
+  reviewer        Read-only adversarial PR Reviewer worker (monotonic ratchet)
+  dispatch        Outbound event dispatcher waking coder/reviewer workers
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
+  backup          Online SQLite backups, retention pruning, and log rotation
+  smoke           Lightweight synthetic smoke checks for CLIs/daemons/MCP
   watchdog        Bounded local service health watchdog
+  fleet           Host-level project registry and status dashboard
   live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
   hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync)
 """
@@ -50,9 +61,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "land-branch": land_branch.main,
         "roadmap-sync": roadmap_sync.main,
         "autofix": autofix_worker.main,
+        "coder": autofix_worker.coder_main,
+        "reviewer": reviewer_worker.main,
+        "dispatch": dispatcher.main,
         "ops-notify": ops_notify.main,
         "deploy-watcher": deploy_watcher.main,
+        "backup": backup.main,
+        "smoke": smoke.main,
         "watchdog": watchdog.main,
+        "fleet": fleet.main,
         "live-checkout": live_checkout.main,
     }
     if cmd in dispatch:

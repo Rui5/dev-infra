@@ -107,11 +107,11 @@ def is_low_risk_command(command: str, *, cfg: Optional[ProjectConfig] = None) ->
         return False, "Only read-only gh view/list/status commands are auto-allowed"
 
     if head == "devkit":
-        if len(tokens) >= 2 and tokens[1] in _SAFE_DEVKIT_SUBS:
+        if len(tokens) >= 2 and tokens[1] in ("commit-safety", "roadmap-sync", "smoke"):
             if "--apply" in tokens or "--install-hook" in tokens:
                 return False, "Mutating devkit flags require approval"
             return True, f"Read-only devkit {tokens[1]}"
-        if len(tokens) >= 3 and tokens[1] in ("ship-pr", "land-branch", "autofix", "deploy-watcher", "watchdog", "live-checkout", "ops-notify"):
+        if len(tokens) >= 3 and tokens[1] in ("ship-pr", "land-branch", "autofix", "coder", "reviewer", "dispatch", "deploy-watcher", "backup", "watchdog", "fleet", "live-checkout", "ops-notify"):
             if tokens[2] == "status" or "--dry-run" in tokens:
                 return True, f"Read-only/dry-run devkit {tokens[1]}"
         return False, "Mutating devkit command requires approval"

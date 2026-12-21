@@ -65,6 +65,99 @@ class OpsAndInitTests(unittest.TestCase):
             os.chmod(cfg_file, 0o644)
             self.assertIsNone(ops_notify.load_ops_notify_config(cfg_file))
 
+    def test_ops_notify_structured_json_severity_quiet_hours_and_scrub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out_file = root / "relay.json"
+            relay = root / "json-relay.py"
+            relay.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({str(out_file)!r}, 'w', encoding='utf-8').write(sys.stdin.read())\n",
+                encoding="utf-8",
+            )
+            os.chmod(relay, 0o700)
+
+            cfg_file = root / "ops-notify.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "channel": "telegram",
+                        "format": "json",
+                        "command": str(relay),
+                        "quiet_hours_start": "23:00",
+                        "quiet_hours_end": "08:00",
+                        "timezone": "UTC",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_file, 0o600)
+
+            # Action during quiet hours (01:00 UTC) -> silent=True
+            night = datetime(2026, 6, 1, 1, 0, tzinfo=timezone.utc)
+            res_action = ops_notify.send_ops_notification(
+                "PR #7 ready",
+                project="svc",
+                source="reviewer",
+                severity="action",
+                url="https://github.com/example-owner/svc/pull/7",
+                actions=[{"label": "Ship", "kind": "pr_comment", "body": "/ship"}],
+                repo="example-owner/svc",
+                target_kind="pr",
+                target_number=7,
+                config_path=cfg_file,
+                desktop=False,
+                now=night,
+            )
+            self.assertTrue(res_action["external_sent"])
+            payload = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["severity"], "action")
+            self.assertTrue(payload["silent"])
+            self.assertEqual(payload["actions"][0]["label"], "Ship")
+
+            # Urgent during quiet hours -> NOT silent
+            ops_notify.send_ops_notification(
+                "Service down",
+                project="svc",
+                source="watchdog",
+                severity="urgent",
+                config_path=cfg_file,
+                desktop=False,
+                now=night,
+            )
+            p_urgent = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertFalse(p_urgent["silent"])
+
+            # Info during daytime -> always silent
+            day = datetime(2026, 6, 1, 14, 0, tzinfo=timezone.utc)
+            ops_notify.send_ops_notification(
+                "Tier 3 shipped",
+                project="svc",
+                source="reviewer",
+                severity="info",
+                config_path=cfg_file,
+                desktop=False,
+                now=day,
+            )
+            p_info = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertTrue(p_info["silent"])
+
+            # Secret token in message must be scrubbed (never sent raw)
+            tok = "gh" + "p_" + "C" * 24
+            ops_notify.send_ops_notification(
+                f"leak {tok}",
+                project="svc",
+                source="watchdog",
+                severity="urgent",
+                config_path=cfg_file,
+                desktop=False,
+                now=day,
+            )
+            p_scrub = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertNotIn(tok, p_scrub["message"])
+
     def test_watchdog_restarts_within_budget_and_alerts_when_exhausted(self) -> None:
         os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +193,7 @@ class OpsAndInitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             origin = root / "origin.git"
-            _git(root, "init", "--bare", str(origin))
+            _git(root, "init", "-b", "main", "--bare", str(origin))
 
             repo = root / "app"
             _git(root, "clone", str(origin), str(repo))
@@ -134,7 +227,7 @@ class OpsAndInitTests(unittest.TestCase):
 
             # Push v2 from a second clone
             pusher = root / "pusher"
-            _git(root, "clone", str(origin), str(pusher))
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
             _git(pusher, "config", "user.name", "Synthetic")
             _git(pusher, "config", "user.email", "dev@example.invalid")
             (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")

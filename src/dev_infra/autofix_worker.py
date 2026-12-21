@@ -37,10 +37,66 @@ AUTO_IN_PROGRESS = "auto:in-progress"
 AUTO_PR_OPENED = "auto:pr-opened"
 AUTO_DESIGN_POSTED = "auto:design-posted"
 AUTO_NEEDS_HUMAN = "auto:needs-human"
+TYPE_FEATURE = "type:feature"
+REVIEW_NEEDED = "review:needed"
+REVIEW_CHANGES_REQUESTED = "review:changes-requested"
+REVIEW_PASSED = "review:passed"
+TIER3_LABEL = "tier:3"
 
 
 class SafetyViolation(ValueError):
     """Raised when autofix diff or outgoing content violates guardrails."""
+
+
+class TransientError(RuntimeError):
+    """Raised on retryable network/API/timeout errors."""
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, (TransientError, TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("timeout", "timed out", "502", "503", "504", "rate limit", "connection reset", "temporarily unavailable"))
+
+
+def _edit_issue_labels(
+    gh: str,
+    repo_slug: str,
+    issue_num: int,
+    *,
+    add: Sequence[str] = (),
+    remove: Sequence[str] = (),
+    cwd: Path,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> None:
+    cmd = [gh, "issue", "edit", str(issue_num), "--repo", repo_slug]
+    for lbl in add:
+        cmd.extend(["--add-label", lbl])
+    for lbl in remove:
+        cmd.extend(["--remove-label", lbl])
+    if len(cmd) == 5:
+        return
+    runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
+
+
+def _edit_pr_labels(
+    gh: str,
+    repo_slug: str,
+    pr_num: int,
+    *,
+    add: Sequence[str] = (),
+    remove: Sequence[str] = (),
+    cwd: Path,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> None:
+    cmd = [gh, "pr", "edit", str(pr_num), "--repo", repo_slug]
+    for lbl in add:
+        cmd.extend(["--add-label", lbl])
+    for lbl in remove:
+        cmd.extend(["--remove-label", lbl])
+    if len(cmd) == 5:
+        return
+    runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
 
 
 def _now_iso() -> str:
@@ -133,7 +189,8 @@ def select_eligible_issue(
         if AUTO_DESIGN in labels:
             candidates.append((num, item, "design"))
         elif not design_only and AUTO_READY in labels and not is_high_risk:
-            candidates.append((num, item, "fix"))
+            mode = "feature" if TYPE_FEATURE in labels else "fix"
+            candidates.append((num, item, mode))
     if not candidates:
         return None
     candidates.sort(key=lambda tup: tup[0])
@@ -146,6 +203,7 @@ def build_agy_command(
     phase: str,
     prompt: str,
     *,
+    step_up: bool = False,
     agy_bin: str = "agy",
 ) -> list[str]:
     """Construct a strictly sandboxed Antigravity CLI invocation for a worker phase."""
@@ -160,10 +218,26 @@ def build_agy_command(
     cmd = [agy_bin, "--sandbox", "--settings", settings, "--disable-slash-commands"]
     if cfg.autofix.agy_project:
         cmd.extend(["--project", cfg.autofix.agy_project])
-    model = cfg.autofix.phase_models.get(phase)
+
+    if phase in ("red", "green"):
+        if step_up and cfg.autofix.coder_step_up_model:
+            model = cfg.autofix.coder_step_up_model
+            effort = cfg.autofix.coder_step_up_effort or cfg.autofix.coder_effort
+        else:
+            model = cfg.autofix.coder_model or cfg.autofix.phase_models.get(phase)
+            effort = cfg.autofix.coder_effort or cfg.autofix.phase_efforts.get(phase)
+    elif phase in ("review", "design_review"):
+        model = cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
+        effort = cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
+    elif phase == "arbiter":
+        model = cfg.autofix.arbiter_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
+        effort = cfg.autofix.arbiter_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
+    else:
+        model = cfg.autofix.phase_models.get(phase)
+        effort = cfg.autofix.phase_efforts.get(phase)
+
     if model:
         cmd.extend(["--model", model])
-    effort = cfg.autofix.phase_efforts.get(phase)
     if effort:
         cmd.extend(["--effort", effort])
     cmd.append(f"-p={prompt}")
@@ -263,31 +337,46 @@ def _invoke_phase(
     phase: str,
     prompt: str,
     *,
+    step_up: bool = False,
     agy_bin: str = "agy",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
-    cmd = build_agy_command(cfg, phase, prompt, agy_bin=agy_bin)
+    cmd = build_agy_command(cfg, phase, prompt, step_up=step_up, agy_bin=agy_bin)
     timeout = cfg.autofix.phase_timeouts_seconds.get(phase, 600)
-    proc = runner(
-        cmd,
-        cwd=work_dir,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=_sanitized_agy_env(),
-        timeout=timeout,
-    )
-    if proc.returncode != 0:
-        raise ValueError(f"phase_{phase}_failed: exit {proc.returncode}: {(proc.stderr or proc.stdout).strip()[-400:]}")
-    raw = (proc.stdout or "").strip()
-    if not raw:
-        raise ValueError(f"empty_agent_output in phase {phase}")
-    # Extract trailing JSON object if the agent emitted prose around it.
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError(f"invalid_json in phase {phase}")
-    return json.loads(raw[start : end + 1])
+    last_exc: Optional[Exception] = None
+    attempts = 1 + max(0, int(cfg.autofix.transient_retries))
+    for attempt in range(attempts):
+        try:
+            proc = runner(
+                cmd,
+                cwd=work_dir,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=_sanitized_agy_env(),
+                timeout=timeout,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[-400:]
+                err = ValueError(f"phase_{phase}_failed: exit {proc.returncode}: {detail}")
+                if attempt + 1 < attempts and _is_transient_error(err):
+                    last_exc = err
+                    continue
+                raise err
+            raw = (proc.stdout or "").strip()
+            if not raw:
+                raise ValueError(f"empty_agent_output in phase {phase}")
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start < 0 or end <= start:
+                raise ValueError(f"invalid_json in phase {phase}")
+            return json.loads(raw[start : end + 1])
+        except subprocess.TimeoutExpired as exc:
+            last_exc = TransientError(f"phase_{phase}_timeout: {exc}")
+            if attempt + 1 >= attempts:
+                raise last_exc from exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def _prepare_worker_dir(
@@ -321,17 +410,26 @@ def _prepare_worker_dir(
     return wt, True
 
 
+def _extract_pr_number(url: str) -> int:
+    for token in reversed(url.strip().rstrip("/").split("/")):
+        if token.isdigit():
+            return int(token)
+    return 0
+
+
 def run_once(
     repo: Path,
     *,
     dry_run: bool = False,
     design_only: bool = False,
     issue_override: Optional[int] = None,
+    split_review: bool = False,
+    design_reviewer_fn: Optional[Callable[..., dict[str, Any]]] = None,
     gh_bin: Optional[str] = None,
     agy_bin: str = "agy",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
-    """Execute one bounded autofix/design cycle."""
+    """Execute one bounded coder/autofix or mini-design cycle."""
     cfg = load_project_config(repo)
     if not cfg.repo:
         raise ValueError("Missing 'repo' slug in .dev-infra.json")
@@ -373,7 +471,7 @@ def run_once(
             )
             open_auto_prs = [
                 p for p in json.loads(open_prs_proc.stdout or "[]")
-                if str(p.get("headRefName", "")).startswith("autofix/")
+                if str(p.get("headRefName", "")).startswith(("autofix/", "coder/"))
             ]
             if not design_only and len(open_auto_prs) >= cfg.autofix.max_open_auto_prs:
                 status = {"project": cfg.project, "state": "deferred", "reason": "wip_cap_reached", "ts": _now_iso()}
@@ -408,6 +506,14 @@ def run_once(
 
             work_dir, ephemeral = _prepare_worker_dir(cfg, issue_num, mode, runner=runner)
             base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+            _edit_issue_labels(
+                gh,
+                cfg.repo,
+                issue_num,
+                add=[AUTO_IN_PROGRESS],
+                cwd=work_dir,
+                runner=runner,
+            )
             try:
                 if mode == "design":
                     prompt = (
@@ -427,50 +533,122 @@ def run_once(
                         capture_output=True,
                         text=True,
                     )
-                    status = {"project": cfg.project, "state": "design_posted", "issue": issue_num, "ts": _now_iso()}
+                    promoted = False
+                    if cfg.autofix.design_auto_promote and design_reviewer_fn is not None:
+                        dr_res = design_reviewer_fn(
+                            cfg.repo_root,
+                            issue,
+                            md,
+                            agy_bin=agy_bin,
+                            runner=runner,
+                        )
+                        if dr_res.get("verdict") == "promote":
+                            _edit_issue_labels(
+                                gh,
+                                cfg.repo,
+                                issue_num,
+                                add=[AUTO_READY],
+                                remove=[AUTO_IN_PROGRESS, AUTO_DESIGN],
+                                cwd=work_dir,
+                                runner=runner,
+                            )
+                            promoted = True
+                    if not promoted:
+                        _edit_issue_labels(
+                            gh,
+                            cfg.repo,
+                            issue_num,
+                            add=[AUTO_DESIGN_POSTED],
+                            remove=[AUTO_IN_PROGRESS],
+                            cwd=work_dir,
+                            runner=runner,
+                        )
+                    status = {
+                        "project": cfg.project,
+                        "state": "design_promoted" if promoted else "design_posted",
+                        "issue": issue_num,
+                        "ts": _now_iso(),
+                    }
                     state["consecutive_failures"] = 0
                 else:
-                    branch = f"autofix/issue-{issue_num}"
+                    is_feature = mode == "feature"
+                    branch = f"coder/issue-{issue_num}" if is_feature else f"autofix/issue-{issue_num}"
+                    title_prefix = "feat" if is_feature else "fix"
                     runner(["git", "checkout", "-B", branch], cwd=work_dir, check=True, capture_output=True, text=True)
+                    red_instruction = (
+                        f"Edit ONLY test files under {cfg.autofix.test_path_prefixes} to write acceptance tests from the Acceptance Criteria. "
+                        if is_feature
+                        else f"Edit ONLY test files under {cfg.autofix.test_path_prefixes} to reproduce the bug. "
+                    )
                     red_prompt = (
                         f"[Issue #{issue_num} | red] {issue_title}\n\n"
-                        f"Edit ONLY test files under {cfg.autofix.test_path_prefixes} to reproduce the bug. "
+                        f"{red_instruction}"
                         f"Return JSON {{status,test_files,test_targets,failure_summary}}.\n\n{issue.get('body', '')}"
                     )
                     red_out = _invoke_phase(work_dir, cfg, "red", red_prompt, agy_bin=agy_bin, runner=runner)
                     red_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="red", runner=runner)
                     frozen = hash_files(work_dir, red_out.get("test_files") or red_info["changed_files"])
 
-                    green_prompt = (
-                        f"[Issue #{issue_num} | green] {issue_title}\n\n"
-                        f"Fix the bug without modifying frozen test files {sorted(frozen)}. "
-                        f"Return JSON {{status,summary,changed_files}}."
-                    )
-                    green_out = _invoke_phase(work_dir, cfg, "green", green_prompt, agy_bin=agy_bin, runner=runner)
-                    verify_frozen_hashes(work_dir, frozen)
-                    green_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="green", runner=runner)
+                    last_green_err: Optional[Exception] = None
+                    green_out: dict[str, Any] = {}
+                    green_info: dict[str, Any] = {}
+                    verify_msg = ""
+                    max_attempts = 1 + max(0, int(cfg.autofix.max_fix_retries))
+                    for attempt in range(max_attempts):
+                        feedback = f"\n\nPrevious attempt failed: {last_green_err}" if last_green_err else ""
+                        green_prompt = (
+                            f"[Issue #{issue_num} | green] {issue_title}\n\n"
+                            f"{'Implement the feature' if is_feature else 'Fix the bug'} without modifying frozen test files {sorted(frozen)}."
+                            f"{feedback}\n"
+                            f"Return JSON {{status,summary,changed_files}}."
+                        )
+                        try:
+                            green_out = _invoke_phase(
+                                work_dir,
+                                cfg,
+                                "green",
+                                green_prompt,
+                                step_up=(attempt > 0),
+                                agy_bin=agy_bin,
+                                runner=runner,
+                            )
+                            verify_frozen_hashes(work_dir, frozen)
+                            green_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="green", runner=runner)
+                            ok, verify_msg = run_verify(work_dir, cfg, tier="1", runner=runner)
+                            if not ok:
+                                raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                            if cfg.verify.smoke:
+                                from dev_infra import smoke
+                                sm = smoke.run_smoke(work_dir, runner=runner)
+                                if not sm.get("ok"):
+                                    raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+                            if green_info["behavioral_touched"] and cfg.verify.eval_cmd:
+                                ev = runner(list(cfg.verify.eval_cmd), cwd=work_dir, check=False, capture_output=True, text=True)
+                                if ev.returncode != 0:
+                                    raise ValueError("eval_failed")
+                            last_green_err = None
+                            break
+                        except Exception as exc:
+                            last_green_err = exc
+                            if attempt + 1 >= max_attempts:
+                                raise
 
-                    ok, verify_msg = run_verify(work_dir, cfg, tier="1", runner=runner)
-                    if not ok:
-                        raise ValueError(f"tier1_verify_failed: {verify_msg}")
-                    if green_info["behavioral_touched"] and cfg.verify.eval_cmd:
-                        ev = runner(list(cfg.verify.eval_cmd), cwd=work_dir, check=False, capture_output=True, text=True)
-                        if ev.returncode != 0:
-                            raise ValueError("eval_failed")
-
-                    review_prompt = (
-                        f"[Issue #{issue_num} | review] {issue_title}\n\n"
-                        f"Adversarially review the diff against {base_ref} without editing files. "
-                        f"Return JSON {{verdict,summary,findings}}."
-                    )
-                    review_out = _invoke_phase(work_dir, cfg, "review", review_prompt, agy_bin=agy_bin, runner=runner)
-                    verify_frozen_hashes(work_dir, frozen)
-                    if review_out.get("verdict") != "approve":
-                        raise ValueError(f"review_rejected: {review_out.get('summary', '')}")
+                    review_verdict = "pending_external_review"
+                    if not split_review:
+                        review_prompt = (
+                            f"[Issue #{issue_num} | review] {issue_title}\n\n"
+                            f"Adversarially review the diff against {base_ref} without editing files. "
+                            f"Return JSON {{verdict,summary,findings}}."
+                        )
+                        review_out = _invoke_phase(work_dir, cfg, "review", review_prompt, agy_bin=agy_bin, runner=runner)
+                        verify_frozen_hashes(work_dir, frozen)
+                        if review_out.get("verdict") != "approve":
+                            raise ValueError(f"review_rejected: {review_out.get('summary', '')}")
+                        review_verdict = str(review_out.get("verdict"))
 
                     runner(["git", "add", "-A"], cwd=work_dir, check=True, capture_output=True, text=True)
                     runner(
-                        ["git", "commit", "-m", f"fix(#{issue_num}): {issue_title[:64]}"],
+                        ["git", "commit", "-m", f"{title_prefix}(#{issue_num}): {issue_title[:64]}"],
                         cwd=work_dir,
                         check=True,
                         capture_output=True,
@@ -484,14 +662,14 @@ def run_once(
                         text=True,
                     )
                     pr_body = (
-                        f"Draft autofix for #{issue_num}.\n\n"
+                        f"Draft {'feature' if is_feature else 'autofix'} for #{issue_num}.\n\n"
                         f"- Summary: {green_out.get('summary', '')}\n"
                         f"- Verification: {verify_msg}\n"
-                        f"- Review verdict: {review_out.get('verdict')}\n"
+                        f"- Review verdict: {review_verdict}\n"
                     )
                     if scan_content("<content>", pr_body.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
                         raise SafetyViolation("outgoing_pr_body_unsafe")
-                    runner(
+                    create_proc = runner(
                         [
                             gh,
                             "pr",
@@ -504,7 +682,7 @@ def run_once(
                             "--head",
                             branch,
                             "--title",
-                            f"fix(#{issue_num}): {issue_title}",
+                            f"{title_prefix}(#{issue_num}): {issue_title}",
                             "--body",
                             pr_body,
                         ],
@@ -513,9 +691,48 @@ def run_once(
                         capture_output=True,
                         text=True,
                     )
-                    status = {"project": cfg.project, "state": "pr_opened", "issue": issue_num, "branch": branch, "ts": _now_iso()}
+                    pr_num = _extract_pr_number(create_proc.stdout or "")
+                    _edit_issue_labels(
+                        gh,
+                        cfg.repo,
+                        issue_num,
+                        add=[AUTO_PR_OPENED],
+                        remove=[AUTO_IN_PROGRESS],
+                        cwd=work_dir,
+                        runner=runner,
+                    )
+                    if split_review and pr_num:
+                        pr_add = [REVIEW_NEEDED]
+                        if is_feature:
+                            pr_add.append(TYPE_FEATURE)
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=pr_add,
+                            cwd=work_dir,
+                            runner=runner,
+                        )
+                    status = {
+                        "project": cfg.project,
+                        "state": "pr_opened",
+                        "issue": issue_num,
+                        "pr": pr_num or None,
+                        "branch": branch,
+                        "mode": mode,
+                        "ts": _now_iso(),
+                    }
                     state["consecutive_failures"] = 0
             except Exception as exc:
+                _edit_issue_labels(
+                    gh,
+                    cfg.repo,
+                    issue_num,
+                    add=[AUTO_NEEDS_HUMAN],
+                    remove=[AUTO_IN_PROGRESS],
+                    cwd=work_dir,
+                    runner=runner,
+                )
                 state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
                 if state["consecutive_failures"] >= cfg.autofix.max_consecutive_failures:
                     state["paused"] = True
@@ -537,11 +754,225 @@ def run_once(
                 f"autofix {status['state']} (issue #{issue_num})",
                 project=cfg.project,
                 source="autofix",
+                severity="action" if status["state"] in ("failed", "design_posted") else "info",
                 runner=runner,
             )
             return status
     except LockBusy:
         return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def run_pr_revision(
+    repo: Path,
+    *,
+    pr_override: Optional[int] = None,
+    dry_run: bool = False,
+    gh_bin: Optional[str] = None,
+    agy_bin: str = "agy",
+    arbiter_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Address blocking review comments on an open PR labeled review:changes-requested."""
+    from dev_infra.reviewer_worker import parse_review_state
+
+    cfg = load_project_config(repo)
+    if not cfg.repo:
+        raise ValueError("Missing 'repo' slug in .dev-infra.json")
+    log_dir, _, status_path, lock_path = state_paths(cfg)
+    private_directory(log_dir, repo_root=cfg.repo_root)
+
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            gh = resolve_gh_bin(gh_bin)
+            prs_proc = runner(
+                [gh, "pr", "list", "--repo", cfg.repo, "--state", "open", "--json", "number,title,headRefName,headRefOid,labels,author,isDraft,url"],
+                cwd=cfg.repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            prs = json.loads(prs_proc.stdout or "[]")
+            selected: Optional[dict[str, Any]] = None
+            for pr in sorted(prs, key=lambda x: int(x.get("number", 0))):
+                num = int(pr.get("number", 0))
+                if pr_override is not None and num != pr_override:
+                    continue
+                labels = {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (pr.get("labels") or [])}
+                if REVIEW_CHANGES_REQUESTED in labels and AUTO_NEEDS_HUMAN not in labels:
+                    selected = pr
+                    break
+            if selected is None:
+                status = {"project": cfg.project, "state": "idle", "reason": "no_prs_need_revision", "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            pr_num = int(selected["number"])
+            pr_url = str(selected.get("url") or f"https://github.com/{cfg.repo}/pull/{pr_num}")
+            branch = str(selected.get("headRefName") or "")
+            if dry_run:
+                return {"project": cfg.project, "state": "dry_run", "pr": pr_num, "branch": branch}
+
+            view_proc = runner(
+                [gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments"],
+                cwd=cfg.repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rev_state = parse_review_state((json.loads(view_proc.stdout or "{}")).get("comments") or [])
+            open_findings = list(rev_state.get("open_findings") or [])
+            round_num = int(rev_state.get("round", 0))
+            step_up = round_num >= 2 and bool(open_findings)
+
+            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+            wt = cfg.paths.worktree_root / f"revise-pr-{pr_num}"
+            if wt.exists():
+                runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+            runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+
+            try:
+                prompt = (
+                    f"[PR #{pr_num} | green | revision round {round_num}]\n"
+                    f"Address ONLY the open blocking findings: {json.dumps(open_findings)}. "
+                    f"Return JSON {{status,responses:[{{id,resolution:'fixed'|'disputed',detail}}],summary}}."
+                )
+                out = _invoke_phase(wt, cfg, "green", prompt, step_up=step_up, agy_bin=agy_bin, runner=runner)
+                responses = out.get("responses") or []
+                disputed = [r for r in responses if isinstance(r, dict) and r.get("resolution") == "disputed"]
+                if disputed:
+                    arb_res: Optional[dict[str, Any]] = None
+                    if arbiter_fn is not None:
+                        first = disputed[0]
+                        match_f = next((f for f in open_findings if f.get("id") == first.get("id")), {})
+                        arb_res = arbiter_fn(
+                            cfg.repo_root,
+                            pr_number=pr_num,
+                            finding=match_f,
+                            coder_dispute=str(first.get("detail") or ""),
+                            agy_bin=agy_bin,
+                            runner=runner,
+                        )
+                    if not arb_res or arb_res.get("resolution") != "coder_fix":
+                        owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
+                        mention = f"@{owner} " if owner else ""
+                        question = str((arb_res or {}).get("owner_question") or f"Disputed findings on PR #{pr_num}: {json.dumps(disputed)}")
+                        runner(
+                            [gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"{mention}{question}"],
+                            cwd=wt,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[AUTO_NEEDS_HUMAN],
+                            remove=[REVIEW_CHANGES_REQUESTED],
+                            cwd=wt,
+                            runner=runner,
+                        )
+                        send_ops_notification(
+                            f"PR #{pr_num} disputed finding requires owner decision.",
+                            project=cfg.project,
+                            source="coder",
+                            severity="action",
+                            url=pr_url,
+                            repo=cfg.repo,
+                            target_kind="pr",
+                            target_number=pr_num,
+                            runner=runner,
+                        )
+                        status = {"project": cfg.project, "state": "needs_human", "pr": pr_num, "disputed": disputed, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+
+                validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
+                ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                if not ok:
+                    raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                runner(["git", "commit", "-m", f"chore(pr-{pr_num}): address review round {round_num}"], cwd=wt, check=True, capture_output=True, text=True)
+                runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
+                summary_text = str(out.get("summary") or "Addressed blocking findings.")
+                runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"Revision pushed (round {round_num}): {summary_text}"], cwd=wt, check=True, capture_output=True, text=True)
+                _edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_num,
+                    add=[REVIEW_NEEDED],
+                    remove=[REVIEW_CHANGES_REQUESTED],
+                    cwd=wt,
+                    runner=runner,
+                )
+                status = {"project": cfg.project, "state": "revision_pushed", "pr": pr_num, "step_up": step_up, "ts": _now_iso()}
+            finally:
+                if wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+
+            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            return status
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def coder_main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Specialized Coder worker (issues + PR revisions).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "reset", "install"):
+        p = sub.add_parser(name)
+        p.add_argument("--repo", default=".")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--once", action="store_true")
+    p_run.add_argument("--design-only", action="store_true")
+    p_run.add_argument("--issue", type=int, default=None)
+    p_run.add_argument("--pr", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo).resolve()
+    cfg = load_project_config(repo)
+    if args.cmd == "status":
+        print(json.dumps(read_status(cfg), indent=2))
+        return 0
+    if args.cmd == "reset":
+        _, state_path, _, _ = state_paths(cfg)
+        atomic_private_json(state_path, {"consecutive_failures": 0, "paused": False}, repo_root=cfg.repo_root)
+        print(json.dumps({"project": cfg.project, "reset": True}, indent=2))
+        return 0
+    if args.cmd == "install":
+        devkit_bin = str(Path(__file__).resolve().parents[2] / "bin/devkit")
+        plist = install_launch_agent(repo, devkit_bin=devkit_bin)
+        print(json.dumps({"installed_plist": str(plist)}, indent=2))
+        return 0
+
+    from dev_infra import design_reviewer
+
+    if args.pr is not None:
+        result = run_pr_revision(repo, pr_override=args.pr, dry_run=args.dry_run, arbiter_fn=design_reviewer.run_arbiter)
+    elif args.issue is not None or args.design_only:
+        result = run_once(
+            repo,
+            dry_run=args.dry_run,
+            design_only=args.design_only,
+            issue_override=args.issue,
+            split_review=True,
+            design_reviewer_fn=design_reviewer.review_design,
+        )
+    else:
+        result = run_pr_revision(repo, dry_run=args.dry_run, arbiter_fn=design_reviewer.run_arbiter)
+        if result.get("state") == "idle":
+            result = run_once(
+                repo,
+                dry_run=args.dry_run,
+                split_review=True,
+                design_reviewer_fn=design_reviewer.review_design,
+            )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("state") not in ("failed", "paused") else 1
 
 
 def install_launch_agent(
