@@ -128,6 +128,74 @@ class RoadmapAndAutofixTests(unittest.TestCase):
             self.assertIn("--project", cmd)
             self.assertIn("demo-worker", cmd)
 
+    def test_roadmap_create_issues_infers_labels_dedupes_and_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "demo"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps({"project": "demo", "repo": "example-owner/demo", "roadmap": {"marker_prefix": "demo"}}),
+                encoding="utf-8",
+            )
+            (repo / "docs").mkdir()
+            rm = repo / "docs/ROADMAP.md"
+            rm.write_text(
+                "# Roadmap\n\n## M1\n\n"
+                "1. **Existing item**: already on GitHub\n"
+                "2. **Schema migration**: update schema (risk:high)\n"
+                "3. **CLI helper**: add flag (type:feature) (risk:low)\n\n"
+                "<!-- demo-issues-sync:start -->\n<!-- demo-issues-sync:end -->\n",
+                encoding="utf-8",
+            )
+
+            created: list[list[str]] = []
+            next_num = 20
+
+            def fake_runner(cmd, check=False, capture_output=True, text=True):
+                nonlocal next_num
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["issue", "list"]:
+                    return subprocess.CompletedProcess(
+                        cmd_list,
+                        0,
+                        json.dumps([{"number": 5, "title": "Existing item", "state": "OPEN", "labels": [], "url": "https://github.com/example-owner/demo/issues/5", "body": ""}]),
+                        "",
+                    )
+                if cmd_list[1:3] == ["issue", "create"]:
+                    created.append(cmd_list)
+                    url = f"https://github.com/example-owner/demo/issues/{next_num}\n"
+                    next_num += 1
+                    return subprocess.CompletedProcess(cmd_list, 0, url, "")
+                return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+            dry = roadmap_sync.create_issues_from_roadmap(repo, apply=False, gh_bin="gh", runner=fake_runner)
+            self.assertEqual(len(dry["planned"]), 2)
+            self.assertEqual(len(dry["linked_existing"]), 1)
+            self.assertEqual(created, [])
+
+            res = roadmap_sync.create_issues_from_roadmap(repo, apply=True, gh_bin="gh", runner=fake_runner)
+            self.assertEqual(res["created_issues"], [20, 21])
+            self.assertEqual(res["linked_existing"], [5])
+            # risk:high defaults to auto:design
+            self.assertIn("auto:design", created[0])
+            self.assertIn("risk:high", created[0])
+            # risk:low + type:feature gets auto:ready + type:feature
+            self.assertIn("auto:ready", created[1])
+            self.assertIn("type:feature", created[1])
+            updated_rm = rm.read_text(encoding="utf-8")
+            self.assertIn("[#5](https://github.com/example-owner/demo/issues/5)", updated_rm)
+            self.assertIn("[#20](https://github.com/example-owner/demo/issues/20)", updated_rm)
+            self.assertIn("[#21](https://github.com/example-owner/demo/issues/21)", updated_rm)
+
+            # Secret in roadmap item must fail closed
+            rm.write_text(
+                "# Roadmap\n\n## M2\n\n"
+                "1. **Leak**: token " + ("gh" + "p_" + "B" * 24) + "\n\n"
+                "<!-- demo-issues-sync:start -->\n<!-- demo-issues-sync:end -->\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(roadmap_sync.SafetyViolation):
+                roadmap_sync.create_issues_from_roadmap(repo, apply=False, gh_bin="gh", runner=fake_runner)
+
 
 if __name__ == "__main__":
     unittest.main()
