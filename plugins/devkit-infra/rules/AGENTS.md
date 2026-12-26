@@ -13,5 +13,5 @@ These defaults apply across repositories configured with `.dev-infra.json`. Repo
 
 - Keep real credentials, personal records, runtime databases, and private data directories outside Git and agent prompts. Use synthetic fixtures in tests and issues.
 - Run `devkit commit-safety --staged` (0 findings) and the repository's configured verification suite before presenting a review packet.
-- Inside the macOS Terminal Sandbox, prefer `grep` or `git grep` over `rg` because `/opt/homebrew/bin` is omitted from the default sandbox `PATH`.
+- Inside the macOS Terminal Sandbox, `/opt/homebrew/bin` and `~/.local/bin` are omitted from the default `PATH`: prefer `grep` or `git grep` over `rg`, and prepend `PATH="$HOME/.local/bin:$PATH"` when running `git commit` with `devkit` pre-commit hooks (or invoke `~/Projects/dev-infra/bin/devkit` directly).
 - Present every review handoff as a concise **5-line Review Packet** (what changed & why, risk tier & security impact, exact checks run including skips, remaining manual owner gates, rollback procedure).
