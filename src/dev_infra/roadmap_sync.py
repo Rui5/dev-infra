@@ -303,18 +303,21 @@ def sync_issues_to_roadmap(
     return {"mode": "issues-to-roadmap", "apply": apply, "changed": changed, "issue_count": len(issues)}
 
 
-_TAG_HINT_RE = re.compile(r"\((risk:(?:high|medium|low)|auto:(?:design|ready)|type:feature)\)")
+_PAREN_GROUP_RE = re.compile(r"\(([^()]+)\)")
+_VALID_TAG_RE = re.compile(r"^(?:risk:(?:high|medium|low)|auto:(?:design|ready)|type:feature)$")
 
 
 def _infer_issue_labels(line: str, default_label: str) -> list[str]:
-    hints = _TAG_HINT_RE.findall(line)
     labels: list[str] = []
-    for h in hints:
-        if h not in labels:
-            labels.append(h)
+    for group in _PAREN_GROUP_RE.findall(line):
+        for token in re.split(r"[,;\s]+", group.strip()):
+            if _VALID_TAG_RE.match(token) and token not in labels:
+                labels.append(token)
     has_auto = any(lbl.startswith("auto:") for lbl in labels)
     if not has_auto:
-        labels.insert(0, "auto:design" if "risk:high" in labels else default_label)
+        inferred = "auto:design" if "risk:high" in labels else default_label
+        if inferred not in labels:
+            labels.insert(0, inferred)
     return labels
 
 

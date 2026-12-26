@@ -24,6 +24,9 @@ on:
       auto_create_issues:
         type: boolean
         default: false
+    secrets:
+      infra_token:
+        required: false
 
 permissions:
   contents: write
@@ -66,6 +69,7 @@ jobs:
           repository: ${{ inputs.infra_repo }}
           ref: ${{ inputs.infra_ref }}
           path: .dev-infra-tools
+          token: ${{ secrets.infra_token || github.token }}
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5

@@ -13,7 +13,7 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from dev_infra import autofix_worker, design_reviewer, reviewer_worker
+from dev_infra import autofix_worker, design_reviewer, reviewer_worker, smoke
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -482,6 +482,180 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self.assertIn("/approve-design", text)
         self.assertIn("review:changes-requested", text)
         self.assertIn("auto:ready", text)
+
+    def test_smoke_command_only_skips_health_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "svc"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps({"project": "svc", "ops": {"health_url": "http://127.0.0.1:9/health"}}),
+                encoding="utf-8",
+            )
+
+            def fail_prober(url: str, timeout: float) -> tuple[bool, str]:
+                raise AssertionError(f"health_url must not be probed in command-only mode: {url}")
+
+            res = smoke.run_smoke(repo, command_only=True, prober=fail_prober)
+            self.assertEqual(
+                res,
+                {
+                    "ok": True,
+                    "mode": "unconfigured",
+                    "duration_ms": 0,
+                    "detail": "no verify.smoke configured (command-only)",
+                },
+            )
+
+            probed: list[str] = []
+
+            def rec_prober(url: str, timeout: float) -> tuple[bool, str]:
+                probed.append(url)
+                return True, "ok"
+
+            normal = smoke.run_smoke(repo, command_only=False, prober=rec_prober)
+            self.assertTrue(normal["ok"])
+            self.assertEqual(normal["mode"], "health_url")
+            self.assertEqual(probed, ["http://127.0.0.1:9/health"])
+
+            from io import StringIO
+            from contextlib import redirect_stdout
+
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = smoke.main(["--repo", str(repo), "--command-only", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["detail"], "no verify.smoke configured (command-only)")
+
+    def test_reusable_tier0_and_roadmap_workflows_smoke_and_infra_token(self) -> None:
+        wf_dir = Path(__file__).resolve().parents[1] / ".github/workflows"
+        tier0 = (wf_dir / "reusable-tier0-ci.yml").read_text(encoding="utf-8")
+        roadmap = (wf_dir / "reusable-roadmap-sync.yml").read_text(encoding="utf-8")
+
+        for name, text in (("reusable-tier0-ci.yml", tier0), ("reusable-roadmap-sync.yml", roadmap)):
+            self.assertIn("secrets:\n      infra_token:\n        required: false", text, msg=name)
+            self.assertIn("token: ${{ secrets.infra_token || github.token }}", text, msg=name)
+
+        self.assertIn("python3 .dev-infra-tools/bin/devkit smoke --repo . --command-only", tier0)
+        verify_idx = tier0.index("Run verification command")
+        smoke_idx = tier0.index("devkit smoke --repo . --command-only")
+        self.assertGreater(smoke_idx, verify_idx)
+        self.assertIn('export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"', tier0[verify_idx:])
+
+    def test_reusable_pr_auto_merge_behind_deadlock_handling(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+        text = wf.read_text(encoding="utf-8")
+        self.assertIn("secrets:\n      automation_token:\n        required: false", text)
+        self.assertIn("GH_TOKEN: ${{ secrets.automation_token || secrets.GITHUB_TOKEN }}", text)
+        self.assertIn("HAS_AUTOMATION_TOKEN: ${{ secrets.automation_token != '' }}", text)
+
+        run_marker = "        run: |\n"
+        script = textwrap.dedent(text[text.index(run_marker) + len(run_marker) :])
+        syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+
+        def run_scenario(*, has_token: str, merge_rc: int, new_runs: list[dict]) -> tuple[int, list[str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                bin_dir = base / "bin"
+                bin_dir.mkdir()
+                log_file = base / "gh.log"
+                state_file = base / "state.txt"
+                state_file.write_text("0", encoding="utf-8")
+                gh_stub = bin_dir / "gh"
+                gh_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as f:\n"
+                    "    f.write(' '.join(args) + '\\n')\n"
+                    "if args[:2] == ['pr', 'view']:\n"
+                    "    if '--jq' in args:\n"
+                    "        print('newsha999')\n"
+                    "    else:\n"
+                    "        n = int(open(os.environ['FAKE_STATE']).read())\n"
+                    "        open(os.environ['FAKE_STATE'], 'w').write(str(n + 1))\n"
+                    "        print(json.dumps({\n"
+                    "            'state': 'OPEN',\n"
+                    "            'isDraft': False,\n"
+                    "            'baseRefName': 'main',\n"
+                    "            'headRefOid': 'oldsha111' if n == 0 else 'newsha999',\n"
+                    "            'headRefName': 'feat/x',\n"
+                    "            'headRepository': {'name': 'app'},\n"
+                    "            'headRepositoryOwner': {'login': 'example-owner'},\n"
+                    "            'mergeStateStatus': 'BEHIND' if n == 0 else 'CLEAN',\n"
+                    "            'files': [],\n"
+                    "        }))\n"
+                    "    sys.exit(0)\n"
+                    "if args[0] == 'api':\n"
+                    "    url = next(a for a in args if a.startswith('repos/'))\n"
+                    "    if 'update-branch' in url:\n"
+                    "        sys.exit(0)\n"
+                    "    if 'oldsha111/check-runs' in url:\n"
+                    "        print(json.dumps({'check_runs': [{'id': 1, 'name': 'tier0-ci', 'status': 'completed', 'conclusion': 'success'}]}))\n"
+                    "        sys.exit(0)\n"
+                    "    if 'newsha999/check-runs' in url:\n"
+                    "        print(json.dumps({'check_runs': json.loads(os.environ['FAKE_NEW_RUNS'])}))\n"
+                    "        sys.exit(0)\n"
+                    "if args[:2] == ['pr', 'merge']:\n"
+                    "    sys.exit(int(os.environ['FAKE_MERGE_RC']))\n"
+                    "if args[:2] == ['pr', 'comment']:\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                os.chmod(gh_stub, 0o755)
+                sleep_stub = bin_dir / "sleep"
+                sleep_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(sleep_stub, 0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "FAKE_GH_LOG": str(log_file),
+                    "FAKE_STATE": str(state_file),
+                    "FAKE_MERGE_RC": str(merge_rc),
+                    "FAKE_NEW_RUNS": json.dumps(new_runs),
+                    "EVENT_NAME": "issue_comment",
+                    "COMMENT_BODY": "/ship",
+                    "PR_NUMBER": "42",
+                    "REPO_FULL": "example-owner/app",
+                    "BASE_BRANCH": "main",
+                    "REQUIRED_CHECK": "tier0-ci",
+                    "ROADMAP_PATH": "docs/ROADMAP.md",
+                    "ROADMAP_WORKFLOW": "",
+                    "HAS_AUTOMATION_TOKEN": has_token,
+                }
+                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
+                calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.is_file() else []
+                return proc.returncode, calls
+
+        # (a) No automation token, CI already green, direct merge succeeds -> skip update-branch
+        rc_a, calls_a = run_scenario(has_token="false", merge_rc=0, new_runs=[])
+        self.assertEqual(rc_a, 0)
+        self.assertTrue(any("pr merge 42" in c for c in calls_a))
+        self.assertFalse(any("update-branch" in c for c in calls_a))
+
+        # (b) No automation token, direct merge fails (strict up-to-date), no check-runs spawn -> comment + exit 1 cleanly
+        rc_b, calls_b = run_scenario(has_token="false", merge_rc=1, new_runs=[])
+        self.assertNotEqual(rc_b, 0)
+        self.assertTrue(any("update-branch" in c for c in calls_b))
+        comment_calls = [c for c in calls_b if c.startswith("pr comment 42")]
+        self.assertEqual(len(comment_calls), 1)
+        self.assertIn("GITHUB_TOKEN", comment_calls[0])
+        self.assertIn("devkit dispatch", comment_calls[0])
+        self.assertIn("automation_token", comment_calls[0])
+
+        # (c) Automation token present -> update-branch directly, waits for new check-run, merges
+        rc_c, calls_c = run_scenario(
+            has_token="true",
+            merge_rc=0,
+            new_runs=[{"id": 2, "name": "tier0-ci", "status": "completed", "conclusion": "success"}],
+        )
+        self.assertEqual(rc_c, 0)
+        self.assertTrue(any("update-branch" in c for c in calls_c))
+        self.assertLess(
+            next(i for i, c in enumerate(calls_c) if "update-branch" in c),
+            next(i for i, c in enumerate(calls_c) if "pr merge 42" in c),
+        )
 
 
 if __name__ == "__main__":

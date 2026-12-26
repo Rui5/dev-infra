@@ -170,6 +170,152 @@ class BackupSmokeDeployTests(unittest.TestCase):
                 val = conn.execute("SELECT v FROM items").fetchone()[0]
             self.assertEqual(val, "good")
 
+    def test_deploy_watcher_start_timeout_rolls_back_and_rebuilds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin.git"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            repo = root / "app"
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+
+            build_cmd = ["python3", "-c", "print('built')"]
+            start_cmd = ["python3", "-c", "print('started')"]
+            (repo / "src").mkdir()
+            (repo / "src/app.py").write_text("v = 1\n", encoding="utf-8")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "paths": {
+                            "worktree_root": str(root / "app-work"),
+                            "data_root": str(root / "app-data"),
+                        },
+                        "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                        "ops": {
+                            "build_command": build_cmd,
+                            "start_command": start_cmd,
+                            "health_url": "http://127.0.0.1:9998/health",
+                            "app_reload_paths": ["src/"],
+                            "manual_reload_paths": ["AGENTS.md"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "v1")
+            _git(repo, "push", "-u", "origin", "main")
+            v1_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            pusher = root / "pusher"
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
+            _git(pusher, "config", "user.name", "Synthetic")
+            _git(pusher, "config", "user.email", "dev@example.invalid")
+            (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v2")
+            _git(pusher, "push", "origin", "main")
+
+            events: list[str] = []
+            start_calls = 0
+
+            def _runner(cmd, **kwargs):
+                nonlocal start_calls
+                if cmd[:3] == ["git", "reset", "--hard"]:
+                    events.append(f"reset:{cmd[3]}")
+                elif cmd == build_cmd:
+                    events.append("build")
+                elif cmd == start_cmd:
+                    start_calls += 1
+                    events.append(f"start:{start_calls}")
+                    if start_calls == 1:
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 1))
+                return subprocess.run(cmd, **kwargs)
+
+            daytime = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            res = deploy_watcher.run_poll(repo, now=daytime, runner=_runner)
+            self.assertEqual(res["state"], "rolled_back")
+            self.assertEqual(res["reason"], "start_timeout")
+            self.assertEqual(res["restored_sha"], v1_sha)
+            self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "v = 1\n")
+
+            reset_idx = events.index(f"reset:{v1_sha}")
+            self.assertEqual(events[reset_idx + 1 :], ["build", "start:2"])
+
+    def test_deploy_watcher_health_probe_retries_succeed_on_second_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin.git"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            repo = root / "app"
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+
+            (repo / "src").mkdir()
+            (repo / "src/app.py").write_text("v = 1\n", encoding="utf-8")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "paths": {
+                            "worktree_root": str(root / "app-work"),
+                            "data_root": str(root / "app-data"),
+                        },
+                        "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                        "ops": {
+                            "start_command": ["python3", "-c", "print('started')"],
+                            "health_url": "http://127.0.0.1:9998/health",
+                            "app_reload_paths": ["src/"],
+                            "manual_reload_paths": ["AGENTS.md"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "v1")
+            _git(repo, "push", "-u", "origin", "main")
+
+            pusher = root / "pusher"
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
+            _git(pusher, "config", "user.name", "Synthetic")
+            _git(pusher, "config", "user.email", "dev@example.invalid")
+            (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v2")
+            _git(pusher, "push", "origin", "main")
+
+            probes = iter([(False, "starting"), (True, "HTTP 200")])
+            probe_count = 0
+            sleeps: list[float] = []
+
+            def _prober(_u: str, _t: float) -> tuple[bool, str]:
+                nonlocal probe_count
+                probe_count += 1
+                return next(probes)
+
+            daytime = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            res = deploy_watcher.run_poll(
+                repo,
+                now=daytime,
+                prober=_prober,
+                health_retries=3,
+                health_retry_delay=0.25,
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(res["state"], "reloaded")
+            self.assertEqual(res["health"], "HTTP 200")
+            self.assertEqual(probe_count, 2)
+            self.assertEqual(sleeps, [0.25])
+            self.assertEqual((repo / "src/app.py").read_text(encoding="utf-8"), "v = 2\n")
+
     def test_smoke_runs_configured_command_with_ephemeral_data_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "svc"

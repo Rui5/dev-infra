@@ -196,6 +196,36 @@ class RoadmapAndAutofixTests(unittest.TestCase):
             with self.assertRaises(roadmap_sync.SafetyViolation):
                 roadmap_sync.create_issues_from_roadmap(repo, apply=False, gh_bin="gh", runner=fake_runner)
 
+    def test_roadmap_infer_issue_labels_combined_and_separate_tags(self) -> None:
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("1. **A**: desc (risk:high, type:feature)", "auto:ready"),
+            ["auto:design", "risk:high", "type:feature"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("2. **B**: desc (type:feature; risk:low)", "auto:ready"),
+            ["auto:ready", "type:feature", "risk:low"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("3. **C**: desc (risk:high) (type:feature)", "auto:ready"),
+            ["auto:design", "risk:high", "type:feature"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("4. **D**: desc (risk:high, auto:ready, type:feature)", "auto:ready"),
+            ["risk:high", "auto:ready", "type:feature"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("5. **E**: desc (risk:high, type:feature, risk:high)", "auto:ready"),
+            ["auto:design", "risk:high", "type:feature"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("6. **F**: desc (risk:invalid, type:feature-extra)", "auto:ready"),
+            ["auto:ready"],
+        )
+        self.assertEqual(
+            roadmap_sync._infer_issue_labels("7. **G**: desc (type:feature; risk:medium)", "auto:design"),
+            ["auto:design", "type:feature", "risk:medium"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

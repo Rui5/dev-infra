@@ -70,7 +70,7 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                     "high_risk_paths": ["AGENTS.md", "configs/"],
                     "verify": {
                         "tier0": ["python3", "-c", "print('ok')"],
-                        "tier1": ["python3", "-c", "print('ok')"],
+                        "tier1": ["python3", "-B", "tests/test_mod.py"],
                     },
                     "autofix": {
                         "test_path_prefixes": ["tests/"],
@@ -291,19 +291,19 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                     prompt = cmd_list[-1]
                     if "| red]" in prompt:
                         assert cwd is not None
-                        (Path(cwd) / "tests/test_mod.py").write_text("assert True  # red\n", encoding="utf-8")
+                        (Path(cwd) / "tests/test_mod.py").write_text("import mod\nassert mod.VALUE == 2\n", encoding="utf-8")
                         return _ok(json.dumps({"status": "ok", "test_files": ["tests/test_mod.py"]}), cmd_list)
                     if "| green]" in prompt:
                         green_attempts += 1
                         assert cwd is not None
                         if green_attempts == 1:
-                            # First attempt violates high-risk path to trigger max_fix_retries
+                            # First attempt violates high-risk path and tampers with frozen test to verify retry cleanup
                             (Path(cwd) / "configs").mkdir(exist_ok=True)
                             (Path(cwd) / "configs/bad.json").write_text("{}\n", encoding="utf-8")
+                            (Path(cwd) / "tests/test_mod.py").write_text("assert True\n", encoding="utf-8")
                             return _ok(json.dumps({"status": "ok", "summary": "bad attempt"}), cmd_list)
-                        bad = Path(cwd) / "configs/bad.json"
-                        if bad.exists():
-                            bad.unlink()
+                        self.assertFalse((Path(cwd) / "configs/bad.json").exists())
+                        self.assertIn("mod.VALUE == 2", (Path(cwd) / "tests/test_mod.py").read_text(encoding="utf-8"))
                         (Path(cwd) / "src/mod.py").write_text("VALUE = 2\n", encoding="utf-8")
                         return _ok(json.dumps({"status": "ok", "summary": "fixed VALUE"}), cmd_list)
                 if head == "git" and "push" in cmd_list:
@@ -757,6 +757,591 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(len(created_issue_cmds), 1)
             # Primary checkout docs/ROADMAP.md must stay untouched (write_roadmap=False)
             self.assertEqual((repo / "docs/ROADMAP.md").read_text(encoding="utf-8"), rm_content)
+
+    def test_resolve_agy_bin_and_strict_label_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_home = root / "home"
+            local_agy = fake_home / ".local/bin/agy"
+            local_agy.parent.mkdir(parents=True)
+            local_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            self.assertEqual(autofix_worker.resolve_agy_bin("/custom/agy"), "/custom/agy")
+            with patch("dev_infra.autofix_worker.shutil.which", return_value="/usr/bin/agy"):
+                self.assertEqual(autofix_worker.resolve_agy_bin("agy"), "/usr/bin/agy")
+            with patch("dev_infra.autofix_worker.shutil.which", return_value=None), patch("dev_infra.autofix_worker.Path.home", return_value=fake_home):
+                self.assertEqual(autofix_worker.resolve_agy_bin("agy"), str(local_agy))
+                _, repo = self._setup_repo(root)
+                cfg = load_project_config(repo)
+                cmd = autofix_worker.build_agy_command(cfg, "green", "prompt")
+                self.assertEqual(cmd[0], str(local_agy))
+
+            empty_home = root / "empty-home"
+            empty_home.mkdir()
+            brew_agy = root / "brew-agy"
+            brew_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+            real_path = Path
+
+            class _FakePath:
+                @staticmethod
+                def home() -> Path:
+                    return empty_home
+
+                def __new__(cls, val):
+                    if str(val) == "/opt/homebrew/bin/agy":
+                        return brew_agy
+                    return real_path(val)
+
+            with (
+                patch("dev_infra.autofix_worker.shutil.which", return_value=None),
+                patch("dev_infra.autofix_worker.Path", _FakePath),
+            ):
+                self.assertEqual(autofix_worker.resolve_agy_bin("agy"), str(brew_agy))
+
+            brew_agy.unlink()
+            with (
+                patch("dev_infra.autofix_worker.shutil.which", return_value=None),
+                patch("dev_infra.autofix_worker.Path", _FakePath),
+            ):
+                self.assertEqual(autofix_worker.resolve_agy_bin("agy"), "agy")
+
+            called: list[list[str]] = []
+
+            def fail_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                called.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+            # Empty add+remove is a no-op
+            autofix_worker._edit_issue_labels("gh", "o/r", 1, cwd=root, strict=True, runner=fail_runner)
+            autofix_worker._edit_pr_labels("gh", "o/r", 1, cwd=root, strict=True, runner=fail_runner)
+            self.assertEqual(called, [])
+
+            # strict=True raises RuntimeError on non-zero exit
+            with self.assertRaises(RuntimeError):
+                autofix_worker._edit_issue_labels("gh", "o/r", 1, add=["auto:pr-opened"], cwd=root, strict=True, runner=fail_runner)
+            with self.assertRaises(RuntimeError):
+                autofix_worker._edit_pr_labels("gh", "o/r", 2, add=["review:passed"], cwd=root, strict=True, runner=fail_runner)
+
+    def test_run_pr_revision_error_and_no_change_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["max_consecutive_failures"] = 2
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json")
+            _git(repo, "commit", "-m", "chore: lower breaker")
+            _git(repo, "checkout", "-b", "autofix/issue-33")
+            (repo / "src/mod.py").write_text("VALUE = 33\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#33): init")
+            _git(repo, "push", "-u", "origin", "autofix/issue-33")
+            _git(repo, "checkout", "main")
+
+            real_run = subprocess.run
+            secret = "gh" + "p_" + "A" * 24
+
+            for attempt_idx, mode in enumerate(("exception", "no_change"), start=1):
+                pr_edits: list[list[str]] = []
+                comments: list[str] = []
+                notifs: list[dict] = []
+
+                def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "list"]:
+                            return _ok(
+                                json.dumps(
+                                    [
+                                        {
+                                            "number": 33,
+                                            "title": "fix(#33)",
+                                            "headRefName": "autofix/issue-33",
+                                            "headRefOid": "abc33",
+                                            "labels": [{"name": "review:changes-requested"}],
+                                            "author": {"login": "owner1"},
+                                            "isDraft": True,
+                                        }
+                                    ]
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "view"]:
+                            return _ok(json.dumps({"comments": []}), cmd_list)
+                        if cmd_list[1:3] == ["pr", "comment"]:
+                            comments.append(cmd_list[-1])
+                            return _ok("", cmd_list)
+                        if cmd_list[1:3] == ["pr", "edit"]:
+                            pr_edits.append(cmd_list)
+                            return _ok("", cmd_list)
+                    if head == "agy":
+                        if mode == "exception":
+                            return subprocess.CompletedProcess(cmd_list, 1, "", f"fatal tok={secret}")
+                        return _ok(json.dumps({"status": "ok", "responses": [], "summary": "noop"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                with (
+                    patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                    patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+                ):
+                    res = autofix_worker.run_pr_revision(repo, runner=fake_runner)
+
+                self.assertEqual(res["state"], "failed")
+                self.assertTrue(any("auto:needs-human" in c and "review:changes-requested" in c for c in pr_edits))
+                self.assertEqual(len(notifs), 1)
+                self.assertEqual(notifs[0]["severity"], "action")
+                if mode == "exception":
+                    self.assertNotIn(secret, comments[0])
+                    self.assertIn("omitted by commit-safety", comments[0])
+                    self.assertFalse(res["paused"])
+                else:
+                    self.assertIn("revision_no_changes", res["error"])
+                    self.assertTrue(res["paused"])
+                cfg = load_project_config(repo)
+                st = autofix_worker._read_state(autofix_worker.state_paths(cfg)[1])
+                self.assertEqual(st["consecutive_failures"], attempt_idx)
+
+    def test_reviewer_worker_exception_escalates_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-44")
+            (repo / "src/mod.py").write_text("VALUE = 44\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#44)")
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-44")
+            _git(repo, "checkout", "main")
+
+            pr_edits: list[list[str]] = []
+            comments: list[str] = []
+            notifs: list[dict] = []
+            secret = "gh" + "p_" + "R" * 24
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 44,
+                                        "title": "fix(#44)",
+                                        "headRefName": "autofix/issue-44",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        pr_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return subprocess.CompletedProcess(cmd_list, 1, "", f"crash tok={secret}")
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                res = reviewer_worker.run_once(repo, runner=fake_runner)
+
+            self.assertEqual(res["state"], "failed")
+            self.assertTrue(any("auto:needs-human" in c and "review:needed" in c for c in pr_edits))
+            self.assertNotIn(secret, comments[0])
+            self.assertEqual(notifs[0]["severity"], "action")
+            self.assertEqual(reviewer_worker.read_status(load_project_config(repo))["state"], "failed")
+
+    def test_owner_revise_instructions_and_fresh_rereview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-55")
+            (repo / "src/mod.py").write_text("VALUE = 55\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#55)")
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-55")
+            _git(repo, "checkout", "main")
+
+            marker = reviewer_worker.render_review_state(
+                {
+                    "round": 1,
+                    "last_reviewed_sha": "oldsha",
+                    "open_findings": [],
+                    "resolved_history": ["F1"],
+                    "reopened_counts": {},
+                    "stall_rounds": 0,
+                    "last_open_count": 0,
+                }
+            )
+            comments_payload = [
+                {"author": {"login": "owner1"}, "body": "/revise stale instruction before marker"},
+                {"author": {"login": "owner1"}, "body": f"passed\n\n{marker}"},
+                {"author": {"login": "stranger"}, "body": "/revise ignore untrusted"},
+                {"author": {"login": "owner1"}, "body": "/revise handle empty list input"},
+            ]
+            seen_coder_prompts: list[str] = []
+            posted_comments: list[str] = []
+            real_run = subprocess.run
+
+            def fake_cod_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 55,
+                                        "title": "fix(#55)",
+                                        "headRefName": "autofix/issue-55",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": "review:changes-requested"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": comments_payload}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        posted_comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        return _ok("", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    seen_coder_prompts.append(cmd_list[-1])
+                    assert cwd is not None
+                    (Path(cwd) / "src/mod.py").write_text("VALUE = 56\n", encoding="utf-8")
+                    return _ok(json.dumps({"status": "ok", "responses": [], "summary": "handled empty list"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                res_c = autofix_worker.run_pr_revision(repo, runner=fake_cod_runner)
+
+            self.assertEqual(res_c["state"], "revision_pushed")
+            self.assertIn("handle empty list input", seen_coder_prompts[0])
+            self.assertNotIn("stale instruction", seen_coder_prompts[0])
+            self.assertNotIn("ignore untrusted", seen_coder_prompts[0])
+            reset_state = reviewer_worker.parse_review_state([{"body": posted_comments[0]}])
+            self.assertEqual(reset_state["round"], 0)
+            self.assertEqual(reset_state["owner_revise_context"], "handle empty list input")
+
+            # Next reviewer run executes a fresh Round 1 audit including owner_revise_context
+            seen_rev_prompts: list[str] = []
+
+            def fake_rev_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 55,
+                                        "title": "fix(#55)",
+                                        "headRefName": "autofix/issue-55",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "comments": [{"body": posted_comments[0]}],
+                                    "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}],
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] in (["pr", "comment"], ["pr", "edit"]):
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    seen_rev_prompts.append(cmd_list[-1])
+                    return _ok(json.dumps({"findings": [], "summary": "verified"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_r = reviewer_worker.run_once(repo, runner=fake_rev_runner)
+            self.assertEqual(res_r["state"], "review_passed")
+            self.assertIn("round 1", seen_rev_prompts[0])
+            self.assertIn("handle empty list input", seen_rev_prompts[0])
+
+    def test_arbiter_coder_fix_budget_and_id_collision_avoidance(self) -> None:
+        # New regression ID must not collide with resolved_history or reopened_counts
+        state = {
+            "round": 2,
+            "last_reviewed_sha": "sha2",
+            "open_findings": [{"id": "F2", "category": "correctness_bug", "summary": "open"}],
+            "resolved_history": ["F1", "F4"],
+            "reopened_counts": {"F3": 1},
+            "stall_rounds": 0,
+            "last_open_count": 1,
+            "arbiter_extended": True,
+        }
+        r3 = reviewer_worker.evaluate_review_round(
+            state,
+            {
+                "checklist_updates": {"F2": "still_open"},
+                "new_regressions": [{"category": "regression", "summary": "new bug"}],
+            },
+            head_sha="sha3",
+            max_rounds=5,
+            max_stall_rounds=2,
+        )
+        self.assertEqual([f["id"] for f in r3["state"]["open_findings"]], ["F2", "F5"])
+        self.assertTrue(r3["state"]["arbiter_extended"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-66")
+            (repo / "src/mod.py").write_text("VALUE = 66\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#66)")
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-66")
+            _git(repo, "checkout", "main")
+
+            real_run = subprocess.run
+
+            def run_arb_case(already_extended: bool) -> tuple[dict, list[str], list[list[str]]]:
+                comments: list[str] = []
+                edits: list[list[str]] = []
+                prev = reviewer_worker.render_review_state(
+                    {
+                        "round": 4,
+                        "last_reviewed_sha": "oldsha",
+                        "open_findings": [{"id": "F1", "category": "correctness_bug", "summary": "bug"}],
+                        "resolved_history": [],
+                        "reopened_counts": {},
+                        "stall_rounds": 1,
+                        "last_open_count": 1,
+                        **({"arbiter_extended": True} if already_extended else {}),
+                    }
+                )
+
+                def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "list"]:
+                            return _ok(
+                                json.dumps(
+                                    [
+                                        {
+                                            "number": 66,
+                                            "title": "fix(#66)",
+                                            "headRefName": "autofix/issue-66",
+                                            "headRefOid": sha,
+                                            "labels": [{"name": "review:needed"}],
+                                            "author": {"login": "owner1"},
+                                            "isDraft": True,
+                                        }
+                                    ]
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "view"]:
+                            return _ok(
+                                json.dumps(
+                                    {
+                                        "comments": [{"body": prev}],
+                                        "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}],
+                                    }
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "comment"]:
+                            comments.append(cmd_list[-1])
+                            return _ok("", cmd_list)
+                        if cmd_list[1:3] == ["pr", "edit"]:
+                            edits.append(cmd_list)
+                            return _ok("", cmd_list)
+                    if head == "agy":
+                        return _ok(json.dumps({"checklist_updates": {"F1": "still_open"}, "new_regressions": [], "summary": "still open"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                arb = lambda *a, **kw: {"resolution": "coder_fix", "directive": "fix edge case", "owner_question": "", "options": []}
+                with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                    res = reviewer_worker.run_once(repo, arbiter_fn=arb, runner=fake_runner)
+                return res, comments, edits
+
+            r_ext, c_ext, e_ext = run_arb_case(already_extended=False)
+            self.assertEqual(r_ext["state"], "arbiter_directed")
+            directed_state = reviewer_worker.parse_review_state([{"body": c_ext[0]}])
+            self.assertTrue(directed_state["arbiter_extended"])
+            self.assertEqual(directed_state["stall_rounds"], 0)
+            self.assertEqual(directed_state["round"], 4)
+            self.assertTrue(any("review:changes-requested" in e for e in e_ext))
+
+            r_esc, _, e_esc = run_arb_case(already_extended=True)
+            self.assertEqual(r_esc["state"], "needs_human")
+            self.assertEqual(r_esc["reason"], "arbiter_extension_exhausted")
+            self.assertTrue(any("auto:needs-human" in e for e in e_esc))
+
+    def test_dispatcher_priority1_skips_ineligible_review_needed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            seen: list[str] = []
+
+            def fake_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {"number": 1, "headRefName": "external/1", "headRefOid": "s1", "author": {"login": "stranger"}, "labels": [{"name": "review:needed"}]},
+                                {"number": 2, "headRefName": "autofix/2", "headRefOid": "s2", "author": {"login": "owner1"}, "labels": [{"name": "review:needed"}, {"name": "auto:needs-human"}]},
+                                {"number": 3, "headRefName": "autofix/3", "headRefOid": "s3", "author": {"login": "owner1"}, "labels": [{"name": "review:changes-requested"}]},
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                return _ok("[]", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                res = dispatcher.run_once(
+                    repo,
+                    runner=fake_gh,
+                    reviewer_fn=lambda *a, **kw: (seen.append("reviewer") or {"state": "review_passed"}),
+                    revision_fn=lambda *a, **kw: (seen.append("revision") or {"state": "revision_pushed"}),
+                )
+            self.assertEqual(res["dispatched"], "revision")
+            self.assertEqual(res["pr"], 3)
+            self.assertEqual(seen, ["revision"])
+
+    def test_tdd_red_guardrails_and_design_rejection_comment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["max_consecutive_failures"] = 10
+            cfg_data["autofix"]["design_auto_promote"] = True
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json")
+            _git(repo, "commit", "-m", "chore: config")
+            _git(repo, "push", "origin", "main")
+            real_run = subprocess.run
+
+            def run_red_case(red_action) -> dict:
+                def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "list"]:
+                            return _ok("[]", cmd_list)
+                        if cmd_list[1:3] == ["issue", "list"]:
+                            return _ok(
+                                json.dumps(
+                                    [
+                                        {
+                                            "number": 77,
+                                            "title": "Fix mod",
+                                            "body": "VALUE = 2",
+                                            "author": {"login": "owner1"},
+                                            "labels": [{"name": "auto:ready"}],
+                                            "state": "OPEN",
+                                        }
+                                    ]
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] in (["issue", "edit"], ["issue", "comment"]):
+                            return _ok("", cmd_list)
+                    if head == "agy":
+                        return _ok(json.dumps(red_action(Path(cwd))), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                    return autofix_worker.run_once(repo, runner=fake_runner)
+
+            # Empty red diff rejected
+            r_empty = run_red_case(lambda cwd: {"status": "ok", "test_files": []})
+            self.assertEqual(r_empty["state"], "failed")
+            self.assertIn("red_no_tests_written", r_empty["error"])
+
+            # Non-test path listed in red_out.test_files rejected
+            def non_test_red(cwd: Path) -> dict:
+                (cwd / "tests/test_mod.py").write_text("import mod\nassert mod.VALUE == 2\n", encoding="utf-8")
+                return {"status": "ok", "test_files": ["tests/test_mod.py", "src/mod.py"]}
+
+            r_bad_path = run_red_case(non_test_red)
+            self.assertEqual(r_bad_path["state"], "failed")
+            self.assertIn("red_modified_non_test_paths", r_bad_path["error"])
+
+            # Passing red test rejected
+            def passing_red(cwd: Path) -> dict:
+                (cwd / "tests/test_mod.py").write_text("assert True  # noop\n", encoding="utf-8")
+                return {"status": "ok", "test_files": ["tests/test_mod.py"]}
+
+            r_pass = run_red_case(passing_red)
+            self.assertEqual(r_pass["state"], "failed")
+            self.assertIn("red_tests_must_fail_before_green", r_pass["error"])
+
+            # Design rejection posts sanitized reason/summary comment
+            design_comments: list[str] = []
+            secret = "gh" + "p_" + "D" * 24
+
+            def fake_design_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok("[]", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 88,
+                                        "title": "Design auth",
+                                        "body": "spec",
+                                        "author": {"login": "owner1"},
+                                        "labels": [{"name": "auto:design"}],
+                                        "state": "OPEN",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "comment"]:
+                        design_comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["issue", "edit"]:
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"status": "ok", "title": "Plan", "markdown": "# Plan\nDetails"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            dr_reject = lambda *a, **kw: {"verdict": "needs_human", "reason": "touches_auth", "summary": f"needs review tok={secret}", "child_slices": []}
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                r_des = autofix_worker.run_once(repo, design_only=True, design_reviewer_fn=dr_reject, runner=fake_design_runner)
+            self.assertEqual(r_des["state"], "design_posted")
+            self.assertEqual(len(design_comments), 2)
+            self.assertIn("touches_auth", design_comments[1])
+            self.assertNotIn(secret, design_comments[1])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -88,6 +89,31 @@ def _run_git(
     return runner(["git", *args], cwd=cwd, check=check, capture_output=True, text=True)
 
 
+def _run_stage_cmd(
+    stage: str,
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> tuple[bool, Optional[str], Optional[subprocess.CompletedProcess]]:
+    """Run a deploy lifecycle command, converting TimeoutExpired into a synthetic stage failure."""
+    try:
+        proc = runner(
+            list(command),
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"{stage}_timeout", None
+    if proc.returncode != 0:
+        return False, f"{stage}_failed", proc
+    return True, None, proc
+
+
 def run_poll(
     repo: Path,
     *,
@@ -96,6 +122,9 @@ def run_poll(
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
     incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    health_retries: int = 3,
+    health_retry_delay: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Poll remote branch, verify in detached worktree, fast-forward, and reload or rollback."""
     cfg = load_project_config(repo)
@@ -188,17 +217,19 @@ def run_poll(
             try:
                 _run_git(cfg.repo_root, ["worktree", "add", "--detach", str(verify_wt), remote_sha], runner=runner)
                 if cfg.ops.build_command:
-                    bproc = runner(
-                        list(cfg.ops.build_command),
+                    ok_build, build_reason, bproc = _run_stage_cmd(
+                        "build",
+                        cfg.ops.build_command,
                         cwd=verify_wt,
-                        check=False,
-                        capture_output=True,
-                        text=True,
                         timeout=cfg.ops.restart_timeout_seconds,
+                        runner=runner,
                     )
-                    if bproc.returncode != 0:
+                    if not ok_build:
                         build_ok = False
-                        build_msg = (bproc.stderr or bproc.stdout or f"build exit {bproc.returncode}").strip()[-400:]
+                        if bproc is None:
+                            build_msg = f"build timed out after {cfg.ops.restart_timeout_seconds}s"
+                        else:
+                            build_msg = (bproc.stderr or bproc.stdout or f"build exit {bproc.returncode}").strip()[-400:]
                 if build_ok:
                     ok, verify_msg = run_verify(verify_wt, cfg, tier="1", runner=runner)
                 else:
@@ -260,7 +291,13 @@ def run_poll(
 
             # pull_and_reload: stop -> pre-deploy DB snapshot -> build -> migrate -> start -> health probe
             if cfg.ops.stop_command:
-                runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+                _run_stage_cmd(
+                    "stop",
+                    cfg.ops.stop_command,
+                    cwd=cfg.repo_root,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
+                )
 
             saved_snapshots: list[tuple[Path, Path]] = []
             if cfg.ops.pre_deploy_snapshot_dbs:
@@ -274,45 +311,48 @@ def run_poll(
 
             fail_reason: Optional[str] = None
             if cfg.ops.build_command:
-                bp = runner(
-                    list(cfg.ops.build_command),
+                ok_stage, reason, _ = _run_stage_cmd(
+                    "build",
+                    cfg.ops.build_command,
                     cwd=cfg.repo_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
                     timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
                 )
-                if bp.returncode != 0:
-                    fail_reason = "build_failed"
+                if not ok_stage:
+                    fail_reason = reason
 
             if fail_reason is None and cfg.ops.migrate_command:
-                mp = runner(
-                    list(cfg.ops.migrate_command),
+                ok_stage, reason, _ = _run_stage_cmd(
+                    "migrate",
+                    cfg.ops.migrate_command,
                     cwd=cfg.repo_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
                     timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
                 )
-                if mp.returncode != 0:
-                    fail_reason = "migrate_failed"
+                if not ok_stage:
+                    fail_reason = reason
 
             if fail_reason is None and cfg.ops.start_command:
-                start_proc = runner(
-                    list(cfg.ops.start_command),
+                ok_stage, reason, _ = _run_stage_cmd(
+                    "start",
+                    cfg.ops.start_command,
                     cwd=cfg.repo_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
                     timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
                 )
-                if start_proc.returncode != 0:
-                    fail_reason = "start_failed"
+                if not ok_stage:
+                    fail_reason = reason
 
             health_ok = True
             health_detail = "no_health_url"
             if fail_reason is None and cfg.ops.health_url:
-                health_ok, health_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                attempts = max(1, int(health_retries))
+                for attempt in range(attempts):
+                    health_ok, health_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                    if health_ok:
+                        break
+                    if attempt + 1 < attempts and health_retry_delay > 0:
+                        sleep_fn(health_retry_delay)
                 if not health_ok:
                     fail_reason = "health_failed"
 
@@ -329,16 +369,42 @@ def run_poll(
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 return status
 
-            # Automatic rollback (code + pre-deploy SQLite snapshots) on build/migrate/start/health failure.
+            # Automatic rollback (code + pre-deploy SQLite snapshots + rebuild) on build/migrate/start/health failure.
             if cfg.ops.stop_command:
-                runner(list(cfg.ops.stop_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+                _run_stage_cmd(
+                    "stop",
+                    cfg.ops.stop_command,
+                    cwd=cfg.repo_root,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
+                )
             _run_git(cfg.repo_root, ["reset", "--hard", local_sha], runner=runner)
             restored_count = 0
             for orig_db, snap_db in saved_snapshots:
                 backup.restore_sqlite_snapshot(snap_db, orig_db, repo_root=cfg.repo_root)
                 restored_count += 1
+            rollback_build_reason: Optional[str] = None
+            if cfg.ops.build_command:
+                ok_rb_build, rb_build_reason, _ = _run_stage_cmd(
+                    "build",
+                    cfg.ops.build_command,
+                    cwd=cfg.repo_root,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
+                )
+                if not ok_rb_build:
+                    rollback_build_reason = rb_build_reason
+            rollback_start_reason: Optional[str] = None
             if cfg.ops.start_command:
-                runner(list(cfg.ops.start_command), cwd=cfg.repo_root, check=False, capture_output=True, text=True, timeout=cfg.ops.restart_timeout_seconds)
+                ok_rb_start, rb_start_reason, _ = _run_stage_cmd(
+                    "start",
+                    cfg.ops.start_command,
+                    cwd=cfg.repo_root,
+                    timeout=cfg.ops.restart_timeout_seconds,
+                    runner=runner,
+                )
+                if not ok_rb_start:
+                    rollback_start_reason = rb_start_reason
             blocked.add(remote_sha)
             state["blocked_shas"] = sorted(blocked)
             atomic_private_json(state_path, state, repo_root=cfg.repo_root)
@@ -352,6 +418,10 @@ def run_poll(
                 "health": health_detail,
                 "ts": _now_iso(),
             }
+            if rollback_build_reason is not None:
+                status["rollback_build"] = rollback_build_reason
+            if rollback_start_reason is not None:
+                status["rollback_start"] = rollback_start_reason
             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
             send_ops_notification(
                 f"deploy rolled back ({fail_reason}) for {remote_sha[:8]}.",

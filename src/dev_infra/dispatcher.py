@@ -331,7 +331,12 @@ def run_once(
                 labels = _labels_set(pr)
                 pr_num = int(pr.get("number", 0))
                 sha = str(pr.get("headRefOid") or "")
-                if autofix_worker.REVIEW_NEEDED in labels and reviewed_map.get(str(pr_num)) != sha:
+                if (
+                    autofix_worker.REVIEW_NEEDED in labels
+                    and autofix_worker.AUTO_NEEDS_HUMAN not in labels
+                    and _is_authorized_pr(pr, cfg)
+                    and reviewed_map.get(str(pr_num)) != sha
+                ):
                     if dry_run:
                         return {"project": cfg.project, "dispatched": "reviewer", "pr": pr_num, "dry_run": True}
                     out = reviewer_fn(repo, pr_override=pr_num, gh_bin=gh_bin, runner=runner)

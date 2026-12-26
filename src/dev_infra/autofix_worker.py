@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -70,16 +71,20 @@ def _edit_issue_labels(
     add: Sequence[str] = (),
     remove: Sequence[str] = (),
     cwd: Path,
+    strict: bool = False,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> None:
+    if not add and not remove:
+        return
     cmd = [gh, "issue", "edit", str(issue_num), "--repo", repo_slug]
     for lbl in add:
         cmd.extend(["--add-label", lbl])
     for lbl in remove:
         cmd.extend(["--remove-label", lbl])
-    if len(cmd) == 5:
-        return
-    runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    proc = runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    if strict and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise RuntimeError(f"gh edit labels failed (issue #{issue_num}, exit {proc.returncode}): {detail}")
 
 
 def _edit_pr_labels(
@@ -90,16 +95,80 @@ def _edit_pr_labels(
     add: Sequence[str] = (),
     remove: Sequence[str] = (),
     cwd: Path,
+    strict: bool = False,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> None:
+    if not add and not remove:
+        return
     cmd = [gh, "pr", "edit", str(pr_num), "--repo", repo_slug]
     for lbl in add:
         cmd.extend(["--add-label", lbl])
     for lbl in remove:
         cmd.extend(["--remove-label", lbl])
-    if len(cmd) == 5:
-        return
-    runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    proc = runner(cmd, cwd=cwd, check=False, capture_output=True, text=True)
+    if strict and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise RuntimeError(f"gh edit labels failed (PR #{pr_num}, exit {proc.returncode}): {detail}")
+
+
+def _sanitize_error_comment(
+    text: str,
+    cfg: ProjectConfig,
+    *,
+    max_len: int = 400,
+    default: str = "unexpected error",
+) -> str:
+    msg = (text or "").strip()[:max_len]
+    if not msg:
+        return default
+    if scan_content("<content>", msg.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
+        return "error detail omitted by commit-safety scan"
+    return msg
+
+
+def resolve_agy_bin(explicit: Optional[str] = None) -> str:
+    """Locate the Antigravity CLI binary, falling back to bare 'agy'."""
+    if explicit and explicit != "agy":
+        return explicit
+    found = shutil.which("agy")
+    if found:
+        return found
+    for candidate in (Path.home() / ".local/bin/agy", Path("/opt/homebrew/bin/agy")):
+        if candidate.is_file():
+            return str(candidate)
+    return "agy"
+
+
+_REVISE_CMD_RE = re.compile(r"^\s*/revise(?:[ \t]+|\r?\n|$)(.*)$", re.IGNORECASE | re.DOTALL | re.MULTILINE)
+
+
+def _extract_owner_revise_instructions(comments: Sequence[Any], cfg: ProjectConfig) -> list[str]:
+    """Extract /revise instructions authored by allowed owners after the latest review state marker."""
+    from dev_infra.reviewer_worker import REVIEW_STATE_START
+
+    comment_list = list(comments or ())
+    last_state_idx = -1
+    for idx, comment in enumerate(comment_list):
+        body = str(comment.get("body") or "") if isinstance(comment, dict) else str(comment)
+        if REVIEW_STATE_START in body:
+            last_state_idx = idx
+
+    allowed = set(cfg.allowed_authors)
+    instructions: list[str] = []
+    for comment in comment_list[last_state_idx + 1 :]:
+        if not isinstance(comment, dict):
+            continue
+        author_obj = comment.get("author")
+        author = author_obj.get("login") if isinstance(author_obj, dict) else author_obj
+        if allowed and author not in allowed:
+            continue
+        body = str(comment.get("body") or "")
+        match = _REVISE_CMD_RE.search(body)
+        if not match:
+            continue
+        text = match.group(1).strip()
+        instructions.append(text or "Owner requested revision.")
+    return instructions
 
 
 def _now_iso() -> str:
@@ -218,7 +287,7 @@ def build_agy_command(
         },
         separators=(",", ":"),
     )
-    cmd = [agy_bin, "--sandbox", "--settings", settings, "--disable-slash-commands"]
+    cmd = [resolve_agy_bin(agy_bin), "--sandbox", "--settings", settings, "--disable-slash-commands"]
     if cfg.autofix.agy_project:
         cmd.extend(["--project", cfg.autofix.agy_project])
 
@@ -636,6 +705,29 @@ def run_once(
                                     runner=runner,
                                 )
                                 promoted = True
+                        else:
+                            reason = _sanitize_error_comment(
+                                str(dr_res.get("reason") or "needs_owner_review"),
+                                cfg,
+                                max_len=200,
+                                default="needs_owner_review",
+                            )
+                            summary = _sanitize_error_comment(
+                                str(dr_res.get("summary") or ""),
+                                cfg,
+                                max_len=400,
+                                default="",
+                            )
+                            note = f"Design review held for owner approval (`{reason}`)"
+                            if summary:
+                                note = f"{note}: {summary}"
+                            runner(
+                                [gh, "issue", "comment", str(issue_num), "--repo", cfg.repo, "--body", note],
+                                cwd=work_dir,
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                            )
                     if not promoted:
                         _edit_issue_labels(
                             gh,
@@ -679,7 +771,32 @@ def run_once(
                     )
                     red_out = _invoke_phase(work_dir, cfg, "red", red_prompt, agy_bin=agy_bin, runner=runner)
                     red_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="red", runner=runner)
-                    frozen = hash_files(work_dir, red_out.get("test_files") or red_info["changed_files"])
+                    if not red_info["changed_files"]:
+                        raise SafetyViolation("red_no_tests_written")
+                    raw_test_files = red_out.get("test_files") or []
+                    if not isinstance(raw_test_files, list):
+                        raise SafetyViolation("red_invalid_test_files")
+                    work_root = work_dir.resolve()
+                    reported_tests: list[str] = []
+                    for entry in raw_test_files:
+                        rel = str(entry).strip()
+                        if not rel:
+                            continue
+                        if rel.startswith("/") or ".." in Path(rel).parts:
+                            raise SafetyViolation(f"red_modified_non_test_paths: [{rel}]")
+                        norm = Path(rel).as_posix()
+                        if not matches_any_path(norm, cfg.autofix.test_path_prefixes):
+                            raise SafetyViolation(f"red_modified_non_test_paths: [{norm}]")
+                        if not (work_dir / norm).resolve().is_relative_to(work_root):
+                            raise SafetyViolation(f"red_modified_non_test_paths: [{norm}]")
+                        reported_tests.append(norm)
+                    freeze_targets = sorted(set(red_info["changed_files"]) | set(reported_tests))
+                    frozen = hash_files(work_dir, freeze_targets)
+                    frozen_bytes = {rel: (work_dir / rel).read_bytes() for rel in frozen}
+                    if cfg.verify.tier1 or cfg.verify.tier0:
+                        red_ok, _ = run_verify(work_dir, cfg, tier="1", runner=runner)
+                        if red_ok:
+                            raise SafetyViolation("red_tests_must_fail_before_green")
 
                     last_green_err: Optional[Exception] = None
                     green_out: dict[str, Any] = {}
@@ -687,6 +804,13 @@ def run_once(
                     verify_msg = ""
                     max_attempts = 1 + max(0, int(cfg.autofix.max_fix_retries))
                     for attempt in range(max_attempts):
+                        if attempt > 0:
+                            runner(["git", "checkout", "--", "."], cwd=work_dir, check=True, capture_output=True, text=True)
+                            runner(["git", "clean", "-fd"], cwd=work_dir, check=True, capture_output=True, text=True)
+                            for rel, data in frozen_bytes.items():
+                                dest = work_dir / rel
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(data)
                         feedback = f"\n\nPrevious attempt failed: {last_green_err}" if last_green_err else ""
                         green_prompt = (
                             f"[Issue #{issue_num} | green] {issue_title}\n\n"
@@ -791,6 +915,7 @@ def run_once(
                         add=[AUTO_PR_OPENED],
                         remove=[AUTO_IN_PROGRESS],
                         cwd=work_dir,
+                        strict=True,
                         runner=runner,
                     )
                     if split_review and pr_num:
@@ -803,6 +928,7 @@ def run_once(
                             pr_num,
                             add=pr_add,
                             cwd=work_dir,
+                            strict=True,
                             runner=runner,
                         )
                     status = {
@@ -870,11 +996,12 @@ def run_pr_revision(
     cfg = load_project_config(repo)
     if not cfg.repo:
         raise ValueError("Missing 'repo' slug in .dev-infra.json")
-    log_dir, _, status_path, lock_path = state_paths(cfg)
+    log_dir, state_path, status_path, lock_path = state_paths(cfg)
     private_directory(log_dir, repo_root=cfg.repo_root)
 
     try:
         with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            state = _read_state(state_path)
             gh = resolve_gh_bin(gh_bin)
             prs_proc = runner(
                 [gh, "pr", "list", "--repo", cfg.repo, "--state", "open", "--json", "number,title,headRefName,headRefOid,labels,author,isDraft,url"],
@@ -904,30 +1031,34 @@ def run_pr_revision(
             if dry_run:
                 return {"project": cfg.project, "state": "dry_run", "pr": pr_num, "branch": branch}
 
-            view_proc = runner(
-                [gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments"],
-                cwd=cfg.repo_root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            rev_state = parse_review_state((json.loads(view_proc.stdout or "{}")).get("comments") or [])
-            open_findings = list(rev_state.get("open_findings") or [])
-            round_num = int(rev_state.get("round", 0))
-            step_up = round_num >= 2 and bool(open_findings)
-
-            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
-            wt = cfg.paths.worktree_root / f"revise-pr-{pr_num}"
-            if wt.exists():
-                runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
-            runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-
+            wt: Optional[Path] = None
             try:
+                view_proc = runner(
+                    [gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments"],
+                    cwd=cfg.repo_root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                comments = (json.loads(view_proc.stdout or "{}")).get("comments") or []
+                rev_state = parse_review_state(comments)
+                revise_instructions = _extract_owner_revise_instructions(comments, cfg)
+                open_findings = list(rev_state.get("open_findings") or [])
+                round_num = int(rev_state.get("round", 0))
+                step_up = round_num >= 2 and bool(open_findings)
+
+                cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+                wt = cfg.paths.worktree_root / f"revise-pr-{pr_num}"
+                if wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+                runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+
+                revise_block = f" Owner /revise instructions: {json.dumps(revise_instructions)}." if revise_instructions else ""
                 prompt = (
                     f"[PR #{pr_num} | green | revision round {round_num}]\n"
-                    f"Address ONLY the open blocking findings: {json.dumps(open_findings)}. "
+                    f"Address ONLY the open blocking findings: {json.dumps(open_findings)}.{revise_block} "
                     f"Return JSON {{status,responses:[{{id,resolution:'fixed'|'disputed',detail}}],summary}}."
                 )
                 out = _invoke_phase(wt, cfg, "green", prompt, step_up=step_up, agy_bin=agy_bin, runner=runner)
@@ -1001,8 +1132,11 @@ def run_pr_revision(
                             add=[REVIEW_NEEDED],
                             remove=[REVIEW_CHANGES_REQUESTED],
                             cwd=wt,
+                            strict=True,
                             runner=runner,
                         )
+                        state["consecutive_failures"] = 0
+                        atomic_private_json(state_path, state, repo_root=cfg.repo_root)
                         status = {"project": cfg.project, "state": "arbiter_waived", "pr": pr_num, "waived": sorted(disputed_ids), "ts": _now_iso()}
                         atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                         return status
@@ -1011,7 +1145,7 @@ def run_pr_revision(
                         directive_prompt = (
                             f"[PR #{pr_num} | green | arbiter directive]\n"
                             f"Arbiter directed coder_fix: {directive}\n"
-                            f"Open findings: {json.dumps(open_findings)}.\n"
+                            f"Open findings: {json.dumps(open_findings)}.{revise_block}\n"
                             f"Return JSON {{status,responses:[{{id,resolution:'fixed',detail}}],summary}}."
                         )
                         out = _invoke_phase(wt, cfg, "green", directive_prompt, step_up=True, agy_bin=agy_bin, runner=runner)
@@ -1033,6 +1167,7 @@ def run_pr_revision(
                             add=[AUTO_NEEDS_HUMAN],
                             remove=[REVIEW_CHANGES_REQUESTED],
                             cwd=wt,
+                            strict=True,
                             runner=runner,
                         )
                         send_ops_notification(
@@ -1063,11 +1198,33 @@ def run_pr_revision(
                     ev = runner(list(cfg.verify.eval_cmd), cwd=wt, check=False, capture_output=True, text=True)
                     if ev.returncode != 0:
                         raise ValueError("eval_failed")
+                dirty_proc = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
+                if not dirty_proc.stdout.strip():
+                    raise ValueError("revision_no_changes")
                 runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
                 runner(["git", "commit", "-m", f"chore(pr-{pr_num}): address review round {round_num}"], cwd=wt, check=True, capture_output=True, text=True)
                 runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
                 summary_text = str(out.get("summary") or "Addressed blocking findings.")
-                runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"Revision pushed (round {round_num}): {summary_text}"], cwd=wt, check=True, capture_output=True, text=True)
+                comment_body = f"Revision pushed (round {round_num}): {summary_text}"
+                if revise_instructions and not open_findings:
+                    safe_revise_ctx = _sanitize_error_comment(
+                        "\n---\n".join(revise_instructions),
+                        cfg,
+                        max_len=1500,
+                        default="Owner requested revision.",
+                    )
+                    reset_state = {
+                        "round": 0,
+                        "last_reviewed_sha": "",
+                        "open_findings": [],
+                        "resolved_history": list(rev_state.get("resolved_history") or []),
+                        "reopened_counts": dict(rev_state.get("reopened_counts") or {}),
+                        "stall_rounds": 0,
+                        "last_open_count": 0,
+                        "owner_revise_context": safe_revise_ctx,
+                    }
+                    comment_body = f"{comment_body}\n\n{render_review_state(reset_state)}"
+                runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", comment_body], cwd=wt, check=True, capture_output=True, text=True)
                 _edit_pr_labels(
                     gh,
                     cfg.repo,
@@ -1075,13 +1232,68 @@ def run_pr_revision(
                     add=[REVIEW_NEEDED],
                     remove=[REVIEW_CHANGES_REQUESTED],
                     cwd=wt,
+                    strict=True,
                     runner=runner,
                 )
+                state["consecutive_failures"] = 0
                 status = {"project": cfg.project, "state": "revision_pushed", "pr": pr_num, "step_up": step_up, "ts": _now_iso()}
+            except Exception as exc:
+                safe_err = _sanitize_error_comment(str(exc), cfg)
+                owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
+                mention = f"@{owner} " if owner else ""
+                runner(
+                    [
+                        gh,
+                        "pr",
+                        "comment",
+                        str(pr_num),
+                        "--repo",
+                        cfg.repo,
+                        "--body",
+                        f"{mention}Revision failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
+                    ],
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                _edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_num,
+                    add=[AUTO_NEEDS_HUMAN],
+                    remove=[REVIEW_CHANGES_REQUESTED],
+                    cwd=cfg.repo_root,
+                    strict=False,
+                    runner=runner,
+                )
+                state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+                if state["consecutive_failures"] >= cfg.autofix.max_consecutive_failures:
+                    state["paused"] = True
+                status = {
+                    "project": cfg.project,
+                    "state": "failed",
+                    "pr": pr_num,
+                    "error": safe_err,
+                    "paused": bool(state.get("paused")),
+                    "ts": _now_iso(),
+                }
+                send_ops_notification(
+                    f"PR #{pr_num} revision failed: {safe_err}",
+                    project=cfg.project,
+                    source="coder",
+                    severity="action",
+                    url=pr_url,
+                    repo=cfg.repo,
+                    target_kind="pr",
+                    target_number=pr_num,
+                    runner=runner,
+                )
             finally:
-                if wt.exists():
+                if wt is not None and wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
 
+            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
             return status
     except LockBusy:

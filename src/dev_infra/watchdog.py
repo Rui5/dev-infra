@@ -168,18 +168,28 @@ def run_check(
                     notified = True
                 status["notified"] = notified
             else:
-                proc = runner(
-                    list(cfg.ops.start_command),
-                    cwd=cfg.repo_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=cfg.ops.restart_timeout_seconds,
-                )
+                timed_out = False
+                try:
+                    proc = runner(
+                        list(cfg.ops.start_command),
+                        cwd=cfg.repo_root,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=cfg.ops.restart_timeout_seconds,
+                    )
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    rc = -1
                 recent.append(ts)
                 state["restart_timestamps"] = recent
-                post_ok, post_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
-                if proc.returncode == 0 and post_ok:
+                if timed_out:
+                    post_ok = False
+                    post_detail = f"start_command timed out after {cfg.ops.restart_timeout_seconds}s"
+                else:
+                    post_ok, post_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                if not timed_out and rc == 0 and post_ok:
                     status = {
                         "project": cfg.project,
                         "state": "restarted_healthy",
@@ -191,16 +201,21 @@ def run_check(
                     status = {
                         "project": cfg.project,
                         "state": "restart_failed",
-                        "returncode": proc.returncode,
+                        "returncode": rc,
                         "detail": post_detail,
                         "recent_restarts": len(recent),
                         "ts": _now_iso(),
                     }
                     if ts - float(state.get("last_notified", 0.0)) >= cfg.ops.notification_cooldown_seconds:
                         send_ops_notification(
-                            "service restart failed health probe. Run devkit watchdog status for details.",
+                            (
+                                "service restart timed out. Run devkit watchdog status for details."
+                                if timed_out
+                                else "service restart failed health probe. Run devkit watchdog status for details."
+                            ),
                             project=cfg.project,
                             source="watchdog",
+                            severity="urgent",
                             runner=runner,
                         )
                         state["last_notified"] = ts

@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import stat
 import subprocess
 import tempfile
 import unittest
 
 from dev_infra import deploy_watcher, init_project, live_checkout, ops_notify, watchdog
-from dev_infra.fs import write_exec_wrapper, write_launch_agent_plist
+from dev_infra.fs import StorageError, write_exec_wrapper, write_launch_agent_plist
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -286,6 +287,177 @@ class OpsAndInitTests(unittest.TestCase):
             self.assertEqual(mig["agents"][0]["status"], "migrated")
             updated_plist = plistlib.loads((agents_dir / "org.new-app.deploy.plist").read_bytes())
             self.assertIn(str(live_dir), updated_plist["ProgramArguments"])
+
+    def test_migrate_launch_agents_rewrites_wrappers_and_refuses_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "demo-svc"
+            proj.mkdir()
+            live_dir = root / "live-svc"
+            live_dir.mkdir()
+            home_dir = root / "home"
+            agents_dir = home_dir / "Library/LaunchAgents"
+            (proj / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "demo-svc",
+                        "paths": {"data_root": str(root / "demo-data")},
+                        "ops": {"launchd_prefix": "org.demo-svc"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            deploy_plist = deploy_watcher.install_launch_agent(
+                proj,
+                devkit_bin="/opt/dev-infra/bin/devkit",
+                agents_dir=agents_dir,
+                home=home_dir,
+            )
+            watchdog_plist = watchdog.install_launch_agent(
+                proj,
+                devkit_bin="/opt/dev-infra/bin/devkit",
+                agents_dir=agents_dir,
+                home=home_dir,
+            )
+            deploy_wrapper = Path(plistlib.loads(deploy_plist.read_bytes())["ProgramArguments"][0])
+            watchdog_wrapper = Path(plistlib.loads(watchdog_plist.read_bytes())["ProgramArguments"][0])
+
+            # Dry-run reports would_migrate without mutating wrappers
+            plan = live_checkout.migrate_launch_agents(
+                proj,
+                live_dir,
+                labels=["org.demo-svc.deploy", "org.demo-svc.watchdog"],
+                agents_dir=agents_dir,
+                apply=False,
+            )
+            self.assertEqual([a["status"] for a in plan["agents"]], ["would_migrate", "would_migrate"])
+            self.assertEqual([a["wrapper_status"] for a in plan["agents"]], ["would_migrate", "would_migrate"])
+            self.assertEqual(plan["agents"][0]["wrapper"], str(deploy_wrapper))
+            self.assertEqual(plan["agents"][1]["wrapper"], str(watchdog_wrapper))
+            self.assertIn(str(proj), deploy_wrapper.read_text(encoding="utf-8"))
+            self.assertIn(str(proj), watchdog_wrapper.read_text(encoding="utf-8"))
+
+            # Apply rewrites both wrappers atomically with 0755 mode
+            applied = live_checkout.migrate_launch_agents(
+                proj,
+                live_dir,
+                labels=["org.demo-svc.deploy", "org.demo-svc.watchdog"],
+                agents_dir=agents_dir,
+                apply=True,
+            )
+            self.assertEqual([a["status"] for a in applied["agents"]], ["migrated", "migrated"])
+            self.assertEqual([a["wrapper_status"] for a in applied["agents"]], ["migrated", "migrated"])
+            for wrapper in (deploy_wrapper, watchdog_wrapper):
+                text = wrapper.read_text(encoding="utf-8")
+                self.assertIn(str(live_dir), text)
+                self.assertNotIn(str(proj), text)
+                self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o755)
+
+            # Re-running sees both unchanged
+            rerun = live_checkout.migrate_launch_agents(
+                proj,
+                live_dir,
+                labels=["org.demo-svc.deploy", "org.demo-svc.watchdog"],
+                agents_dir=agents_dir,
+                apply=False,
+            )
+            self.assertEqual([a["status"] for a in rerun["agents"]], ["unchanged", "unchanged"])
+            self.assertEqual([a["wrapper_status"] for a in rerun["agents"]], ["unchanged", "unchanged"])
+
+            # Symlinked wrapper must raise StorageError without mutating plist
+            sym_wrapper = home_dir / ".local/bin/demo-svc-sym.sh"
+            sym_target = root / "real-wrapper.sh"
+            write_exec_wrapper(sym_target, ["/opt/dev-infra/bin/devkit", "watchdog", "run", "--repo", str(proj)])
+            sym_wrapper.symlink_to(sym_target)
+            sym_plist = agents_dir / "org.demo-svc.sym.plist"
+            write_launch_agent_plist(
+                sym_plist,
+                {
+                    "Label": "org.demo-svc.sym",
+                    "ProgramArguments": [str(sym_wrapper)],
+                    "WorkingDirectory": str(proj),
+                },
+            )
+            with self.assertRaises(StorageError):
+                live_checkout.migrate_launch_agents(
+                    proj,
+                    live_dir,
+                    labels=["org.demo-svc.sym"],
+                    agents_dir=agents_dir,
+                    apply=True,
+                )
+            self.assertEqual(plistlib.loads(sym_plist.read_bytes())["WorkingDirectory"], str(proj))
+
+    def test_watchdog_start_timeout_consumes_budget_and_notifies_urgent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "svc",
+                        "paths": {"data_root": str(root / "svc-data")},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9999/health",
+                            "start_command": ["python3", "-c", "print('hang')"],
+                            "restart_timeout_seconds": 5,
+                            "max_restarts_per_window": 1,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_file = root / "relay.json"
+            relay = root / "json-relay.py"
+            relay.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({str(out_file)!r}, 'w', encoding='utf-8').write(sys.stdin.read())\n",
+                encoding="utf-8",
+            )
+            os.chmod(relay, 0o700)
+            cfg_file = root / "ops-notify.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "channel": "telegram",
+                        "format": "json",
+                        "command": str(relay),
+                        "quiet_hours_start": "00:00",
+                        "quiet_hours_end": "23:59",
+                        "timezone": "UTC",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_file, 0o600)
+
+            def _timeout_runner(cmd, **kwargs):
+                if cmd and cmd[0] == "python3":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 5))
+                return subprocess.run(cmd, **kwargs)
+
+            with ops_notify.scoped_notify_context(config_path=cfg_file, project="svc"):
+                r1 = watchdog.run_check(
+                    repo,
+                    now_ts=10000.0,
+                    prober=lambda u, t: (False, "down"),
+                    runner=_timeout_runner,
+                )
+            self.assertEqual(r1["state"], "restart_failed")
+            self.assertEqual(r1["returncode"], -1)
+            self.assertEqual(r1["recent_restarts"], 1)
+            self.assertTrue(r1["notified"])
+            payload = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(payload["severity"], "urgent")
+            self.assertFalse(payload["silent"])
+
+            # Budget was consumed by the timed-out restart
+            r2 = watchdog.run_check(repo, now_ts=10050.0, prober=lambda u, t: (False, "down"))
+            self.assertEqual(r2["state"], "attention_required")
+            self.assertEqual(r2["reason"], "restart_budget_exhausted")
 
 
 if __name__ == "__main__":
