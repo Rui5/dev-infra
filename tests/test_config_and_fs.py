@@ -95,6 +95,12 @@ class ConfigAndFsTests(unittest.TestCase):
 
             wrapper = write_exec_wrapper(root / "bin/run.sh", ["/usr/bin/python3", "-V"])
             self.assertTrue(os.access(wrapper, os.X_OK))
+            wrapper_text = wrapper.read_text(encoding="utf-8")
+            self.assertIn(
+                'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"',
+                wrapper_text,
+            )
+            self.assertLess(wrapper_text.index("export PATH="), wrapper_text.index("\nexec "))
             plist = write_launch_agent_plist(root / "agents/org.demo.plist", {"Label": "org.demo"})
             self.assertTrue(plist.is_file())
 

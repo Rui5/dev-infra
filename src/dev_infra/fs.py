@@ -218,7 +218,11 @@ def write_exec_wrapper(wrapper_path: Path, command: Sequence[str]) -> Path:
     if target.is_symlink():
         raise StorageError(f"Refusing symlinked wrapper path: {target}")
     quoted = " ".join(shlex.quote(str(part)) for part in command)
-    payload = f'#!/bin/sh\nexec {quoted} "$@"\n'.encode("utf-8")
+    payload = (
+        "#!/bin/sh\n"
+        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"\n'
+        f'exec {quoted} "$@"\n'
+    ).encode("utf-8")
     tmp = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
     try:
