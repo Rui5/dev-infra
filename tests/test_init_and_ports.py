@@ -139,13 +139,22 @@ class InitAndPortsTests(unittest.TestCase):
 
             calls: list[list[str]] = []
             real_run = subprocess.run
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Synthetic",
+                "GIT_AUTHOR_EMAIL": "dev@example.invalid",
+                "GIT_COMMITTER_NAME": "Synthetic",
+                "GIT_COMMITTER_EMAIL": "dev@example.invalid",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
 
             def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
                 cmd_list = [str(c) for c in cmd]
                 calls.append(cmd_list)
                 if Path(cmd_list[0]).name == "gh":
                     return _ok("", cmd_list)
-                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=text)
+                return real_run(cmd_list, cwd=cwd, env=git_env, check=check, capture_output=True, text=text)
 
             res = init_project.bootstrap_project(
                 proj,
@@ -187,6 +196,7 @@ class InitAndPortsTests(unittest.TestCase):
             proj.mkdir()
             calls: list[list[str]] = []
             real_run = subprocess.run
+            isolated_git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
             def failing_gh_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
                 cmd_list = [str(c) for c in cmd]
@@ -199,7 +209,7 @@ class InitAndPortsTests(unittest.TestCase):
                     return _ok("", cmd_list)
                 if cmd_list[:2] == ["git", "commit"]:
                     return subprocess.CompletedProcess(cmd_list, 128, "", "no user identity")
-                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=text)
+                return real_run(cmd_list, cwd=cwd, env=isolated_git_env, check=check, capture_output=True, text=text)
 
             res = init_project.bootstrap_project(
                 proj,
