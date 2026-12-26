@@ -99,7 +99,7 @@ jobs:
           set -euo pipefail
 
           if [[ "$EVENT_NAME" == "issue_comment" ]]; then
-            cmd="$(python3 -c 'import os; print(os.environ.get("COMMENT_BODY", "").strip().lower())')"
+            cmd="$(python3 -c 'import os; lines=[l.strip().lower() for l in os.environ.get("COMMENT_BODY", "").splitlines() if l.strip()]; print(lines[0] if lines else "")')"
             if [[ "$cmd" != "/ship" && "$cmd" != "/approve" ]]; then
               echo "Ignoring non-ship PR comment."
               exit 0
