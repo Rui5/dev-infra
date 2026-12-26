@@ -10,7 +10,7 @@ import subprocess
 import time
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import autofix_worker, reviewer_worker, roadmap_sync, scout
+from dev_infra import autofix_worker, reviewer_worker, roadmap_sync, scout, tier1_safety
 from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
 from dev_infra.fs import (
     LockBusy,
@@ -120,11 +120,14 @@ def try_auto_merge_pr(
             return {"merged": False, "reason": f"forbidden_label:{forbidden}"}
 
     if autofix_worker.TIER3_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(3):
-        tier = 3
+        tier_label = "3"
         max_loc = cfg.autofix.tier3_max_non_test_loc
     elif autofix_worker.TIER2_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(2):
-        tier = 2
+        tier_label = "2"
         max_loc = cfg.autofix.max_non_test_loc
+    elif autofix_worker.TIER1_SAFE_LABEL in labels and cfg.autofix.tier1_safe_auto_ship:
+        tier_label = "1-safe"
+        max_loc = cfg.autofix.tier1_waiver_max_non_test_loc
     else:
         return {"merged": False, "reason": "tier_not_enabled"}
 
@@ -164,7 +167,7 @@ def try_auto_merge_pr(
             return {"merged": False, "reason": f"forbidden_label:{forbidden}"}
 
     head_sha = str(full.get("headRefOid") or "")
-    marker = f"<!-- devkit-review-passed: sha={head_sha} tier={tier}"
+    marker = f"<!-- devkit-review-passed: sha={head_sha} tier={tier_label}"
     allowed = set(cfg.allowed_authors)
 
     def _marker_ok(comment: Any) -> bool:
@@ -184,7 +187,12 @@ def try_auto_merge_pr(
         if not isinstance(f, dict):
             continue
         p = str(f.get("path") or "")
-        if matches_any_path(p, cfg.high_risk_paths):
+        if tier_label == "1-safe":
+            if matches_any_path(p, cfg.never_auto_ship_paths) or tier1_safety.is_sensitive_code_path(
+                p, cfg.autofix.test_path_prefixes
+            ):
+                return {"merged": False, "reason": f"never_auto_ship_path:{p}"}
+        elif matches_any_path(p, cfg.high_risk_paths):
             return {"merged": False, "reason": f"high_risk_path:{p}"}
         if not matches_any_path(p, cfg.autofix.test_path_prefixes):
             non_test_loc += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
@@ -196,7 +204,7 @@ def try_auto_merge_pr(
         return {"merged": False, "reason": f"check_{check_state.lower()}"}
 
     if dry_run:
-        return {"merged": False, "dry_run": True, "pr": pr_num, "tier": tier, "state": "would_merge"}
+        return {"merged": False, "dry_run": True, "pr": pr_num, "tier": tier_label, "state": "would_merge"}
 
     if full.get("isDraft"):
         runner([gh, "pr", "ready", str(pr_num), "--repo", cfg.repo], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
@@ -208,7 +216,7 @@ def try_auto_merge_pr(
             capture_output=True,
             text=True,
         )
-        return {"merged": False, "state": "updating_branch", "pr": pr_num, "tier": tier}
+        return {"merged": False, "state": "updating_branch", "pr": pr_num, "tier": tier_label}
 
     merge_proc = runner(
         [gh, "pr", "merge", str(pr_num), "--repo", cfg.repo, "--squash", "--delete-branch", "--match-head-commit", head_sha],
@@ -221,7 +229,7 @@ def try_auto_merge_pr(
         return {"merged": False, "state": "merge_failed", "pr": pr_num, "detail": (merge_proc.stderr or merge_proc.stdout).strip()[-240:]}
 
     send_ops_notification(
-        f"Auto-merged PR #{pr_num} (Tier {tier}).",
+        f"Auto-merged PR #{pr_num} (Tier {tier_label}).",
         project=cfg.project,
         source="dispatch",
         severity="info",
@@ -231,7 +239,7 @@ def try_auto_merge_pr(
         target_number=pr_num,
         runner=runner,
     )
-    return {"merged": True, "state": "merged", "pr": pr_num, "tier": tier, "sha": head_sha}
+    return {"merged": True, "state": "merged", "pr": pr_num, "tier": tier_label, "sha": head_sha}
 
 
 def run_once(
@@ -298,6 +306,7 @@ def run_once(
                 tier_enabled = (
                     (autofix_worker.TIER3_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(3))
                     or (autofix_worker.TIER2_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(2))
+                    or (autofix_worker.TIER1_SAFE_LABEL in labels and cfg.autofix.tier1_safe_auto_ship)
                 )
                 if not tier_enabled:
                     continue
