@@ -579,11 +579,18 @@ def should_autopilot_manage_ops(
 
     target_agents = Path(agents_dir) if agents_dir is not None else (Path.home() / "Library/LaunchAgents")
     plist_path = target_agents / f"{cfg.ops.launchd_prefix}.{kind}.plist"
-    if plist_path.exists():
+    try:
+        has_external_agent = plist_path.exists() or plist_path.is_symlink()
+    except PermissionError:
+        return False, "launch_agents_unreadable"
+    if has_external_agent:
         return False, "external_launch_agent"
 
     if kind == "deploy":
-        has_live = bool(cfg.paths.live_checkout and (cfg.paths.live_checkout / ".git").is_dir())
+        try:
+            has_live = bool(cfg.paths.live_checkout and (cfg.paths.live_checkout / ".git").is_dir())
+        except PermissionError:
+            has_live = False
         if not (has_live or cfg.ops.start_command):
             return False, "no_live_service"
     elif kind == "watchdog":

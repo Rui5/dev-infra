@@ -62,7 +62,13 @@ def resolve_config_path(explicit: Optional[Path] = None) -> Optional[Path]:
 def load_ops_notify_config(explicit: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Load and validate host-level 0600 ops-notify.json; return None if disabled or invalid."""
     path = resolve_config_path(explicit)
-    if path is None or (not path.exists() and not path.is_symlink()):
+    if path is None:
+        return None
+    try:
+        present = path.exists() or path.is_symlink()
+    except OSError:
+        return None
+    if not present:
         return None
     try:
         raw = json.loads(read_private(path))
@@ -77,12 +83,16 @@ def load_ops_notify_config(explicit: Optional[Path] = None) -> Optional[dict[str
     if not isinstance(command, str) or not command.strip():
         return None
     cmd_path = Path(command).expanduser()
-    if (
-        not cmd_path.is_absolute()
-        or cmd_path.is_symlink()
-        or not cmd_path.is_file()
-        or not os.access(cmd_path, os.X_OK)
-    ):
+    try:
+        valid_cmd = (
+            cmd_path.is_absolute()
+            and not cmd_path.is_symlink()
+            and cmd_path.is_file()
+            and os.access(cmd_path, os.X_OK)
+        )
+    except OSError:
+        return None
+    if not valid_cmd:
         return None
     try:
         timeout = min(15.0, max(1.0, float(raw.get("timeout_seconds", 8))))
