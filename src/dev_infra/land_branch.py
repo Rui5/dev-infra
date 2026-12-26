@@ -64,6 +64,7 @@ def run_verify(
     cfg: ProjectConfig,
     *,
     tier: str = "1",
+    env: Optional[dict[str, str]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> tuple[bool, str]:
     """Run the configured verification command for tier 0/1/2."""
@@ -82,10 +83,12 @@ def run_verify(
         return True, f"no verify command configured for tier {tier}"
     src_dir = repo / "src"
     if src_dir.is_dir():
-        env = dict(os.environ)
-        old_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{src_dir.resolve()}:{old_pp}" if old_pp else str(src_dir.resolve())
-        proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True, env=env)
+        run_env = dict(os.environ if env is None else env)
+        old_pp = run_env.get("PYTHONPATH", "")
+        run_env["PYTHONPATH"] = f"{src_dir.resolve()}:{old_pp}" if old_pp else str(src_dir.resolve())
+        proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True, env=run_env)
+    elif env is not None:
+        proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True, env=dict(env))
     else:
         proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True)
     if proc.returncode != 0:

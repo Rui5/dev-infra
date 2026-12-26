@@ -262,8 +262,68 @@ class ScoutAndAutopilotTests(unittest.TestCase):
             by_proj = {r["project"]: r for r in res["results"]}
             self.assertIn("dispatch_error", by_proj["alpha"])
             self.assertEqual(by_proj["alpha"]["ops_target"], str(root / "alpha-live"))
+            self.assertEqual(by_proj["alpha"]["deploy"]["state"], "up_to_date")
+            self.assertEqual(by_proj["alpha"]["watchdog"]["state"], "healthy")
             self.assertEqual(by_proj["beta"]["dispatch"]["state"], "idle")
             self.assertEqual(by_proj["beta"]["ops_target"], str(beta))
+            self.assertEqual(by_proj["beta"]["deploy"], {"state": "skipped", "reason": "no_live_service"})
+            self.assertEqual(by_proj["beta"]["watchdog"]["state"], "healthy")
+
+            # External LaunchAgent plists (e.g. evermind) skip autopilot deploy/watchdog.
+            agents_iso = root / "home-iso/Library/LaunchAgents"
+            agents_iso.mkdir(parents=True)
+            (agents_iso / "org.evermind.deploy.plist").write_text("plist", encoding="utf-8")
+            (agents_iso / "org.evermind.watchdog.plist").write_text("plist", encoding="utf-8")
+            evermind = self._setup_repo(root, "evermind")
+            (root / "evermind-live/.git").mkdir(parents=True, exist_ok=True)
+            cfg_e = json.loads((evermind / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_e["paths"]["live_checkout"] = str(root / "evermind-live")
+            cfg_e["ops"]["launchd_prefix"] = "org.evermind"
+            (evermind / ".dev-infra.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+            reg_e = root / "cfg/evermind.json"
+            fleet.register_project(evermind, registry_path=reg_e)
+            called_ops: list[str] = []
+            res_e = autopilot.run_fleet_cycle(
+                registry_path=reg_e,
+                state_dir=state_dir,
+                agents_dir=agents_iso,
+                dispatch_fn=lambda *a, **kw: {"state": "idle"},
+                deploy_fn=lambda *a, **kw: (called_ops.append("deploy") or {"state": "up_to_date"}),
+                watchdog_fn=lambda *a, **kw: (called_ops.append("watchdog") or {"state": "healthy"}),
+            )
+            self.assertEqual(called_ops, [])
+            ev_res = res_e["results"][0]
+            self.assertEqual(ev_res["deploy"], {"state": "skipped", "reason": "external_launch_agent"})
+            self.assertEqual(ev_res["watchdog"], {"state": "skipped", "reason": "external_launch_agent"})
+
+            # Config validation: optional bool rejected if non-bool, and non-inheritable in host defaults.
+            from dev_infra.config import ConfigError, load_project_config, validate_host_defaults_payload
+
+            with self.assertRaises(ConfigError):
+                validate_host_defaults_payload({"ops": {"autopilot_manage_deploy": False}})
+            with self.assertRaises(ConfigError):
+                validate_host_defaults_payload({"ops": {"autopilot_manage_watchdog": True}})
+            bad_cfg = json.loads((evermind / ".dev-infra.json").read_text(encoding="utf-8"))
+            bad_cfg["ops"]["autopilot_manage_deploy"] = "false"
+            (evermind / ".dev-infra.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_project_config(evermind, use_host_defaults=False)
+
+            # Explicit bool override re-enables deploy despite external plist.
+            bad_cfg["ops"]["autopilot_manage_deploy"] = True
+            bad_cfg["ops"]["autopilot_manage_watchdog"] = False
+            (evermind / ".dev-infra.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+            called_ops.clear()
+            res_exp = autopilot.run_fleet_cycle(
+                registry_path=reg_e,
+                state_dir=state_dir,
+                agents_dir=agents_iso,
+                dispatch_fn=lambda *a, **kw: {"state": "idle"},
+                deploy_fn=lambda *a, **kw: (called_ops.append("deploy") or {"state": "up_to_date"}),
+                watchdog_fn=lambda *a, **kw: (called_ops.append("watchdog") or {"state": "healthy"}),
+            )
+            self.assertEqual(called_ops, ["deploy"])
+            self.assertEqual(res_exp["results"][0]["watchdog"], {"state": "skipped", "reason": "explicit_disabled"})
 
             # install_launch_agent dry_run writes nothing
             home = root / "home"

@@ -527,8 +527,6 @@ def inspect_default_branch_ci(
     for run in branch_runs:
         if str(run.get("headSha") or "").strip() != tip_sha:
             continue
-        if str(run.get("status") or "").lower() != "completed":
-            continue
         wf = str(run.get("workflowName") or "")
         prev = latest_by_workflow.get(wf)
         if prev is None or int(run.get("databaseId") or 0) >= int(prev.get("databaseId") or 0):
@@ -537,7 +535,8 @@ def inspect_default_branch_ci(
     failures = [
         run
         for run in latest_by_workflow.values()
-        if str(run.get("conclusion") or "").lower() == "failure"
+        if str(run.get("status") or "").lower() == "completed"
+        and str(run.get("conclusion") or "").lower() == "failure"
     ]
     if not failures:
         return None

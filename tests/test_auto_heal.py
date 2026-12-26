@@ -541,6 +541,32 @@ class AutoHealTest(unittest.TestCase):
                 )
             )
 
+            # In-progress retry on tip_sha suppresses firing on an older failure.
+            runs_retrying = [
+                {
+                    "databaseId": 210,
+                    "workflowName": "CI",
+                    "event": "workflow_dispatch",
+                    "headSha": sha_tip,
+                    "status": "in_progress",
+                    "conclusion": "",
+                    "url": "https://github.com/example-org/demo/actions/runs/210",
+                },
+                *runs,
+            ]
+            self.assertIsNone(
+                auto_heal.inspect_default_branch_ci(
+                    "gh",
+                    "example-org/demo",
+                    "main",
+                    root,
+                    cfg,
+                    runner=lambda cmd, **kw: _proc(stdout=json.dumps(runs_retrying))
+                    if cmd[:3] == ["gh", "run", "list"]
+                    else _proc(stdout=sha_tip),
+                )
+            )
+
     def test_should_autopilot_manage_ops_and_evermind_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -574,13 +600,14 @@ class AutoHealTest(unittest.TestCase):
             )
 
             # Explicit bool override takes precedence over plist existence.
-            class _ExplicitOps(OpsConfig):
-                autopilot_manage_deploy = True
-                autopilot_manage_watchdog = False
-
             exp_cfg = replace(
                 evermind_cfg,
-                ops=_ExplicitOps(launchd_prefix="org.evermind", health_url="http://127.0.0.1:8080/health"),
+                ops=OpsConfig(
+                    launchd_prefix="org.evermind",
+                    health_url="http://127.0.0.1:8080/health",
+                    autopilot_manage_deploy=True,
+                    autopilot_manage_watchdog=False,
+                ),
             )
             self.assertTrue(
                 auto_heal.should_autopilot_manage_ops(exp_cfg, kind="deploy", agents_dir=agents)[0]

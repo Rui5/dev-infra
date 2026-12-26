@@ -10,8 +10,8 @@ import subprocess
 import time
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import autofix_worker, reviewer_worker, roadmap_sync, scout, tier1_safety
-from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
+from dev_infra import auto_heal, autofix_worker, incidents, reviewer_worker, roadmap_sync, scout, tier1_safety
+from dev_infra.config import ProjectConfig, default_config_for_repo, load_project_config, matches_any_path
 from dev_infra.fs import (
     LockBusy,
     atomic_private_json,
@@ -65,38 +65,20 @@ def _inspect_pr_checks(
     required_check: str,
     cwd: Path,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    *,
+    cfg: Optional[ProjectConfig] = None,
 ) -> tuple[str, str]:
-    """Inspect check-runs for head_sha; return (SUCCESS|PENDING|FAILURE|NONE, detail)."""
-    if not head_sha:
-        return "NONE", "missing head_sha"
-    proc = runner(
-        [gh, "api", f"repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100"],
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
+    """Inspect all check-runs for head_sha with scrubbed failure log excerpts."""
+    active_cfg = cfg if cfg is not None else default_config_for_repo(cwd)
+    return auto_heal.inspect_all_pr_checks(
+        gh,
+        repo_slug,
+        head_sha,
+        required_check,
+        cwd,
+        active_cfg,
+        runner=runner,
     )
-    if proc.returncode != 0:
-        return "NONE", "check-runs query failed"
-    try:
-        runs = list(json.loads(proc.stdout or "{}").get("check_runs") or [])
-    except ValueError:
-        return "NONE", "invalid check-runs JSON"
-    matched = [
-        r for r in runs
-        if isinstance(r, dict) and (r.get("name") == required_check or str(r.get("name") or "").endswith(f" / {required_check}"))
-    ]
-    if not matched:
-        return "NONE", "no matching check runs"
-    latest = sorted(matched, key=lambda r: int(r.get("id") or 0))[-1]
-    if latest.get("status") != "completed":
-        return "PENDING", str(latest.get("name") or required_check)
-    conclusion = str(latest.get("conclusion") or "failure").upper()
-    if conclusion == "SUCCESS":
-        return "SUCCESS", str(latest.get("name") or required_check)
-    output = latest.get("output") if isinstance(latest.get("output"), dict) else {}
-    detail = str(output.get("summary") or output.get("title") or f"{required_check} finished with {conclusion}")
-    return "FAILURE", detail[:600]
 
 
 def try_auto_merge_pr(
@@ -199,7 +181,9 @@ def try_auto_merge_pr(
     if non_test_loc > max_loc:
         return {"merged": False, "reason": "loc_cap_exceeded"}
 
-    check_state, _ = _inspect_pr_checks(gh, cfg.repo, head_sha, required_check, cfg.repo_root, runner)
+    check_state, _ = _inspect_pr_checks(
+        gh, cfg.repo, head_sha, required_check, cfg.repo_root, runner, cfg=cfg
+    )
     if check_state != "SUCCESS":
         return {"merged": False, "reason": f"check_{check_state.lower()}"}
 
@@ -251,6 +235,7 @@ def run_once(
     revision_fn: Callable[..., dict[str, Any]] = autofix_worker.run_pr_revision,
     coder_fn: Callable[..., dict[str, Any]] = autofix_worker.run_once,
     self_heal_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    main_heal_fn: Optional[Callable[..., dict[str, Any]]] = None,
     scout_fn: Optional[Callable[..., dict[str, Any]]] = None,
     auto_merge_fn: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -318,7 +303,9 @@ def run_once(
                     atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                     return status
                 if cfg.autofix.auto_heal_pr_ci and self_heal_fn is not None and _is_authorized_pr(pr, cfg):
-                    chk_state, chk_detail = _inspect_pr_checks(gh, cfg.repo, sha, "tier0-ci", cfg.repo_root, runner)
+                    chk_state, chk_detail = _inspect_pr_checks(
+                        gh, cfg.repo, sha, "tier0-ci", cfg.repo_root, runner, cfg=cfg
+                    )
                     if chk_state == "FAILURE":
                         if dry_run:
                             return {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "dry_run": True}
@@ -368,7 +355,15 @@ def run_once(
                         atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                         return status
                     if cfg.autofix.auto_heal_pr_ci and autofix_worker.REVIEW_CHANGES_REQUESTED not in labels:
-                        chk_state, chk_detail = _inspect_pr_checks(gh, cfg.repo, str(pr.get("headRefOid") or ""), "tier0-ci", cfg.repo_root, runner)
+                        chk_state, chk_detail = _inspect_pr_checks(
+                            gh,
+                            cfg.repo,
+                            str(pr.get("headRefOid") or ""),
+                            "tier0-ci",
+                            cfg.repo_root,
+                            runner,
+                            cfg=cfg,
+                        )
                         if chk_state == "FAILURE":
                             if dry_run:
                                 return {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "dry_run": True}
@@ -376,6 +371,84 @@ def run_once(
                             status = {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "result": out, "ts": _now_iso()}
                             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                             return status
+
+            # Priority 2.5: default-branch (main) CI self-heal
+            if cfg.autofix.auto_heal_main_ci:
+                runner(
+                    ["git", "fetch", cfg.ops.remote, cfg.default_branch],
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                main_fail = auto_heal.inspect_default_branch_ci(
+                    gh,
+                    cfg.repo,
+                    cfg.default_branch,
+                    cfg.repo_root,
+                    cfg,
+                    open_prs=prs,
+                    runner=runner,
+                )
+                if main_fail is not None:
+                    if dry_run:
+                        return {
+                            "project": cfg.project,
+                            "dispatched": "main_ci_heal",
+                            "run_id": main_fail["run_id"],
+                            "workflow": main_fail["workflow_name"],
+                            "head_sha": main_fail["head_sha"],
+                            "dry_run": True,
+                        }
+                    heal_out: Optional[dict[str, Any]] = None
+                    if main_heal_fn is not None:
+                        try:
+                            heal_out = main_heal_fn(
+                                repo,
+                                run_id=main_fail["run_id"],
+                                workflow_name=main_fail["workflow_name"],
+                                failing_sha=main_fail["head_sha"],
+                                ci_summary=main_fail["failure_summary"],
+                                gh_bin=gh_bin,
+                                runner=runner,
+                            )
+                        except Exception as exc:
+                            heal_out = {"state": "heal_failed", "error": str(exc)[:300]}
+                    if main_heal_fn is None or heal_out is None or heal_out.get("state") in (
+                        "heal_failed",
+                        "failed",
+                        "needs_human",
+                    ):
+                        if not (heal_out and heal_out.get("incident_filed")):
+                            inc = incidents.file_incident_issue(
+                                cfg,
+                                source="ci_heal",
+                                fingerprint=f"ci-main:{main_fail['workflow_name']}:{main_fail['head_sha'][:7]}",
+                                title=(
+                                    f"CI failure on {cfg.default_branch}: "
+                                    f"{main_fail['workflow_name'] or 'workflow'} ({main_fail['head_sha'][:7]})"
+                                ),
+                                detail=(
+                                    main_fail["failure_summary"]
+                                    or f"Workflow run {main_fail['run_id']} failed on {main_fail['head_sha']}."
+                                ),
+                                failing_sha=main_fail["head_sha"],
+                                gh_bin=gh_bin,
+                                runner=runner,
+                            )
+                            heal_out = dict(heal_out or {"state": "incident_filed"})
+                            heal_out["incident"] = inc
+                    status = {
+                        "project": cfg.project,
+                        "dispatched": "main_ci_heal",
+                        "run_id": main_fail["run_id"],
+                        "workflow": main_fail["workflow_name"],
+                        "head_sha": main_fail["head_sha"],
+                        "result": heal_out,
+                        "ts": _now_iso(),
+                    }
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
 
             # Priority 3: PR labeled review:changes-requested
             for pr in prs:
@@ -517,15 +590,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _heal(r, **kw):
         return autofix_worker.run_pr_self_heal(r, **kw)
 
+    def _main_heal(r, **kw):
+        return autofix_worker.run_main_ci_self_heal(r, **kw)
+
     def _sct(r, **kw):
         return scout.run_once(r, **kw)
 
     if args.once or args.dry_run:
-        res = run_once(repo, dry_run=args.dry_run, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod, self_heal_fn=_heal, scout_fn=_sct)
+        res = run_once(
+            repo,
+            dry_run=args.dry_run,
+            reviewer_fn=_rev,
+            revision_fn=_revs,
+            coder_fn=_cod,
+            self_heal_fn=_heal,
+            main_heal_fn=_main_heal,
+            scout_fn=_sct,
+        )
         print(json.dumps(res, indent=2))
         return 0
 
     interval = max(15, cfg.autofix.dispatch_interval_seconds)
     while True:
-        run_once(repo, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod, self_heal_fn=_heal, scout_fn=_sct)
+        run_once(
+            repo,
+            reviewer_fn=_rev,
+            revision_fn=_revs,
+            coder_fn=_cod,
+            self_heal_fn=_heal,
+            main_heal_fn=_main_heal,
+            scout_fn=_sct,
+        )
         time.sleep(interval)

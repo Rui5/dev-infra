@@ -657,6 +657,58 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
             next(i for i, c in enumerate(calls_c) if "pr merge 42" in c),
         )
 
+    def test_reusable_roadmap_sync_allows_bot_workflow_dispatch_only(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-roadmap-sync.yml"
+        text = wf.read_text(encoding="utf-8")
+        marker = "    if: >-\n"
+        start = text.index(marker) + len(marker)
+        end = text.index("\n    env:\n", start)
+        expr = " ".join(line.strip() for line in text[start:end].splitlines())
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && (github.actor == inputs.allowed_actor || github.actor == 'github-actions[bot]')",
+            expr,
+        )
+        # Convert the GitHub Actions expression subset into Python to verify all event/actor combinations.
+        py_expr = (
+            expr.replace("&&", " and ")
+            .replace("||", " or ")
+            .replace("!", " not ")
+            .replace("null", "None")
+            .replace("contains(github.event.head_commit.message, '[roadmap-sync]')", "('[roadmap-sync]' in msg)")
+            .replace("github.event_name", "event_name")
+            .replace("github.actor", "actor")
+            .replace("inputs.allowed_actor", "allowed_actor")
+            .replace("github.event.action", "action")
+            .replace("github.event.label.name", "label_name")
+            .replace("github.event.changes.title", "changes_title")
+            .replace(" not =", "!=")
+        )
+
+        def eval_if(
+            *,
+            event_name: str,
+            actor: str,
+            allowed_actor: str = "owner1",
+            msg: str = "feat: ship",
+            action: str = "opened",
+            label_name: str = "",
+            changes_title: str | None = "new title",
+        ) -> bool:
+            return bool(eval(py_expr, {"__builtins__": {}}, locals()))
+
+        self.assertTrue(eval_if(event_name="workflow_dispatch", actor="owner1"))
+        self.assertTrue(eval_if(event_name="workflow_dispatch", actor="github-actions[bot]"))
+        self.assertFalse(eval_if(event_name="workflow_dispatch", actor="stranger"))
+        self.assertFalse(eval_if(event_name="push", actor="github-actions[bot]"))
+        self.assertFalse(eval_if(event_name="push", actor="owner1", msg="docs: sync [roadmap-sync]"))
+        self.assertTrue(eval_if(event_name="push", actor="owner1", msg="feat: normal push"))
+        self.assertFalse(eval_if(event_name="issues", actor="github-actions[bot]"))
+        self.assertTrue(eval_if(event_name="issues", actor="owner1", action="opened"))
+        self.assertFalse(
+            eval_if(event_name="issues", actor="owner1", action="labeled", label_name="auto:in-progress")
+        )
+        self.assertFalse(eval_if(event_name="issues", actor="owner1", action="edited", changes_title=None))
+
 
 if __name__ == "__main__":
     unittest.main()
