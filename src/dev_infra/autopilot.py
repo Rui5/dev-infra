@@ -11,8 +11,13 @@ import subprocess
 import time
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import deploy_watcher, design_reviewer, dispatcher, fleet, incidents, scout, watchdog
-from dev_infra.autofix_worker import run_once as coder_run_once, run_pr_revision, run_pr_self_heal
+from dev_infra import auto_heal, deploy_watcher, design_reviewer, dispatcher, fleet, incidents, scout, watchdog
+from dev_infra.autofix_worker import (
+    run_main_ci_self_heal,
+    run_once as coder_run_once,
+    run_pr_revision,
+    run_pr_self_heal,
+)
 from dev_infra.config import CONFIG_FILENAME, ConfigError, load_project_config
 from dev_infra.fs import (
     LockBusy,
@@ -120,6 +125,7 @@ def _default_dispatch(repo_root: Path, **kw: Any) -> dict[str, Any]:
         revision_fn=_revs,
         coder_fn=_cod,
         self_heal_fn=run_pr_self_heal,
+        main_heal_fn=run_main_ci_self_heal,
         scout_fn=scout.run_once,
         runner=kw.get("runner", subprocess.run),
     )
@@ -135,6 +141,7 @@ def run_fleet_cycle(
     dispatch_fn: Callable[..., dict[str, Any]] = _default_dispatch,
     deploy_fn: Callable[..., dict[str, Any]] = deploy_watcher.run_poll,
     watchdog_fn: Callable[..., dict[str, Any]] = watchdog.run_check,
+    agents_dir: Optional[Path] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Run one fault-isolated autopilot pass across all registered projects."""
@@ -178,17 +185,26 @@ def run_fleet_cycle(
                         else cfg.repo_root
                     )
                     proj_res["ops_target"] = str(ops_target)
-                    try:
-                        proj_res["deploy"] = deploy_fn(
-                            ops_target,
-                            dry_run=dry_run,
-                            incident_hook=incidents.file_incident_issue,
-                            runner=runner,
-                        )
-                    except Exception as exc:
-                        proj_res["deploy_error"] = str(exc)[:300]
+                    manage_deploy, deploy_reason = auto_heal.should_autopilot_manage_ops(
+                        cfg, kind="deploy", agents_dir=agents_dir
+                    )
+                    if manage_deploy:
+                        try:
+                            proj_res["deploy"] = deploy_fn(
+                                ops_target,
+                                dry_run=dry_run,
+                                incident_hook=incidents.file_incident_issue,
+                                runner=runner,
+                            )
+                        except Exception as exc:
+                            proj_res["deploy_error"] = str(exc)[:300]
+                    else:
+                        proj_res["deploy"] = {"state": "skipped", "reason": deploy_reason}
 
-                    if cfg.ops.health_url:
+                    manage_wd, wd_reason = auto_heal.should_autopilot_manage_ops(
+                        cfg, kind="watchdog", agents_dir=agents_dir
+                    )
+                    if manage_wd:
                         try:
                             proj_res["watchdog"] = watchdog_fn(
                                 ops_target,
@@ -198,6 +214,8 @@ def run_fleet_cycle(
                             )
                         except Exception as exc:
                             proj_res["watchdog_error"] = str(exc)[:300]
+                    else:
+                        proj_res["watchdog"] = {"state": "skipped", "reason": wd_reason}
 
                 results.append(proj_res)
 

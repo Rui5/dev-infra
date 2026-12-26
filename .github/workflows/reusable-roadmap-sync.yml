@@ -37,16 +37,16 @@ jobs:
     name: sync-roadmap-issues
     runs-on: ubuntu-latest
     if: >-
-      github.actor != 'github-actions[bot]' && (
+      (github.event_name == 'workflow_dispatch' && (github.actor == inputs.allowed_actor || github.actor == 'github-actions[bot]')) ||
+      (github.actor != 'github-actions[bot]' && (
         (github.event_name == 'push' && !contains(github.event.head_commit.message, '[roadmap-sync]')) ||
-        (github.event_name == 'workflow_dispatch' && github.actor == inputs.allowed_actor) ||
         (github.event_name == 'issues' && github.actor == inputs.allowed_actor && !(
           (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
           github.event.label.name == 'auto:in-progress'
         ) && (
           github.event.action != 'edited' || github.event.changes.title != null
         ))
-      )
+      ))
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO_FULL: ${{ github.repository }}

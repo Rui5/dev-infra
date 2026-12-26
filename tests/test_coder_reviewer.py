@@ -1343,6 +1343,367 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertIn("touches_auth", design_comments[1])
             self.assertNotIn(secret, design_comments[1])
 
+    def test_auto_heal_v2_pr_checks_conflict_merge_reship_and_main_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["auto_heal_main_ci"] = True
+            cfg_data["autofix"]["auto_reship_safe_heals"] = True
+            cfg_data["autofix"]["max_ci_heal_attempts"] = 2
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            (repo / "src/dev_infra").mkdir(parents=True)
+            (repo / "src/dev_infra/tier1_safety.py").write_text("SAFE = True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: setup auto-heal v2 fixtures")
+            _git(repo, "push", "origin", "main")
+            main_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # 1) Sibling check failure + scrubbed log excerpt via dispatcher._inspect_pr_checks
+            secret = "gh" + "p_" + "Z" * 24
+
+            def sibling_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1] == "api" and "check-runs" in cmd_list[2]:
+                    return _ok(
+                        json.dumps(
+                            {
+                                "check_runs": [
+                                    {"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": "success"},
+                                    {
+                                        "id": 2,
+                                        "name": "lint",
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                        "details_url": "https://github.com/example-owner/app/actions/runs/901",
+                                        "output": {"title": "lint", "summary": "Process completed with exit code 1"},
+                                    },
+                                ]
+                            }
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1:3] == ["run", "view"]:
+                    return _ok(f"FAIL: lint_check\ntok={secret}\n", cmd_list)
+                return _ok("", cmd_list)
+
+            chk_state, chk_detail = dispatcher._inspect_pr_checks(
+                "gh", "example-owner/app", main_sha, "tier0-ci", repo, sibling_runner, cfg=load_project_config(repo)
+            )
+            self.assertEqual(chk_state, "FAILURE")
+            self.assertNotIn(secret, chk_detail)
+            self.assertIn("omitted by commit-safety", chk_detail)
+
+            # 2) Priority 2.5 main-CI heal dispatch + fetch + fallback to incident issue
+            seen_cmds: list[list[str]] = []
+
+            def main_ci_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                seen_cmds.append(cmd_list)
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["run", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "databaseId": 555,
+                                    "workflowName": "Tier 0 CI",
+                                    "event": "push",
+                                    "headSha": main_sha,
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "url": "https://github.com/example-owner/app/actions/runs/555",
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1:3] == ["run", "view"]:
+                    return _ok("FAIL: test_broken\nAssertionError: 1 != 2\n", cmd_list)
+                if cmd_list[1:3] == ["issue", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["issue", "create"]:
+                    return _ok("https://github.com/example-owner/app/issues/99\n", cmd_list)
+                if cmd_list[:2] == ["git", "rev-parse"]:
+                    return _ok(main_sha + "\n", cmd_list)
+                return _ok("", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                res_main = dispatcher.run_once(
+                    repo,
+                    runner=main_ci_runner,
+                    main_heal_fn=lambda *a, **kw: {"state": "pr_opened", "pr": 88, "run_id": kw["run_id"]},
+                )
+            self.assertEqual(res_main["dispatched"], "main_ci_heal")
+            self.assertEqual(res_main["result"]["pr"], 88)
+            self.assertTrue(any(c[:3] == ["git", "fetch", "origin"] for c in seen_cmds))
+
+            # Fallback to incident when main_heal_fn is None
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                res_inc = dispatcher.run_once(repo, runner=main_ci_runner, main_heal_fn=None)
+            self.assertEqual(res_inc["dispatched"], "main_ci_heal")
+            self.assertEqual(res_inc["result"]["incident"]["issue_number"], 99)
+
+            # 3) Conflict merge resolution + hermetic env + reship gating + protected conflict abort
+            _git(repo, "checkout", "-b", "autofix/issue-70")
+            (repo / "src/mod.py").write_text("VALUE = 70\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#70): branch value")
+            _git(repo, "push", "-u", "origin", "autofix/issue-70")
+            _git(repo, "checkout", "main")
+            (repo / "src/mod.py").write_text("VALUE = 71\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix: main value")
+            _git(repo, "push", "origin", "main")
+
+            real_run = subprocess.run
+            verify_envs: list[dict[str, str]] = []
+            pr_comments: list[str] = []
+
+            def conflict_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "number": 70,
+                                    "title": "fix(#70)",
+                                    "headRefName": "autofix/issue-70",
+                                    "headRefOid": "abc70",
+                                    "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                    "author": {"login": "owner1"},
+                                    "url": "https://github.com/example-owner/app/pull/70",
+                                    "comments": [{"author": {"login": "owner1"}, "body": "/ship"}],
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        pr_comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    return _ok("", cmd_list)
+                if head == "python3" and cmd_list[-1] == "tests/test_mod.py":
+                    if env is not None:
+                        verify_envs.append(dict(env))
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env)
+                if head == "agy":
+                    assert cwd is not None
+                    self.assertIn("src/mod.py", cmd_list[-1])
+                    self.assertIn("<<<<<<<", (Path(cwd) / "src/mod.py").read_text(encoding="utf-8"))
+                    (Path(cwd) / "src/mod.py").write_text("VALUE = 72\n", encoding="utf-8")
+                    return _ok(json.dumps({"status": "ok", "summary": "resolved conflict"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                rc = autofix_worker.run_pr_self_heal(repo, pr_number=70, mode="rebase", runner=conflict_runner)
+            self.assertEqual(rc["state"], "healed")
+            self.assertFalse(rc["clean_rebase"])
+            # Conflict merge is NOT clean_rebase -> must NOT auto-reship
+            self.assertFalse(rc["reshipped"])
+            self.assertEqual(rc["reship_reason"], "rebase_not_clean")
+            self.assertTrue(verify_envs)
+            self.assertEqual(verify_envs[0].get("GIT_CONFIG_NOSYSTEM"), "1")
+            self.assertEqual(verify_envs[0].get("GIT_CONFIG_VALUE_0"), "true")
+
+            # Protected conflict file (never_auto_ship_paths) aborts merge and escalates to needs_human
+            _git(repo, "checkout", "-b", "autofix/issue-72")
+            (repo / "src/dev_infra/tier1_safety.py").write_text("SAFE = 'branch'\n", encoding="utf-8")
+            _git(repo, "add", "src/dev_infra/tier1_safety.py")
+            _git(repo, "commit", "-m", "chore: branch guard")
+            _git(repo, "push", "-u", "origin", "autofix/issue-72")
+            _git(repo, "checkout", "main")
+            (repo / "src/dev_infra/tier1_safety.py").write_text("SAFE = 'main'\n", encoding="utf-8")
+            _git(repo, "add", "src/dev_infra/tier1_safety.py")
+            _git(repo, "commit", "-m", "chore: main guard")
+            _git(repo, "push", "origin", "main")
+
+            def prot_conflict_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh" and cmd_list[1:3] == ["pr", "view"]:
+                    return _ok(
+                        json.dumps(
+                            {
+                                "number": 72,
+                                "title": "chore(#72)",
+                                "headRefName": "autofix/issue-72",
+                                "headRefOid": "abc72",
+                                "labels": [{"name": "review:needed"}],
+                                "author": {"login": "owner1"},
+                                "url": "https://github.com/example-owner/app/pull/72",
+                                "comments": [],
+                            }
+                        ),
+                        cmd_list,
+                    )
+                if head == "gh":
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    raise AssertionError("agy must not run on protected conflict file")
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                rp = autofix_worker.run_pr_self_heal(repo, pr_number=72, mode="rebase", runner=prot_conflict_runner)
+            self.assertEqual(rp["state"], "needs_human")
+            self.assertEqual(rp["reason"], "protected_conflict_path")
+
+            # 4) ci_fix no-change guard, never_auto_ship_paths block, and safe test-only reship
+            _git(repo, "checkout", "-b", "autofix/issue-73")
+            (repo / "src/mod.py").write_text("VALUE = 73\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#73): start")
+            _git(repo, "push", "-u", "origin", "autofix/issue-73")
+            _git(repo, "checkout", "main")
+
+            def make_ci_runner(pr_num: int, agy_effect, *, ship_comment: bool = False):
+                posted: list[str] = []
+
+                def _run(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "view"]:
+                            return _ok(
+                                json.dumps(
+                                    {
+                                        "number": pr_num,
+                                        "title": f"fix(#{pr_num})",
+                                        "headRefName": "autofix/issue-73",
+                                        "headRefOid": "abc73",
+                                        "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                        "author": {"login": "owner1"},
+                                        "url": f"https://github.com/example-owner/app/pull/{pr_num}",
+                                        "comments": (
+                                            [{"author": {"login": "owner1"}, "body": "/ship"}]
+                                            if ship_comment
+                                            else []
+                                        ),
+                                    }
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "comment"]:
+                            posted.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if head == "git" and "push" in cmd_list:
+                        return _ok("", cmd_list)
+                    if head == "agy":
+                        agy_effect(Path(cwd))
+                        return _ok(json.dumps({"status": "ok", "summary": "ci fix"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                return _run, posted
+
+            no_chg_run, _ = make_ci_runner(731, lambda cwd: None)
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                rn = autofix_worker.run_pr_self_heal(repo, pr_number=731, mode="ci_fix", ci_summary="boom", runner=no_chg_run)
+            self.assertEqual(rn["state"], "heal_failed")
+            self.assertIn("ci_fix_no_changes_committed", rn["error"])
+
+            guard_run, _ = make_ci_runner(
+                732,
+                lambda cwd: (cwd / "src/dev_infra/tier1_safety.py").write_text("SAFE = False\n", encoding="utf-8"),
+                ship_comment=True,
+            )
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                rg = autofix_worker.run_pr_self_heal(repo, pr_number=732, mode="ci_fix", ci_summary="boom", runner=guard_run)
+            self.assertEqual(rg["state"], "heal_failed")
+            self.assertIn("never_auto_ship_path_touched", rg["error"])
+
+            safe_run, safe_posts = make_ci_runner(
+                733,
+                lambda cwd: (cwd / "tests/test_mod.py").write_text("assert True  # fixed\n", encoding="utf-8"),
+                ship_comment=True,
+            )
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                rs = autofix_worker.run_pr_self_heal(repo, pr_number=733, mode="ci_fix", ci_summary="boom", runner=safe_run)
+            self.assertEqual(rs["state"], "healed")
+            self.assertTrue(rs["reshipped"])
+            self.assertTrue(any(p.startswith("/ship") for p in safe_posts))
+
+            # 5) run_main_ci_self_heal: PR creation, failure incident fallback, budget exhaustion incident
+            cur_main = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            pr_edits: list[list[str]] = []
+            incidents_created: list[list[str]] = []
+
+            def make_main_heal_runner(agy_effect):
+                def _run(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "create"]:
+                            return _ok("https://github.com/example-owner/app/pull/101\n", cmd_list)
+                        if cmd_list[1:3] == ["pr", "edit"]:
+                            pr_edits.append(cmd_list)
+                            return _ok("", cmd_list)
+                        if cmd_list[1:3] == ["issue", "list"]:
+                            return _ok("[]", cmd_list)
+                        if cmd_list[1:3] == ["issue", "create"]:
+                            incidents_created.append(cmd_list)
+                            return _ok("https://github.com/example-owner/app/issues/102\n", cmd_list)
+                        return _ok("", cmd_list)
+                    if head == "git" and "push" in cmd_list:
+                        return _ok("", cmd_list)
+                    if head == "agy":
+                        agy_effect(Path(cwd))
+                        return _ok(json.dumps({"status": "ok", "summary": "repaired main CI"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                return _run
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                mh1 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="555",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: test_mod",
+                    runner=make_main_heal_runner(
+                        lambda cwd: (cwd / "tests/test_mod.py").write_text("assert True  # main fixed\n", encoding="utf-8")
+                    ),
+                )
+            self.assertEqual(mh1["state"], "pr_opened")
+            self.assertEqual(mh1["branch"], f"fix/ci-main-{cur_main[:7]}")
+            self.assertEqual(mh1["pr"], 101)
+            self.assertTrue(any("review:needed" in e for e in pr_edits))
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                mh2 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="556",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: guarded",
+                    runner=make_main_heal_runner(
+                        lambda cwd: (cwd / "src/dev_infra/tier1_safety.py").write_text("SAFE = False\n", encoding="utf-8")
+                    ),
+                )
+            self.assertEqual(mh2["state"], "heal_failed")
+            self.assertTrue(mh2["incident_filed"])
+            self.assertEqual(len(incidents_created), 1)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                mh3 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="557",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: again",
+                    runner=make_main_heal_runner(lambda cwd: None),
+                )
+            self.assertEqual(mh3["state"], "needs_human")
+            self.assertEqual(mh3["reason"], "heal_budget_exhausted")
+            self.assertTrue(mh3["incident_filed"])
+            self.assertEqual(len(incidents_created), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

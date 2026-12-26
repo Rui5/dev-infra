@@ -15,6 +15,7 @@ import sys
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from dev_infra import auto_heal, incidents
 from dev_infra.commit_safety import scan_content, scan_repository
 from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
 from dev_infra.fs import (
@@ -1400,6 +1401,8 @@ def run_pr_self_heal(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Self-heal a PR with merge conflicts ('rebase') or failing CI ('ci_fix')."""
+    from dev_infra import tier1_safety
+
     if mode not in ("rebase", "ci_fix"):
         raise ValueError(f"Unsupported self-heal mode: {mode}")
     cfg = load_project_config(repo)
@@ -1416,7 +1419,16 @@ def run_pr_self_heal(
 
             gh = resolve_gh_bin(gh_bin)
             view_proc = runner(
-                [gh, "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "number,title,headRefName,headRefOid,labels,author,url"],
+                [
+                    gh,
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    cfg.repo,
+                    "--json",
+                    "number,title,headRefName,headRefOid,labels,author,url,comments",
+                ],
                 cwd=cfg.repo_root,
                 check=True,
                 capture_output=True,
@@ -1451,7 +1463,7 @@ def run_pr_self_heal(
                     cfg.repo,
                     pr_number,
                     add=[AUTO_NEEDS_HUMAN],
-                    remove=[REVIEW_NEEDED, REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL],
+                    remove=[REVIEW_NEEDED, REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, TIER1_SAFE_LABEL],
                     cwd=cfg.repo_root,
                     runner=runner,
                 )
@@ -1483,28 +1495,151 @@ def run_pr_self_heal(
             runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
             runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
 
+            is_sensitive = lambda p: tier1_safety.is_sensitive_code_path(p, cfg.autofix.test_path_prefixes)
             try:
+                pre_heal_sha = runner(
+                    ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                clean_rebase = False
+                delta_files: list[str] = []
+
                 if mode == "rebase":
                     reb = runner(["git", "rebase", base_ref], cwd=wt, check=False, capture_output=True, text=True)
                     if reb.returncode != 0:
-                        conflict_out = (reb.stderr or reb.stdout or "").strip()[-400:]
                         runner(["git", "rebase", "--abort"], cwd=wt, check=False, capture_output=True, text=True)
+                        conflicted_files = auto_heal.prepare_conflict_merge(wt, base_ref, runner=runner)
+                        if not conflicted_files:
+                            runner(["git", "merge", "--abort"], cwd=wt, check=False, capture_output=True, text=True)
+                            raise ValueError("merge_conflict_files_not_detected")
+                        protected_conflicts = [
+                            p
+                            for p in conflicted_files
+                            if matches_any_path(p, cfg.high_risk_paths)
+                            or matches_any_path(p, cfg.never_auto_ship_paths)
+                            or is_sensitive(p)
+                        ]
+                        if protected_conflicts:
+                            runner(["git", "merge", "--abort"], cwd=wt, check=False, capture_output=True, text=True)
+                            msg = (
+                                f"Merge conflict on PR #{pr_number} touches protected file(s) "
+                                f"`{', '.join(protected_conflicts)}`; escalating to `{AUTO_NEEDS_HUMAN}`."
+                            )
+                            runner(
+                                [gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", msg],
+                                cwd=cfg.repo_root,
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                            )
+                            _edit_pr_labels(
+                                gh,
+                                cfg.repo,
+                                pr_number,
+                                add=[AUTO_NEEDS_HUMAN],
+                                remove=[REVIEW_NEEDED, REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, TIER1_SAFE_LABEL],
+                                cwd=cfg.repo_root,
+                                runner=runner,
+                            )
+                            send_ops_notification(
+                                msg,
+                                project=cfg.project,
+                                source="coder",
+                                severity="action",
+                                url=pr_url,
+                                repo=cfg.repo,
+                                target_kind="pr",
+                                target_number=pr_number,
+                                runner=runner,
+                            )
+                            status = {
+                                "project": cfg.project,
+                                "state": "needs_human",
+                                "pr": pr_number,
+                                "mode": mode,
+                                "attempt": attempts + 1,
+                                "reason": "protected_conflict_path",
+                                "conflicted_files": protected_conflicts,
+                                "ts": _now_iso(),
+                            }
+                            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                            return status
+
                         prompt = (
-                            f"[PR #{pr_number} | ci_fix | rebase]\n"
-                            f"Rebase onto {base_ref} conflicted ({conflict_out}). "
-                            f"Merge/resolve changes cleanly against {base_ref} without touching high-risk paths. "
-                            f"Return JSON {{status,summary}}."
+                            f"[PR #{pr_number} | ci_fix | conflict_merge]\n"
+                            f"A no-commit merge of {base_ref} left conflict markers in ONLY these files: "
+                            f"{json.dumps(conflicted_files)}.\n"
+                            f"Edit ONLY those files to resolve every conflict marker cleanly and pass tests. "
+                            f"Do NOT run any git commands. Return JSON {{status,summary}}."
                         )
                         out = _invoke_phase(wt, cfg, "ci_fix", prompt, step_up=True, agy_bin=agy_bin, runner=runner)
-                        dirty_chk = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
-                        if dirty_chk.stdout.strip():
-                            runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
-                            runner(["git", "commit", "-m", f"chore(pr-{pr_number}): resolve rebase conflicts"], cwd=wt, check=True, capture_output=True, text=True)
-                        comment_text = f"Auto-heal (rebase conflict resolved): {out.get('summary', 'resolved')}"
+                        post_agy_head = runner(
+                            ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+                        ).stdout.strip()
+                        if post_agy_head != pre_heal_sha:
+                            raise SafetyViolation("conflict_merge_agent_moved_head")
+
+                        remaining = auto_heal.find_conflict_markers(wt, conflicted_files)
+                        if remaining:
+                            raise ValueError(f"conflict_markers_remain: {remaining}")
+
+                        wt_unstaged = runner(
+                            ["git", "diff", "--name-only"], cwd=wt, check=True, capture_output=True, text=True
+                        ).stdout
+                        wt_untracked = runner(
+                            ["git", "ls-files", "--others", "--exclude-standard"],
+                            cwd=wt,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        ).stdout
+                        wt_modified = sorted(
+                            {
+                                line.strip()
+                                for line in (wt_unstaged + "\n" + wt_untracked).splitlines()
+                                if line.strip()
+                            }
+                        )
+                        delta_files = sorted(set(conflicted_files) | set(wt_modified))
+                        protected_delta = [
+                            p
+                            for p in delta_files
+                            if matches_any_path(p, cfg.high_risk_paths)
+                            or matches_any_path(p, cfg.never_auto_ship_paths)
+                            or is_sensitive(p)
+                        ]
+                        if protected_delta:
+                            raise SafetyViolation(f"protected_path_touched: {protected_delta}")
+                        findings = scan_repository(wt, mode="worktree", cfg=cfg)
+                        if findings:
+                            raise SafetyViolation(
+                                "commit_safety_failed: "
+                                + "; ".join(f"{f.path} [{f.rule}]" for f in findings[:5])
+                            )
+
+                        runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                        runner(
+                            ["git", "commit", "-m", f"chore(pr-{pr_number}): resolve merge conflicts with {base_ref}"],
+                            cwd=wt,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        anc = runner(
+                            ["git", "merge-base", "--is-ancestor", base_ref, "HEAD"],
+                            cwd=wt,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                        )
+                        if anc.returncode != 0:
+                            raise ValueError(f"merge_missing_base_ancestor: {base_ref}")
+                        clean_rebase = False
+                        comment_text = f"Auto-heal (merge conflict resolved): {out.get('summary', 'resolved')}"
                     else:
+                        clean_rebase = True
                         comment_text = f"Auto-heal: cleanly rebased onto `{base_ref}`."
                 else:
-                    safe_summary = ci_summary.strip()[:800]
+                    safe_summary = ci_summary.strip()[:3500]
                     if scan_content("<content>", safe_summary.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
                         safe_summary = "CI failure detail omitted by commit-safety scan."
                     prompt = (
@@ -1518,10 +1653,35 @@ def run_pr_self_heal(
                     if dirty_chk.stdout.strip():
                         runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
                         runner(["git", "commit", "-m", f"fix(pr-{pr_number}): repair failing CI"], cwd=wt, check=True, capture_output=True, text=True)
+                    post_fix_sha = runner(
+                        ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+                    ).stdout.strip()
+                    if post_fix_sha == pre_heal_sha:
+                        raise ValueError("ci_fix_no_changes_committed")
+
+                    validate_diff_guardrails(wt, cfg, base_ref=pre_heal_sha, phase="green", runner=runner)
+                    delta_proc = runner(
+                        ["git", "diff", "--name-only", f"{pre_heal_sha}..HEAD"],
+                        cwd=wt,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    delta_files = sorted(
+                        {line.strip() for line in (delta_proc.stdout or "").splitlines() if line.strip()}
+                    )
+                    protected_delta = [
+                        p
+                        for p in delta_files
+                        if matches_any_path(p, cfg.never_auto_ship_paths) or is_sensitive(p)
+                    ]
+                    if protected_delta:
+                        raise SafetyViolation(f"never_auto_ship_path_touched: {protected_delta}")
                     comment_text = f"Auto-heal (CI fix attempt {attempts + 1}): {out.get('summary', 'applied fix')}"
 
-                validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
-                ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                ok, verify_msg = run_verify(
+                    wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                )
                 if not ok:
                     raise ValueError(f"tier1_verify_failed: {verify_msg}")
                 if cfg.verify.smoke:
@@ -1532,21 +1692,332 @@ def run_pr_self_heal(
 
                 runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
                 runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", comment_text], cwd=wt, check=False, capture_output=True, text=True)
-                _edit_pr_labels(
-                    gh,
-                    cfg.repo,
-                    pr_number,
-                    add=[REVIEW_NEEDED],
-                    remove=[REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED],
-                    cwd=wt,
-                    runner=runner,
+
+                can_reship, reship_reason = auto_heal.should_reship_after_heal(
+                    pr.get("comments") or [],
+                    labels,
+                    cfg,
+                    mode=mode,
+                    delta_files=delta_files,
+                    clean_rebase=clean_rebase,
+                    never_auto_ship_paths=cfg.never_auto_ship_paths,
+                    is_sensitive_fn=is_sensitive,
                 )
-                status = {"project": cfg.project, "state": "healed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "ts": _now_iso()}
+                if can_reship:
+                    runner(
+                        [
+                            gh,
+                            "pr",
+                            "comment",
+                            str(pr_number),
+                            "--repo",
+                            cfg.repo,
+                            "--body",
+                            f"/ship\n\nAuto-reship after safe self-heal (`{reship_reason}`).",
+                        ],
+                        cwd=wt,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                else:
+                    _edit_pr_labels(
+                        gh,
+                        cfg.repo,
+                        pr_number,
+                        add=[REVIEW_NEEDED],
+                        remove=[REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED],
+                        cwd=wt,
+                        runner=runner,
+                    )
+                status = {
+                    "project": cfg.project,
+                    "state": "healed",
+                    "pr": pr_number,
+                    "mode": mode,
+                    "attempt": attempts + 1,
+                    "clean_rebase": clean_rebase,
+                    "reshipped": can_reship,
+                    "reship_reason": reship_reason,
+                    "ts": _now_iso(),
+                }
             except Exception as exc:
                 status = {"project": cfg.project, "state": "heal_failed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "error": str(exc)[:400], "ts": _now_iso()}
             finally:
                 if wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+
+            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            return status
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def run_main_ci_self_heal(
+    repo: Path,
+    *,
+    run_id: str,
+    workflow_name: str,
+    failing_sha: str,
+    ci_summary: str = "",
+    dry_run: bool = False,
+    gh_bin: Optional[str] = None,
+    agy_bin: str = "agy",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Open a repair PR for failing default-branch CI, or file a deduplicated incident on failure."""
+    from dev_infra import tier1_safety
+
+    cfg = load_project_config(repo)
+    if not cfg.repo:
+        raise ValueError("Missing 'repo' slug in .dev-infra.json")
+    log_dir, state_path, status_path, lock_path = state_paths(cfg)
+    private_directory(log_dir, repo_root=cfg.repo_root)
+
+    sha7 = failing_sha[:7]
+    branch = f"fix/ci-main-{sha7}"
+    fingerprint = f"ci-main:{workflow_name}:{sha7}"
+    wf_label = workflow_name or "workflow"
+
+    def _file_incident(detail: str) -> dict[str, Any]:
+        return incidents.file_incident_issue(
+            cfg,
+            source="ci_heal",
+            fingerprint=fingerprint,
+            title=f"CI failure on {cfg.default_branch}: {wf_label} ({sha7})",
+            detail=detail,
+            failing_sha=failing_sha,
+            gh_bin=gh_bin,
+            runner=runner,
+        )
+
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            state = _read_state(state_path)
+            main_attempts = dict(state.get("main_heal_attempts") or {})
+            attempts = int(main_attempts.get(failing_sha, 0))
+            if dry_run:
+                return {
+                    "project": cfg.project,
+                    "state": "dry_run",
+                    "branch": branch,
+                    "run_id": run_id,
+                    "failing_sha": failing_sha,
+                    "attempts": attempts,
+                }
+
+            safe_summary = ci_summary.strip()[:3500]
+            if safe_summary and scan_content(
+                "<content>", safe_summary.encode("utf-8"), cfg=cfg, check_path_allowlist=False
+            ):
+                safe_summary = "CI failure detail omitted by commit-safety scan."
+
+            if attempts >= int(cfg.autofix.max_ci_heal_attempts):
+                msg = (
+                    f"Main-CI self-heal budget exhausted ({attempts}/{cfg.autofix.max_ci_heal_attempts}) "
+                    f"for `{wf_label}` on `{sha7}` (run `{run_id}`)."
+                )
+                detail = f"{msg}\n\n{safe_summary}" if safe_summary else msg
+                inc = _file_incident(detail)
+                status = {
+                    "project": cfg.project,
+                    "state": "needs_human",
+                    "reason": "heal_budget_exhausted",
+                    "branch": branch,
+                    "run_id": run_id,
+                    "failing_sha": failing_sha,
+                    "incident_filed": True,
+                    "incident": inc,
+                    "ts": _now_iso(),
+                }
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            main_attempts[failing_sha] = attempts + 1
+            state["main_heal_attempts"] = main_attempts
+            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+
+            gh = resolve_gh_bin(gh_bin)
+            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+            wt = cfg.paths.worktree_root / f"heal-main-{sha7}"
+            if wt.exists():
+                runner(
+                    ["git", "worktree", "remove", "--force", str(wt)],
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+            runner(
+                ["git", "fetch", cfg.ops.remote, cfg.default_branch],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+            is_sensitive = lambda p: tier1_safety.is_sensitive_code_path(p, cfg.autofix.test_path_prefixes)
+            try:
+                runner(
+                    ["git", "worktree", "add", "-B", branch, str(wt), base_ref],
+                    cwd=cfg.repo_root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                pre_heal_sha = runner(
+                    ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                prompt = (
+                    f"[main-ci | {wf_label} | {sha7} | ci_fix]\n"
+                    f"Fix the failing CI workflow on `{cfg.default_branch}` (run `{run_id}`) "
+                    f"without modifying high-risk paths or weakening tests.\n"
+                    f"Failure summary:\n{safe_summary}\n\n"
+                    f"Return JSON {{status,summary}}."
+                )
+                out = _invoke_phase(
+                    wt, cfg, "ci_fix", prompt, step_up=(attempts > 0), agy_bin=agy_bin, runner=runner
+                )
+                dirty_chk = runner(
+                    ["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True
+                )
+                if dirty_chk.stdout.strip():
+                    runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                    runner(
+                        ["git", "commit", "-m", f"fix(ci): repair {wf_label} on {cfg.default_branch} ({sha7})"],
+                        cwd=wt,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                post_fix_sha = runner(
+                    ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                if post_fix_sha == pre_heal_sha:
+                    raise ValueError("ci_fix_no_changes_committed")
+
+                validate_diff_guardrails(wt, cfg, base_ref=pre_heal_sha, phase="green", runner=runner)
+                delta_proc = runner(
+                    ["git", "diff", "--name-only", f"{pre_heal_sha}..HEAD"],
+                    cwd=wt,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                delta_files = sorted(
+                    {line.strip() for line in (delta_proc.stdout or "").splitlines() if line.strip()}
+                )
+                protected_delta = [
+                    p
+                    for p in delta_files
+                    if matches_any_path(p, cfg.never_auto_ship_paths) or is_sensitive(p)
+                ]
+                if protected_delta:
+                    raise SafetyViolation(f"never_auto_ship_path_touched: {protected_delta}")
+
+                ok, verify_msg = run_verify(
+                    wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                )
+                if not ok:
+                    raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                if cfg.verify.smoke:
+                    from dev_infra import smoke
+
+                    sm = smoke.run_smoke(wt, runner=runner)
+                    if not sm.get("ok"):
+                        raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+
+                runner(
+                    ["git", "push", "--force-with-lease", "-u", cfg.ops.remote, branch],
+                    cwd=wt,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                summary_text = _sanitize_error_comment(
+                    str(out.get("summary") or "Repaired failing CI."),
+                    cfg,
+                    max_len=600,
+                    default="Repaired failing CI.",
+                )
+                pr_body = (
+                    f"Automated repair for failing `{wf_label}` on `{cfg.default_branch}` "
+                    f"(SHA `{sha7}`, run `{run_id}`).\n\n"
+                    f"- Summary: {summary_text}\n"
+                    f"- Verification: {verify_msg}\n"
+                )
+                if scan_content("<content>", pr_body.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
+                    raise SafetyViolation("outgoing_pr_body_unsafe")
+                create_proc = runner(
+                    [
+                        gh,
+                        "pr",
+                        "create",
+                        "--repo",
+                        cfg.repo,
+                        "--base",
+                        cfg.default_branch,
+                        "--head",
+                        branch,
+                        "--title",
+                        f"fix(ci): repair {wf_label} on {cfg.default_branch} ({sha7})",
+                        "--body",
+                        pr_body,
+                    ],
+                    cwd=wt,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                pr_num = _extract_pr_number(create_proc.stdout or "")
+                if pr_num:
+                    _edit_pr_labels(
+                        gh,
+                        cfg.repo,
+                        pr_num,
+                        add=[REVIEW_NEEDED],
+                        cwd=wt,
+                        strict=True,
+                        runner=runner,
+                    )
+                status = {
+                    "project": cfg.project,
+                    "state": "pr_opened",
+                    "pr": pr_num or None,
+                    "branch": branch,
+                    "run_id": run_id,
+                    "failing_sha": failing_sha,
+                    "attempt": attempts + 1,
+                    "ts": _now_iso(),
+                }
+            except Exception as exc:
+                safe_err = _sanitize_error_comment(str(exc), cfg)
+                inc_detail = f"Main-CI self-heal attempt {attempts + 1} failed: {safe_err}"
+                if safe_summary:
+                    inc_detail = f"{inc_detail}\n\n{safe_summary}"
+                inc = _file_incident(inc_detail)
+                status = {
+                    "project": cfg.project,
+                    "state": "heal_failed",
+                    "branch": branch,
+                    "run_id": run_id,
+                    "failing_sha": failing_sha,
+                    "attempt": attempts + 1,
+                    "error": safe_err,
+                    "incident_filed": True,
+                    "incident": inc,
+                    "ts": _now_iso(),
+                }
+            finally:
+                if wt.exists():
+                    runner(
+                        ["git", "worktree", "remove", "--force", str(wt)],
+                        cwd=cfg.repo_root,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
 
             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
             return status

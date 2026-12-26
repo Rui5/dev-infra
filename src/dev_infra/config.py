@@ -38,6 +38,8 @@ _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
             "app_reload_paths",
             "manual_reload_paths",
             "managed_agents",
+            "autopilot_manage_deploy",
+            "autopilot_manage_watchdog",
         }
     ),
     "decisions": frozenset(),
@@ -147,6 +149,8 @@ class AutofixConfig:
     auto_promote_roadmap: bool = True
     auto_triage_issues: bool = False
     auto_heal_pr_ci: bool = True
+    auto_heal_main_ci: bool = True
+    auto_reship_safe_heals: bool = True
     max_ci_heal_attempts: int = 2
     auto_merge_fallback: bool = True
     scout_enabled: bool = False
@@ -204,6 +208,8 @@ class OpsConfig:
     backup_quiet_end: str = "03:45"
     quarantine_files: tuple[str, ...] = ("recovery.json",)
     backup_lock_relpath: str = "backups/scheduler/job.lock"
+    autopilot_manage_deploy: Optional[bool] = None
+    autopilot_manage_watchdog: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -440,6 +446,8 @@ def starter_host_defaults() -> dict[str, Any]:
             "auto_promote_roadmap": True,
             "auto_triage_issues": True,
             "auto_heal_pr_ci": True,
+            "auto_heal_main_ci": True,
+            "auto_reship_safe_heals": True,
             "auto_merge_fallback": True,
             "scout_enabled": True,
             "scout_interval_hours": 12,
@@ -750,6 +758,8 @@ def load_project_config(
         auto_promote_roadmap=bool(raw_af.get("auto_promote_roadmap", True)),
         auto_triage_issues=bool(raw_af.get("auto_triage_issues", False)),
         auto_heal_pr_ci=bool(raw_af.get("auto_heal_pr_ci", True)),
+        auto_heal_main_ci=bool(raw_af.get("auto_heal_main_ci", True)),
+        auto_reship_safe_heals=bool(raw_af.get("auto_reship_safe_heals", True)),
         max_ci_heal_attempts=(
             raw_af["max_ci_heal_attempts"]
             if isinstance(raw_af.get("max_ci_heal_attempts"), int)
@@ -796,6 +806,13 @@ def load_project_config(
     else:
         q_start = _validate_hhmm(raw_ops.get("backup_quiet_start", "02:45"), "ops.backup_quiet_start")
         q_end = _validate_hhmm(raw_ops.get("backup_quiet_end", "03:45"), "ops.backup_quiet_end")
+
+    def _opt_bool(val: Any, field_name: str) -> Optional[bool]:
+        if val is None:
+            return None
+        if not isinstance(val, bool):
+            raise ConfigError(f"'{field_name}' must be a boolean or null")
+        return val
 
     ops = OpsConfig(
         launchd_prefix=str(raw_ops.get("launchd_prefix", f"org.{project}")).strip() or f"org.{project}",
@@ -852,6 +869,12 @@ def load_project_config(
         )
         or (),
         backup_lock_relpath=str(raw_ops.get("backup_lock_relpath", "backups/scheduler/job.lock")),
+        autopilot_manage_deploy=_opt_bool(
+            raw_ops.get("autopilot_manage_deploy"), "ops.autopilot_manage_deploy"
+        ),
+        autopilot_manage_watchdog=_opt_bool(
+            raw_ops.get("autopilot_manage_watchdog"), "ops.autopilot_manage_watchdog"
+        ),
     )
 
     # Decisions (Gemini Decisions API / gemini-decision-2)
