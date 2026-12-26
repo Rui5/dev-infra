@@ -215,6 +215,17 @@ def _read_state(state_path: Path) -> dict[str, Any]:
         return {"consecutive_failures": 0, "paused": False}
 
 
+def is_main_ci_escalated(cfg: ProjectConfig, failing_sha: str) -> bool:
+    """Return True if failing_sha has already been escalated after exhausting main-CI heal budget."""
+    sha = (failing_sha or "").strip()
+    if not sha:
+        return False
+    _, state_path, _, _ = state_paths(cfg)
+    state = _read_state(state_path)
+    escalated = state.get("main_heal_escalated")
+    return isinstance(escalated, dict) and sha in escalated
+
+
 def hash_files(repo: Path, relpaths: Sequence[str]) -> dict[str, str]:
     """Compute SHA-256 digests for Red-phase test files to enforce immutability during Green."""
     digests: dict[str, str] = {}
@@ -1790,6 +1801,7 @@ def run_main_ci_self_heal(
     log_dir, state_path, status_path, lock_path = state_paths(cfg)
     private_directory(log_dir, repo_root=cfg.repo_root)
 
+    failing_sha = failing_sha.strip()
     sha7 = failing_sha[:7]
     branch = f"fix/ci-main-{sha7}"
     fingerprint = f"ci-main:{workflow_name}:{sha7}"
@@ -1811,7 +1823,23 @@ def run_main_ci_self_heal(
         with exclusive_lock(lock_path, repo_root=cfg.repo_root):
             state = _read_state(state_path)
             main_attempts = dict(state.get("main_heal_attempts") or {})
+            main_escalated = dict(state.get("main_heal_escalated") or {})
             attempts = int(main_attempts.get(failing_sha, 0))
+            if failing_sha in main_escalated:
+                status = {
+                    "project": cfg.project,
+                    "state": "already_escalated",
+                    "reason": "already_escalated",
+                    "branch": branch,
+                    "run_id": run_id,
+                    "failing_sha": failing_sha,
+                    "incident_filed": False,
+                    "escalated": main_escalated.get(failing_sha),
+                    "ts": _now_iso(),
+                }
+                if not dry_run:
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
             if dry_run:
                 return {
                     "project": cfg.project,
@@ -1835,6 +1863,15 @@ def run_main_ci_self_heal(
                 )
                 detail = f"{msg}\n\n{safe_summary}" if safe_summary else msg
                 inc = _file_incident(detail)
+                main_escalated[failing_sha] = {
+                    "ts": _now_iso(),
+                    "reason": "heal_budget_exhausted",
+                    "workflow": wf_label,
+                    "run_id": run_id,
+                    "incident": inc,
+                }
+                state["main_heal_escalated"] = main_escalated
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
                 status = {
                     "project": cfg.project,
                     "state": "needs_human",

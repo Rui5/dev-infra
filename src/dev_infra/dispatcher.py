@@ -45,6 +45,56 @@ def read_status(cfg: ProjectConfig) -> dict[str, Any]:
         return {"project": cfg.project, "state": "corrupt_status"}
 
 
+def _read_dispatch_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(read_private(state_path))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_main_ci_escalated(
+    cfg: ProjectConfig,
+    dispatch_state: dict[str, Any],
+    head_sha: str,
+) -> bool:
+    sha = (head_sha or "").strip()
+    if not sha:
+        return False
+    escalated = dispatch_state.get("main_heal_escalated")
+    if isinstance(escalated, dict) and sha in escalated:
+        return True
+    return autofix_worker.is_main_ci_escalated(cfg, sha)
+
+
+def _mark_main_ci_escalated(
+    cfg: ProjectConfig,
+    state_path: Path,
+    dispatch_state: dict[str, Any],
+    head_sha: str,
+    *,
+    reason: str,
+    workflow_name: str = "",
+    run_id: str = "",
+    incident: Optional[dict[str, Any]] = None,
+) -> None:
+    sha = (head_sha or "").strip()
+    if not sha:
+        return
+    escalated = dict(dispatch_state.get("main_heal_escalated") or {})
+    escalated[sha] = {
+        "ts": _now_iso(),
+        "reason": reason,
+        "workflow": workflow_name,
+        "run_id": run_id,
+        "incident": incident,
+    }
+    dispatch_state["main_heal_escalated"] = escalated
+    atomic_private_json(state_path, dispatch_state, repo_root=cfg.repo_root)
+
+
 def _labels_set(obj: dict[str, Any]) -> set[str]:
     return {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (obj.get("labels") or [])}
 
@@ -374,6 +424,8 @@ def run_once(
 
             # Priority 2.5: default-branch (main) CI self-heal
             if cfg.autofix.auto_heal_main_ci:
+                dispatch_state_path = log_dir / "state.json"
+                dispatch_state = _read_dispatch_state(dispatch_state_path)
                 runner(
                     ["git", "fetch", cfg.ops.remote, cfg.default_branch],
                     cwd=cfg.repo_root,
@@ -390,7 +442,10 @@ def run_once(
                     open_prs=prs,
                     runner=runner,
                 )
-                if main_fail is not None:
+                fail_sha = str(main_fail.get("head_sha") or "").strip() if main_fail is not None else ""
+                if main_fail is not None and not (
+                    fail_sha and _is_main_ci_escalated(cfg, dispatch_state, fail_sha)
+                ):
                     if dry_run:
                         return {
                             "project": cfg.project,
@@ -414,41 +469,78 @@ def run_once(
                             )
                         except Exception as exc:
                             heal_out = {"state": "heal_failed", "error": str(exc)[:300]}
-                    if main_heal_fn is None or heal_out is None or heal_out.get("state") in (
-                        "heal_failed",
-                        "failed",
-                        "needs_human",
+                    if isinstance(heal_out, dict) and (
+                        heal_out.get("state") == "already_escalated"
+                        or heal_out.get("reason") == "already_escalated"
                     ):
-                        if not (heal_out and heal_out.get("incident_filed")):
-                            inc = incidents.file_incident_issue(
+                        _mark_main_ci_escalated(
+                            cfg,
+                            dispatch_state_path,
+                            dispatch_state,
+                            fail_sha,
+                            reason="already_escalated",
+                            workflow_name=main_fail["workflow_name"],
+                            run_id=main_fail["run_id"],
+                            incident=heal_out.get("incident"),
+                        )
+                    else:
+                        if main_heal_fn is None or heal_out is None or heal_out.get("state") in (
+                            "heal_failed",
+                            "failed",
+                            "needs_human",
+                        ):
+                            if not (heal_out and heal_out.get("incident_filed")):
+                                inc = incidents.file_incident_issue(
+                                    cfg,
+                                    source="ci_heal",
+                                    fingerprint=f"ci-main:{main_fail['workflow_name']}:{main_fail['head_sha'][:7]}",
+                                    title=(
+                                        f"CI failure on {cfg.default_branch}: "
+                                        f"{main_fail['workflow_name'] or 'workflow'} ({main_fail['head_sha'][:7]})"
+                                    ),
+                                    detail=(
+                                        main_fail["failure_summary"]
+                                        or f"Workflow run {main_fail['run_id']} failed on {main_fail['head_sha']}."
+                                    ),
+                                    failing_sha=main_fail["head_sha"],
+                                    gh_bin=gh_bin,
+                                    runner=runner,
+                                )
+                                heal_out = dict(heal_out or {"state": "incident_filed"})
+                                heal_out["incident"] = inc
+                        if main_heal_fn is None:
+                            _mark_main_ci_escalated(
                                 cfg,
-                                source="ci_heal",
-                                fingerprint=f"ci-main:{main_fail['workflow_name']}:{main_fail['head_sha'][:7]}",
-                                title=(
-                                    f"CI failure on {cfg.default_branch}: "
-                                    f"{main_fail['workflow_name'] or 'workflow'} ({main_fail['head_sha'][:7]})"
-                                ),
-                                detail=(
-                                    main_fail["failure_summary"]
-                                    or f"Workflow run {main_fail['run_id']} failed on {main_fail['head_sha']}."
-                                ),
-                                failing_sha=main_fail["head_sha"],
-                                gh_bin=gh_bin,
-                                runner=runner,
+                                dispatch_state_path,
+                                dispatch_state,
+                                fail_sha,
+                                reason="incident_filed",
+                                workflow_name=main_fail["workflow_name"],
+                                run_id=main_fail["run_id"],
+                                incident=heal_out.get("incident") if isinstance(heal_out, dict) else None,
                             )
-                            heal_out = dict(heal_out or {"state": "incident_filed"})
-                            heal_out["incident"] = inc
-                    status = {
-                        "project": cfg.project,
-                        "dispatched": "main_ci_heal",
-                        "run_id": main_fail["run_id"],
-                        "workflow": main_fail["workflow_name"],
-                        "head_sha": main_fail["head_sha"],
-                        "result": heal_out,
-                        "ts": _now_iso(),
-                    }
-                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-                    return status
+                        elif isinstance(heal_out, dict) and heal_out.get("state") == "needs_human":
+                            _mark_main_ci_escalated(
+                                cfg,
+                                dispatch_state_path,
+                                dispatch_state,
+                                fail_sha,
+                                reason=str(heal_out.get("reason") or "needs_human"),
+                                workflow_name=main_fail["workflow_name"],
+                                run_id=main_fail["run_id"],
+                                incident=heal_out.get("incident"),
+                            )
+                        status = {
+                            "project": cfg.project,
+                            "dispatched": "main_ci_heal",
+                            "run_id": main_fail["run_id"],
+                            "workflow": main_fail["workflow_name"],
+                            "head_sha": main_fail["head_sha"],
+                            "result": heal_out,
+                            "ts": _now_iso(),
+                        }
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
 
             # Priority 3: PR labeled review:changes-requested
             for pr in prs:

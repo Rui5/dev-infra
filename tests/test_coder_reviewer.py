@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import autofix_worker, dispatcher, reviewer_worker
+from dev_infra import autofix_worker, dispatcher, incidents, reviewer_worker
 from dev_infra.config import load_project_config
 
 
@@ -1743,6 +1743,518 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(mh3["reason"], "heal_budget_exhausted")
             self.assertTrue(mh3["incident_filed"])
             self.assertEqual(len(incidents_created), 2)
+
+    def test_run_main_ci_self_heal_idempotent_after_budget_exhaustion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cur_main = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            real_run = subprocess.run
+            agy_mode = "noop"
+            agy_calls = 0
+            open_incidents: list[dict[str, object]] = []
+            issue_creates: list[list[str]] = []
+            issue_comments: list[str] = []
+
+            def _flag_value(cmd_list: list[str], flag: str) -> str:
+                if flag in cmd_list:
+                    idx = cmd_list.index(flag)
+                    if idx + 1 < len(cmd_list):
+                        return cmd_list[idx + 1]
+                return ""
+
+            def runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                nonlocal agy_calls
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(json.dumps(open_incidents), cmd_list)
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        issue_creates.append(cmd_list)
+                        num = 102 + len(open_incidents)
+                        url = f"https://github.com/example-owner/app/issues/{num}"
+                        open_incidents.append(
+                            {
+                                "number": num,
+                                "state": "OPEN",
+                                "author": {"login": "incident-bot"},
+                                "body": _flag_value(cmd_list, "--body"),
+                                "url": url,
+                                "labels": [{"name": "auto:design"}],
+                            }
+                        )
+                        return _ok(f"{url}\n", cmd_list)
+                    if cmd_list[1:3] == ["issue", "comment"]:
+                        issue_comments.append(_flag_value(cmd_list, "--body"))
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "create"]:
+                        return _ok("https://github.com/example-owner/app/pull/103\n", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    agy_calls += 1
+                    if agy_mode == "fix":
+                        assert cwd is not None
+                        (Path(cwd) / "tests/test_mod.py").write_text(
+                            "assert True  # main fixed\n", encoding="utf-8"
+                        )
+                    return _ok(json.dumps({"status": "ok", "summary": "attempted fix"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.incidents.file_incident_issue", wraps=incidents.file_incident_issue) as mock_inc:
+                mh1 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="601",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: broken",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                self.assertEqual(mh1["state"], "heal_failed")
+                self.assertTrue(mh1["incident_filed"])
+
+                mh2 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="602",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: broken",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                self.assertEqual(mh2["state"], "heal_failed")
+                self.assertTrue(mh2["incident_filed"])
+
+                mh3 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="603",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: broken",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                self.assertEqual(mh3["state"], "needs_human")
+                self.assertEqual(mh3["reason"], "heal_budget_exhausted")
+                self.assertTrue(mh3["incident_filed"])
+
+                inc_calls_after = mock_inc.call_count
+                comments_after = len(issue_comments)
+                agy_after = agy_calls
+
+                mh4 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="604",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: broken",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                mh5 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="605",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: broken",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                self.assertEqual(mock_inc.call_count, inc_calls_after)
+                self.assertEqual(len(issue_comments), comments_after)
+                self.assertEqual(agy_calls, agy_after)
+                self.assertTrue(
+                    mh4.get("state") == "already_escalated" or mh4.get("reason") == "already_escalated",
+                    msg=f"expected already_escalated, got {mh4}",
+                )
+                self.assertTrue(
+                    mh5.get("state") == "already_escalated" or mh5.get("reason") == "already_escalated",
+                    msg=f"expected already_escalated, got {mh5}",
+                )
+
+                # A new commit SHA should be eligible for a fresh repair attempt
+                (repo / "src/mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+                _git(repo, "add", "src/mod.py")
+                _git(repo, "commit", "-m", "fix: advance main")
+                _git(repo, "push", "origin", "main")
+                next_main = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                agy_mode = "fix"
+                mh_next = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="606",
+                    workflow_name="CI",
+                    failing_sha=next_main,
+                    ci_summary="FAIL: next",
+                    gh_bin="gh",
+                    runner=runner,
+                )
+                self.assertEqual(mh_next["state"], "pr_opened")
+                self.assertEqual(len(issue_creates), 1)
+
+    def test_dispatcher_skips_exhausted_main_ci_heal_and_falls_through(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_path = repo / ".dev-infra.json"
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_cfg["autofix"]["scout_enabled"] = True
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json")
+            _git(repo, "commit", "-m", "chore: enable scout")
+            _git(repo, "push", "origin", "main")
+
+            cur_main = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            real_run = subprocess.run
+            open_prs: list[dict[str, object]] = []
+            eligible_issues: list[dict[str, object]] = [
+                {
+                    "number": 42,
+                    "state": "OPEN",
+                    "title": "Fix widget",
+                    "body": "",
+                    "author": {"login": "owner1"},
+                    "labels": [{"name": "auto:ready"}],
+                }
+            ]
+            open_incidents: list[dict[str, object]] = []
+            issue_comments: list[str] = []
+
+            def _flag_value(cmd_list: list[str], flag: str) -> str:
+                if flag in cmd_list:
+                    idx = cmd_list.index(flag)
+                    if idx + 1 < len(cmd_list):
+                        return cmd_list[idx + 1]
+                return ""
+
+            def runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(json.dumps(open_prs), cmd_list)
+                    if cmd_list[1:3] == ["run", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "databaseId": 650,
+                                        "workflowName": "Tier 0 CI",
+                                        "event": "push",
+                                        "headSha": cur_main,
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                        "url": "https://github.com/example-owner/app/actions/runs/650",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["run", "view"]:
+                        return _ok("FAIL: test_mod\nAssertionError: 1 != 2\n", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(json.dumps(open_incidents + eligible_issues), cmd_list)
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        num = 110 + len(open_incidents)
+                        url = f"https://github.com/example-owner/app/issues/{num}"
+                        open_incidents.append(
+                            {
+                                "number": num,
+                                "state": "OPEN",
+                                "author": {"login": "incident-bot"},
+                                "body": _flag_value(cmd_list, "--body"),
+                                "url": url,
+                                "labels": [{"name": "auto:design"}],
+                            }
+                        )
+                        return _ok(f"{url}\n", cmd_list)
+                    if cmd_list[1:3] == ["issue", "comment"]:
+                        issue_comments.append(_flag_value(cmd_list, "--body"))
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                if head == "git" and cmd_list[:4] == ["git", "rev-parse", "--verify", "--quiet"]:
+                    return _ok(f"{cur_main}\n", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"status": "ok", "summary": "no changes"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            main_heal_spy_calls = 0
+
+            def main_heal_spy(*args, **kwargs):
+                nonlocal main_heal_spy_calls
+                main_heal_spy_calls += 1
+                return autofix_worker.run_main_ci_self_heal(*args, **kwargs)
+
+            with patch("dev_infra.incidents.file_incident_issue", wraps=incidents.file_incident_issue) as mock_inc:
+                dispatched_coder = False
+                for _ in range(4):
+                    res = dispatcher.run_once(
+                        repo,
+                        gh_bin="gh",
+                        main_heal_fn=autofix_worker.run_main_ci_self_heal,
+                        revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                        coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                        scout_fn=lambda *a, **kw: {"state": "scouted"},
+                        runner=runner,
+                    )
+                    if res["dispatched"] == "coder":
+                        dispatched_coder = True
+                        break
+                self.assertTrue(
+                    dispatched_coder,
+                    msg="expected dispatcher to fall through to coder after main_ci_heal budget exhaustion",
+                )
+
+                inc_calls_after = mock_inc.call_count
+                comments_after = len(issue_comments)
+
+                # Priority 3 (revision)
+                open_prs[:] = [
+                    {
+                        "number": 51,
+                        "headRefName": "autofix/issue-51",
+                        "headRefOid": "deadbeef",
+                        "labels": [{"name": "review:changes-requested"}],
+                        "author": {"login": "owner1"},
+                        "mergeStateStatus": "CLEAN",
+                    }
+                ]
+                res_rev = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=main_heal_spy,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res_rev["dispatched"], "revision")
+                self.assertEqual(res_rev["pr"], 51)
+                self.assertEqual(main_heal_spy_calls, 0)
+                self.assertEqual(mock_inc.call_count, inc_calls_after)
+                self.assertEqual(len(issue_comments), comments_after)
+
+                # Priority 5 (coder)
+                open_prs.clear()
+                res_coder = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=main_heal_spy,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res_coder["dispatched"], "coder")
+                self.assertEqual(res_coder["issue"], 42)
+                self.assertEqual(main_heal_spy_calls, 0)
+                self.assertEqual(mock_inc.call_count, inc_calls_after)
+                self.assertEqual(len(issue_comments), comments_after)
+
+                # Priority 6 (scout)
+                eligible_issues.clear()
+                res_scout = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=main_heal_spy,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res_scout["dispatched"], "scout")
+                self.assertEqual(main_heal_spy_calls, 0)
+                self.assertEqual(mock_inc.call_count, inc_calls_after)
+                self.assertEqual(len(issue_comments), comments_after)
+
+    def test_dispatcher_skips_escalated_main_ci_heal_when_main_heal_fn_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_path = repo / ".dev-infra.json"
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_cfg["autofix"]["scout_enabled"] = True
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json")
+            _git(repo, "commit", "-m", "chore: enable scout")
+            _git(repo, "push", "origin", "main")
+
+            cur_main = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            real_run = subprocess.run
+            failing_sha = cur_main
+            failing_run_id = 701
+            open_prs: list[dict[str, object]] = [
+                {
+                    "number": 61,
+                    "headRefName": "autofix/issue-61",
+                    "headRefOid": "cafebabe",
+                    "labels": [{"name": "review:changes-requested"}],
+                    "author": {"login": "owner1"},
+                    "mergeStateStatus": "CLEAN",
+                }
+            ]
+            eligible_issues: list[dict[str, object]] = [
+                {
+                    "number": 62,
+                    "state": "OPEN",
+                    "title": "Fix gadget",
+                    "body": "",
+                    "author": {"login": "owner1"},
+                    "labels": [{"name": "auto:ready"}],
+                }
+            ]
+            open_incidents: list[dict[str, object]] = []
+            issue_comments: list[str] = []
+
+            def _flag_value(cmd_list: list[str], flag: str) -> str:
+                if flag in cmd_list:
+                    idx = cmd_list.index(flag)
+                    if idx + 1 < len(cmd_list):
+                        return cmd_list[idx + 1]
+                return ""
+
+            def runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(json.dumps(open_prs), cmd_list)
+                    if cmd_list[1:3] == ["run", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "databaseId": failing_run_id,
+                                        "workflowName": "Tier 0 CI",
+                                        "event": "push",
+                                        "headSha": failing_sha,
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                        "url": f"https://github.com/example-owner/app/actions/runs/{failing_run_id}",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["run", "view"]:
+                        return _ok("FAIL: test_mod\nAssertionError: 1 != 2\n", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(json.dumps(open_incidents + eligible_issues), cmd_list)
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        num = 120 + len(open_incidents)
+                        url = f"https://github.com/example-owner/app/issues/{num}"
+                        open_incidents.append(
+                            {
+                                "number": num,
+                                "state": "OPEN",
+                                "author": {"login": "incident-bot"},
+                                "body": _flag_value(cmd_list, "--body"),
+                                "url": url,
+                                "labels": [{"name": "auto:design"}],
+                            }
+                        )
+                        return _ok(f"{url}\n", cmd_list)
+                    if cmd_list[1:3] == ["issue", "comment"]:
+                        issue_comments.append(_flag_value(cmd_list, "--body"))
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                if head == "git" and cmd_list[:4] == ["git", "rev-parse", "--verify", "--quiet"]:
+                    return _ok(f"{failing_sha}\n", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with patch("dev_infra.incidents.file_incident_issue", wraps=incidents.file_incident_issue) as mock_inc:
+                # Tick 1: escalates via incident
+                res1 = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=None,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res1["dispatched"], "main_ci_heal")
+                self.assertEqual(mock_inc.call_count, 1)
+                self.assertEqual(len(issue_comments), 0)
+
+                # Tick 2: falls through to Priority 3 (revision)
+                res2 = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=None,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res2["dispatched"], "revision")
+                self.assertEqual(res2["pr"], 61)
+                self.assertEqual(mock_inc.call_count, 1)
+                self.assertEqual(len(issue_comments), 0)
+
+                # Tick 3: falls through to Priority 5 (coder)
+                open_prs.clear()
+                res3 = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=None,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res3["dispatched"], "coder")
+                self.assertEqual(res3["issue"], 62)
+                self.assertEqual(mock_inc.call_count, 1)
+                self.assertEqual(len(issue_comments), 0)
+
+                # Tick 4: falls through to Priority 6 (scout)
+                eligible_issues.clear()
+                res4 = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=None,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res4["dispatched"], "scout")
+                self.assertEqual(mock_inc.call_count, 1)
+                self.assertEqual(len(issue_comments), 0)
+
+                # Tick 5: main advances to a new SHA -> triggers Priority 2.5 again
+                (repo / "src/mod.py").write_text("VALUE = 3\n", encoding="utf-8")
+                _git(repo, "add", "src/mod.py")
+                _git(repo, "commit", "-m", "fix: advance main again")
+                _git(repo, "push", "origin", "main")
+                failing_sha = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                failing_run_id = 702
+                res5 = dispatcher.run_once(
+                    repo,
+                    gh_bin="gh",
+                    main_heal_fn=None,
+                    revision_fn=lambda *a, **kw: {"state": "revised", "pr": kw["pr_override"]},
+                    coder_fn=lambda *a, **kw: {"state": "pr_opened", "issue": kw["issue_override"]},
+                    scout_fn=lambda *a, **kw: {"state": "scouted"},
+                    runner=runner,
+                )
+                self.assertEqual(res5["dispatched"], "main_ci_heal")
+                self.assertEqual(res5["head_sha"], failing_sha)
+                self.assertEqual(mock_inc.call_count, 2)
 
 
 if __name__ == "__main__":
