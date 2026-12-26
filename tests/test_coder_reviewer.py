@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from dev_infra import autofix_worker, dispatcher, reviewer_worker
 from dev_infra.config import load_project_config
+from dev_infra.fs import atomic_private_json, read_private
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -1743,6 +1744,220 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(mh3["reason"], "heal_budget_exhausted")
             self.assertTrue(mh3["incident_filed"])
             self.assertEqual(len(incidents_created), 2)
+
+    def test_clear_reviewed_sha_removes_only_target_and_preserves_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            _, state_path, _, _ = reviewer_worker.state_paths(cfg)
+
+            # Absent file is a no-op
+            self.assertFalse(state_path.exists())
+            reviewer_worker.clear_reviewed_sha(cfg, 13)
+            self.assertFalse(state_path.exists())
+
+            # Seed multiple PR entries with private permissions
+            atomic_private_json(
+                state_path,
+                {"reviewed_shas": {"13": "sha13", "42": "sha42"}},
+                repo_root=cfg.repo_root,
+            )
+
+            # Absent key is a no-op
+            reviewer_worker.clear_reviewed_sha(cfg, 999)
+            data = json.loads(read_private(state_path))
+            self.assertEqual(data["reviewed_shas"], {"13": "sha13", "42": "sha42"})
+
+            # Removing target key preserves unrelated entries and 0600 permissions
+            reviewer_worker.clear_reviewed_sha(cfg, 13)
+            data = json.loads(read_private(state_path))
+            self.assertEqual(data["reviewed_shas"], {"42": "sha42"})
+            self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+
+    def test_arbiter_waive_noop_clears_reviewed_sha_and_unblocks_dispatcher_reviewer_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-13")
+            (repo / "src/mod.py").write_text("VALUE = 13\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#13): update")
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-13")
+            _git(repo, "checkout", "main")
+
+            cfg = load_project_config(repo)
+            _, reviewer_state_path, _, _ = reviewer_worker.state_paths(cfg)
+            atomic_private_json(
+                reviewer_state_path,
+                {"reviewed_shas": {"99": "other-sha"}},
+                repo_root=cfg.repo_root,
+            )
+
+            pr_labels: list[str] = ["review:needed"]
+            pr_comments: list[dict[str, object]] = []
+            review_calls = 0
+            revision_calls = 0
+            arbiter_calls = 0
+            push_calls = 0
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                nonlocal review_calls, revision_calls, push_calls
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 13,
+                                        "title": "fix(#13): update",
+                                        "headRefName": "autofix/issue-13",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": lbl} for lbl in pr_labels],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "mergeStateStatus": "CLEAN",
+                                        "baseRefName": "main",
+                                        "headRepository": {"name": "app"},
+                                        "headRepositoryOwner": {"login": "example-owner"},
+                                        "url": "https://github.com/example-owner/app/pull/13",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "comments": pr_comments,
+                                    "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}],
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        body_idx = cmd_list.index("--body") + 1
+                        pr_comments.append({"author": {"login": "owner1"}, "body": cmd_list[body_idx]})
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        i = 0
+                        while i < len(cmd_list):
+                            if cmd_list[i] == "--add-label" and i + 1 < len(cmd_list):
+                                lbl = cmd_list[i + 1]
+                                if lbl not in pr_labels:
+                                    pr_labels.append(lbl)
+                                i += 2
+                            elif cmd_list[i] == "--remove-label" and i + 1 < len(cmd_list):
+                                lbl = cmd_list[i + 1]
+                                if lbl in pr_labels:
+                                    pr_labels.remove(lbl)
+                                i += 2
+                            else:
+                                i += 1
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok("[]", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    push_calls += 1
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    prompt = cmd_list[-1]
+                    if "| review | round 1]" in prompt:
+                        review_calls += 1
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "findings": [
+                                        {
+                                            "category": "correctness_bug",
+                                            "summary": "disputed edge case",
+                                            "verify": "check edge case",
+                                            "file": "src/mod.py",
+                                        }
+                                    ],
+                                    "summary": "blocking finding",
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if "| green | revision" in prompt:
+                        revision_calls += 1
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "status": "disputed",
+                                    "responses": [
+                                        {
+                                            "id": "F1",
+                                            "resolution": "disputed",
+                                            "detail": "matches spec",
+                                        }
+                                    ],
+                                    "summary": "disputed F1",
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if "| review | round 2]" in prompt:
+                        review_calls += 1
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "checklist_updates": {},
+                                    "new_regressions": [],
+                                    "summary": "all findings waived",
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    raise AssertionError(f"Unexpected agy prompt: {prompt}")
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=capture_output, text=text, env=env, timeout=timeout)
+
+            def fake_arbiter(*args, **kwargs):
+                nonlocal arbiter_calls
+                arbiter_calls += 1
+                return {"resolution": "reviewer_waive", "directive": "F1 is a false positive; waive it."}
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+            ):
+                r1 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r1["state"], "changes_requested")
+                self.assertEqual(pr_labels, ["review:changes-requested"])
+                reviewed_after_r1 = dict(json.loads(read_private(reviewer_state_path)).get("reviewed_shas") or {})
+                self.assertEqual(reviewed_after_r1.get("13"), head_sha)
+                self.assertEqual(reviewed_after_r1.get("99"), "other-sha")
+
+                r2 = autofix_worker.run_pr_revision(repo, arbiter_fn=fake_arbiter, runner=fake_runner)
+                self.assertEqual(r2["state"], "arbiter_waived")
+                self.assertEqual(r2["waived"], ["F1"])
+                self.assertEqual(pr_labels, ["review:needed"])
+                self.assertEqual(revision_calls, 1)
+                self.assertEqual(arbiter_calls, 1)
+                self.assertEqual(push_calls, 0)
+                reviewed_after_waive = dict(json.loads(read_private(reviewer_state_path)).get("reviewed_shas") or {})
+
+                r3 = dispatcher.run_once(repo, runner=fake_runner)
+                self.assertEqual(r3["dispatched"], "reviewer")
+                self.assertEqual(r3["pr"], 13)
+                self.assertEqual(r3["result"]["state"], "review_passed")
+                self.assertEqual(r3["result"]["sha"], head_sha)
+                self.assertIn("review:passed", pr_labels)
+                self.assertNotIn("review:needed", pr_labels)
+                self.assertEqual(review_calls, 2)
+                self.assertNotIn("13", reviewed_after_waive)
+                self.assertEqual(reviewed_after_waive.get("99"), "other-sha")
+
+                reviewed_after_pass = dict(json.loads(read_private(reviewer_state_path)).get("reviewed_shas") or {})
+                self.assertEqual(reviewed_after_pass.get("13"), head_sha)
+                self.assertEqual(reviewed_after_pass.get("99"), "other-sha")
 
 
 if __name__ == "__main__":

@@ -98,6 +98,25 @@ def _read_state(state_path: Path) -> dict[str, Any]:
         return {"reviewed_shas": {}}
 
 
+def clear_reviewed_sha(cfg: ProjectConfig, pr_number: int) -> bool:
+    """Remove a cached headRefOid for pr_number from reviewer state.json if present."""
+    _, state_path, _, _ = state_paths(cfg)
+    if not state_path.exists():
+        return False
+    state = _read_state(state_path)
+    reviewed = state.get("reviewed_shas")
+    if not isinstance(reviewed, dict):
+        return False
+    key = str(pr_number)
+    if key not in reviewed:
+        return False
+    updated = dict(reviewed)
+    updated.pop(key, None)
+    state["reviewed_shas"] = updated
+    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+    return True
+
+
 def classify_findings(raw_findings: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Enforce the closed BLOCKING_CATEGORIES enum in Python; downgrade all else to non_blocking."""
     blocking: list[dict[str, Any]] = []
