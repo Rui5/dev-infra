@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import autofix_worker, backup, deploy_watcher, ports, reviewer_worker, watchdog
+from dev_infra import autofix_worker, backup, deploy_watcher, dispatcher, ports, reviewer_worker, scout, watchdog
 from dev_infra.config import ConfigError, load_project_config
 from dev_infra.fs import atomic_private_json, exclusive_lock, private_directory, read_private
 from dev_infra.ship_pr import resolve_gh_bin
@@ -140,6 +140,8 @@ def collect_fleet_status(
                 "deploy_state": deploy_watcher.read_status(cfg).get("state"),
                 "coder_state": autofix_worker.read_status(cfg).get("state"),
                 "reviewer_state": reviewer_worker.read_status(cfg).get("state"),
+                "dispatch_state": dispatcher.read_status(cfg).get("state"),
+                "scout_state": scout.read_status(cfg).get("state"),
                 "backup_state": backup.read_status(cfg).get("state"),
                 "free_gib": free_gib,
                 "open_prs": open_prs,

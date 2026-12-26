@@ -32,6 +32,7 @@ class GuardConfig:
     protect_main_checkout: bool = True
     enable_command_guard: bool = True
     use_global_plugin: bool = True
+    allow_worktree_dev_commands: bool = True
     sensitive_path_segments: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".env")
     extra_allowed_binaries: tuple[str, ...] = ()
     extra_allowed_scripts: tuple[str, ...] = ()
@@ -81,6 +82,8 @@ class AutofixConfig:
             "design": 450,
             "design_review": 300,
             "arbiter": 300,
+            "scout": 300,
+            "ci_fix": 600,
         }
     )
     phase_models: dict[str, Optional[str]] = field(
@@ -100,15 +103,37 @@ class AutofixConfig:
     max_review_rounds: int = 5
     max_stall_rounds: int = 2
     dispatch_interval_seconds: int = 45
+    tier2_auto_ship: bool = False
     tier3_auto_ship: bool = False
     tier3_max_non_test_loc: int = 200
     design_auto_promote: bool = True
+    auto_promote_roadmap: bool = True
+    auto_triage_issues: bool = False
+    auto_heal_pr_ci: bool = True
+    max_ci_heal_attempts: int = 2
+    auto_merge_fallback: bool = True
+    scout_enabled: bool = False
+    scout_interval_hours: int = 12
+    scout_max_issues_per_day: int = 2
+    scout_max_open_issues: int = 3
+    scout_model: Optional[str] = None
+    scout_effort: Optional[str] = None
     transient_retries: int = 2
     timezone: str = "America/Los_Angeles"
     schedule_times: tuple[str, ...] = ("04:30", "10:30", "16:30", "22:30")
     backup_quiet_start: str = "02:45"
     backup_quiet_end: str = "03:45"
     min_free_gib: int = 5
+
+    def auto_ship_enabled_for_tier(self, tier: int) -> bool:
+        """Return True if automatic merge is enabled for the given PR risk tier."""
+        if tier <= 1:
+            return False
+        if tier == 2:
+            return self.tier2_auto_ship
+        if tier == 3:
+            return self.tier3_auto_ship or self.tier2_auto_ship
+        return False
 
 
 @dataclass(frozen=True)
@@ -329,6 +354,7 @@ def load_project_config(
         protect_main_checkout=bool(raw_guards.get("protect_main_checkout", True)),
         enable_command_guard=bool(raw_guards.get("enable_command_guard", True)),
         use_global_plugin=bool(raw_guards.get("use_global_plugin", True)),
+        allow_worktree_dev_commands=bool(raw_guards.get("allow_worktree_dev_commands", True)),
         sensitive_path_segments=_as_str_tuple(
             raw_guards.get("sensitive_path_segments", [f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"]),
             "guards.sensitive_path_segments",
@@ -436,6 +462,8 @@ def load_project_config(
     reviewer_effort = _opt_str(raw_af.get("reviewer_effort")) or phase_efforts.get("review")
     arbiter_model = _opt_str(raw_af.get("arbiter_model")) or reviewer_model
     arbiter_effort = _opt_str(raw_af.get("arbiter_effort")) or reviewer_effort
+    scout_model = _opt_str(raw_af.get("scout_model")) or reviewer_model
+    scout_effort = _opt_str(raw_af.get("scout_effort")) or reviewer_effort
 
     autofix = AutofixConfig(
         agy_project=(
@@ -478,11 +506,35 @@ def load_project_config(
         dispatch_interval_seconds=_as_positive_int(
             raw_af.get("dispatch_interval_seconds", 45), "autofix.dispatch_interval_seconds"
         ),
+        tier2_auto_ship=bool(raw_af.get("tier2_auto_ship", False)),
         tier3_auto_ship=bool(raw_af.get("tier3_auto_ship", False)),
         tier3_max_non_test_loc=_as_positive_int(
             raw_af.get("tier3_max_non_test_loc", 200), "autofix.tier3_max_non_test_loc"
         ),
         design_auto_promote=bool(raw_af.get("design_auto_promote", True)),
+        auto_promote_roadmap=bool(raw_af.get("auto_promote_roadmap", True)),
+        auto_triage_issues=bool(raw_af.get("auto_triage_issues", False)),
+        auto_heal_pr_ci=bool(raw_af.get("auto_heal_pr_ci", True)),
+        max_ci_heal_attempts=(
+            raw_af["max_ci_heal_attempts"]
+            if isinstance(raw_af.get("max_ci_heal_attempts"), int)
+            and not isinstance(raw_af.get("max_ci_heal_attempts"), bool)
+            and raw_af["max_ci_heal_attempts"] >= 0
+            else _as_positive_int(raw_af.get("max_ci_heal_attempts", 2), "autofix.max_ci_heal_attempts")
+        ),
+        auto_merge_fallback=bool(raw_af.get("auto_merge_fallback", True)),
+        scout_enabled=bool(raw_af.get("scout_enabled", False)),
+        scout_interval_hours=_as_positive_int(
+            raw_af.get("scout_interval_hours", 12), "autofix.scout_interval_hours"
+        ),
+        scout_max_issues_per_day=_as_positive_int(
+            raw_af.get("scout_max_issues_per_day", 2), "autofix.scout_max_issues_per_day"
+        ),
+        scout_max_open_issues=_as_positive_int(
+            raw_af.get("scout_max_open_issues", 3), "autofix.scout_max_open_issues"
+        ),
+        scout_model=scout_model,
+        scout_effort=scout_effort,
         transient_retries=(
             raw_af["transient_retries"]
             if isinstance(raw_af.get("transient_retries"), int) and not isinstance(raw_af.get("transient_retries"), bool) and raw_af["transient_retries"] >= 0

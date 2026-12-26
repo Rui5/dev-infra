@@ -18,12 +18,18 @@ on:
       roadmap_workflow:
         type: string
         default: ""
+      enable_tier2_auto_ship:
+        type: boolean
+        default: false
       enable_tier3_auto_ship:
         type: boolean
         default: false
       high_risk_paths_json:
         type: string
         default: '["AGENTS.md",".dev-infra.json","plugins/devkit-infra/hooks.json","src/dev_infra/fs.py"]'
+      tier2_max_non_test_loc:
+        type: number
+        default: 400
       tier3_max_non_test_loc:
         type: number
         default: 200
@@ -48,7 +54,7 @@ jobs:
           (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
         )
       ) || (
-        inputs.enable_tier3_auto_ship == true &&
+        (inputs.enable_tier2_auto_ship == true || inputs.enable_tier3_auto_ship == true) &&
         github.event_name == 'pull_request' &&
         github.event.action == 'labeled' &&
         github.event.label.name == 'review:passed'
@@ -65,7 +71,11 @@ jobs:
       ROADMAP_WORKFLOW: ${{ inputs.roadmap_workflow }}
       HIGH_RISK_PATHS_JSON: ${{ inputs.high_risk_paths_json }}
       TEST_PREFIXES_JSON: ${{ inputs.test_path_prefixes_json }}
+      ENABLE_TIER2: ${{ inputs.enable_tier2_auto_ship }}
+      ENABLE_TIER3: ${{ inputs.enable_tier3_auto_ship }}
+      TIER2_MAX_LOC: ${{ inputs.tier2_max_non_test_loc }}
       TIER3_MAX_LOC: ${{ inputs.tier3_max_non_test_loc }}
+      ALLOWED_ACTOR: ${{ inputs.allowed_actor }}
     steps:
       - name: Validate owner approval, update branch, wait for CI, and squash-merge
         shell: bash
@@ -82,6 +92,11 @@ jobs:
 
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+            has_tier="$(PR_CHECK="$pr_json" python3 -c 'import json,os; ls={l["name"] if isinstance(l,dict) else str(l) for l in json.loads(os.environ["PR_CHECK"]).get("labels",[])}; print("yes" if ("tier:2" in ls or "tier:3" in ls) else "no")')"
+            if [[ "$has_tier" != "yes" ]]; then
+              sleep 3
+              pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+            fi
             comments_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json comments | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("comments", [])))')"
             TIER3_PR_JSON="$pr_json" TIER3_COMMENTS_JSON="$comments_json" HIGH_RISK_JSON="$HIGH_RISK_PATHS_JSON" TEST_PREFIXES_JSON="$TEST_PREFIXES_JSON" TIER3_MAX_LOC="$TIER3_MAX_LOC" python3 - <<'PY'
           import json, os, sys
@@ -90,7 +105,11 @@ jobs:
           comments = json.loads(os.environ["TIER3_COMMENTS_JSON"])
           high_risk = json.loads(os.environ["HIGH_RISK_JSON"])
           test_prefixes = json.loads(os.environ["TEST_PREFIXES_JSON"])
-          max_loc = int(os.environ["TIER3_MAX_LOC"])
+          allow_t2 = os.environ.get("ENABLE_TIER2", "false").strip().lower() == "true"
+          allow_t3 = os.environ.get("ENABLE_TIER3", "true").strip().lower() == "true"
+          t2_max_loc = int(os.environ.get("TIER2_MAX_LOC", "400"))
+          t3_max_loc = int(os.environ["TIER3_MAX_LOC"])
+          allowed_actor = os.environ.get("ALLOWED_ACTOR", "").strip()
           expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
 
           if pr.get("state") != "OPEN":
@@ -103,16 +122,35 @@ jobs:
               sys.exit(f"Refusing fork PR ({owner}/{repo_name})")
 
           labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
-          if "review:passed" not in labels or "tier:3" not in labels:
-              sys.exit("Missing review:passed or tier:3 label")
+          if "review:passed" not in labels:
+              sys.exit("Missing review:passed label")
           for forbidden in ("risk:high", "auto:needs-human", "review:changes-requested"):
               if forbidden in labels:
                   sys.exit(f"Forbidden label present: {forbidden}")
 
+          if "tier:3" in labels and (allow_t3 or allow_t2):
+              tier = 3
+              max_loc = t3_max_loc
+          elif "tier:2" in labels and allow_t2:
+              tier = 2
+              max_loc = t2_max_loc
+          else:
+              sys.exit(f"No auto-ship-enabled tier label present (labels={sorted(labels)}, allow_t2={allow_t2}, allow_t3={allow_t3})")
+
           head_sha = str(pr.get("headRefOid") or "")
-          marker = f"<!-- devkit-review-passed: sha={head_sha} tier=3"
-          if not head_sha or not any(marker in str(c.get("body") or "") for c in comments if isinstance(c, dict)):
-              sys.exit("Missing matching devkit-review-passed marker for headRefOid")
+          marker = f"<!-- devkit-review-passed: sha={head_sha} tier={tier}"
+
+          def _marker_ok(c):
+              if not isinstance(c, dict):
+                  return False
+              if marker not in str(c.get("body") or ""):
+                  return False
+              if allowed_actor and isinstance(c.get("author"), dict) and c["author"].get("login"):
+                  return c["author"]["login"] == allowed_actor
+              return True
+
+          if not head_sha or not any(_marker_ok(c) for c in comments):
+              sys.exit(f"Missing matching devkit-review-passed marker for headRefOid tier={tier}")
 
           def _matches(path, patterns):
               clean = path.replace("\\", "/").lstrip("./")
@@ -135,8 +173,8 @@ jobs:
               if not _matches(p, test_prefixes):
                   non_test_loc += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
           if non_test_loc > max_loc:
-              sys.exit(f"Tier 3 LOC cap exceeded: {non_test_loc} > {max_loc}")
-          print("TIER3_OK")
+              sys.exit(f"Tier {tier} LOC cap exceeded: {non_test_loc} > {max_loc}")
+          print(f"TIER{tier}_OK")
           PY
           fi
 

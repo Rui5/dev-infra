@@ -6,8 +6,9 @@ These defaults apply across repositories configured with `.dev-infra.json`. Repo
 
 - Keep each project's primary checkout clean on its default branch (`main`). Perform all code, config, and doc edits inside a linked Git worktree under `paths.worktree_root` (`../<project>-work/<slug>`).
 - Use vertical, reviewable branches (`feat/<slug>`, `fix/<slug>`, `ops/<slug>`, `eval/<slug>`).
-- Never push, merge to `main`, or trigger production reloads without explicit owner approval.
-- **Risk-Tiered Autonomy:** Tier 1 (`risk:high`) and Tier 2 feature PRs always require explicit owner `/approve-design` / `/ship` approval. Tier 3 low-risk PRs may auto-ship *only* when a repository explicitly enables `enable_tier3_auto_ship` and CI independently verifies non-fork PR, `commit-safety` (0 findings), `tier0-ci` green, `devkit smoke` pass, 0 `high_risk_paths`, LOC cap, and a matching read-only `devkit reviewer` `review:passed` marker.
+- Never push, merge to `main`, or trigger production reloads without explicit owner approval (except verified Tier 2/3 autopilot auto-ship configured by the repository).
+- **Risk-Tiered Autonomy:** Tier 1 (`risk:high`, `high_risk_paths`, or exceeding `max_non_test_loc`) always requires explicit owner `/approve-design` / `/ship` approval. Tier 2 (standard features up to `max_non_test_loc`) and Tier 3 (low-risk fixes up to `tier3_max_non_test_loc`) may auto-ship when a repository enables `tier2_auto_ship` / `tier3_auto_ship` and CI (plus fallback dispatcher) independently verifies non-fork PR, `commit-safety` (0 findings), `tier0-ci` green, `devkit smoke` pass, 0 `high_risk_paths`, LOC cap, and a matching read-only `devkit reviewer` `review:passed` marker for the exact `headRefOid`.
+- **Proactive Autopilot & Worktree Freedom:** Inside linked Git worktrees, safe local development commands (`git add/commit/rebase/stash`, `pytest`, `unittest`, `ruff`, `mypy`, safe `&&` chains) run without prompt friction while primary checkouts, sensitive paths, `git push`, `rm`, `sudo`, and `launchctl` remain strictly guarded. `devkit autopilot` coordinates outbound `devkit dispatch` (auto-merge fallback, CI/rebase self-healing, roadmap auto-promotion, issue auto-triage, coder/reviewer loop, and idle-time `devkit scout`), `deploy-watcher`, and `watchdog` across registered repos.
 
 ## Safety & Verification
 

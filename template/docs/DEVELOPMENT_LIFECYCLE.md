@@ -20,4 +20,5 @@ Copy or initialize via `devkit init <dir> --project <slug> --repo <owner/repo>`.
 
 - Always pass `devkit commit-safety --staged` (0 findings).
 - Run the project's configured `verify.tier1` before requesting approval.
-- After approval, ship via `devkit ship-pr --ship --cleanup-worktree` (default) or `devkit land-branch <branch>` (local merge-only).
+- After approval (or automatically for verified Tier 2/3 PRs when enabled), ship via `devkit ship-pr --ship --cleanup-worktree` (default) or `devkit land-branch <branch>` (local merge-only).
+- Activate host-wide proactive orchestration with `devkit autopilot discover --register` and `devkit autopilot install --load` (after owner approval).

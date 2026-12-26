@@ -32,13 +32,14 @@ Inside the linked worktree:
    ```sh
    ~/Projects/dev-infra/bin/devkit ship-pr --ship --dry-run --no-fetch
    ```
-5. Present the **5-line Review Packet** and wait for explicit owner approval before pushing or merging.
+5. Present the **5-line Review Packet** and wait for explicit owner approval before pushing or merging (Tier 2/3 PRs opened by autonomous workers ship automatically once `devkit reviewer` and CI pass when `tier2_auto_ship` / `tier3_auto_ship` are enabled).
 
-## Phase 3: Ship After Owner Approval
+## Phase 3: Ship After Owner Approval (or Autonomous Tier 2/3 Gate)
 
 - **Default parallel PR flow (on `"approve"` / `"ship it"`):**
   ```sh
   ~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree
   ```
+- **Autonomous fleet loop:** Run `devkit autopilot discover --register` once, then `devkit autopilot run --once` (or `devkit autopilot install --load` after owner approval) to automate PR review, CI/rebase self-healing, Tier 2/3 auto-ship, deploy-watching, and health watchdogs.
 - **Direct local merge fallback (only when owner explicitly requests `"merge only"` / `"no push"`):**
   Follow the `land-branch` skill.

@@ -30,6 +30,10 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("review:needed", "1d76db", "Draft PR awaiting read-only reviewer"),
     ("review:changes-requested", "e99695", "Blocking review checklist remains open"),
     ("review:passed", "0e8a16", "Read-only reviewer passed with 0 blocking items"),
+    ("tier:2", "fbca04", "Standard feature PR eligible for Tier 2 auto-ship"),
+    ("tier:3", "0e8a16", "Low-risk PR eligible for Tier 3 auto-ship"),
+    ("auto:scout", "006b75", "Filed proactively by idle-time devkit scout"),
+    ("auto:skip", "cfd3d7", "Opt out of automated triage and workers"),
 )
 
 TEMPLATES = ("base", "python-cli", "telegram-bot", "mcp-daemon")
@@ -94,6 +98,7 @@ def _render_dev_infra_json(
             "protect_main_checkout": True,
             "enable_command_guard": True,
             "use_global_plugin": True,
+            "allow_worktree_dev_commands": True,
             "sensitive_path_segments": [data_marker, f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"],
             "extra_allowed_binaries": [],
             "extra_allowed_scripts": [],
@@ -128,9 +133,17 @@ def _render_dev_infra_json(
             "max_review_rounds": 5,
             "max_stall_rounds": 2,
             "dispatch_interval_seconds": 45,
-            "tier3_auto_ship": False,
+            "tier2_auto_ship": True,
+            "tier3_auto_ship": True,
             "tier3_max_non_test_loc": 200,
             "design_auto_promote": True,
+            "auto_promote_roadmap": True,
+            "auto_triage_issues": True,
+            "auto_heal_pr_ci": True,
+            "auto_merge_fallback": True,
+            "scout_enabled": True,
+            "scout_interval_hours": 12,
+            "scout_max_issues_per_day": 2,
         },
         "ops": {
             "launchd_prefix": f"org.{project}",
@@ -145,7 +158,7 @@ def _render_dev_infra_json(
             "pre_deploy_snapshot_dbs": [],
             "backup_retention_count": 14,
             "max_log_bytes": 5242880,
-            "auto_file_incidents": False,
+            "auto_file_incidents": True,
             "app_reload_paths": ["src/"],
             "manual_reload_paths": ["AGENTS.md", CONFIG_FILENAME],
             "managed_agents": [f"org.{project}.watchdog", f"org.{project}.deploy"],
@@ -397,6 +410,7 @@ def scaffold_project(
             "name: Owner PR Auto-Merge\n\n"
             "on:\n"
             "  pull_request_review:\n    types: [submitted]\n"
+            "  pull_request:\n    types: [labeled]\n"
             "  issue_comment:\n    types: [created]\n\n"
             "permissions:\n"
             "  contents: write\n"
@@ -413,6 +427,12 @@ def scaffold_project(
             "    with:\n"
             f"      allowed_actor: {owner}\n"
             "      required_check: tier0-ci\n"
+            "      enable_tier2_auto_ship: true\n"
+            "      enable_tier3_auto_ship: true\n"
+            "      tier2_max_non_test_loc: 400\n"
+            "      tier3_max_non_test_loc: 200\n"
+            f'      high_risk_paths_json: \'{json.dumps(["AGENTS.md", CONFIG_FILENAME, "configs/"])}\'\n'
+            '      test_path_prefixes_json: \'["tests/"]\'\n'
         ),
         ".github/workflows/pr-commands.yml": (
             "name: PR and Issue Owner Commands\n\n"
@@ -456,6 +476,7 @@ def scaffold_project(
             "    with:\n"
             f"      allowed_actor: {owner}\n"
             "      mode: ${{ inputs.mode || 'both' }}\n"
+            "      auto_create_issues: true\n"
         )
 
     if with_local_plugin:

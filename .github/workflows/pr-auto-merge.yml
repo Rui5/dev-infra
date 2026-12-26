@@ -1,0 +1,33 @@
+name: Owner PR Auto-Merge
+
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: ${{ github.repository }}-main-merge
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    uses: ./.github/workflows/reusable-pr-auto-merge.yml
+    with:
+      allowed_actor: Rui5
+      required_check: tier0-ci
+      enable_tier2_auto_ship: true
+      enable_tier3_auto_ship: true
+      tier2_max_non_test_loc: 400
+      tier3_max_non_test_loc: 200
+      high_risk_paths_json: '["AGENTS.md",".dev-infra.json","plugins/devkit-infra/hooks.json","src/dev_infra/fs.py"]'
+      test_path_prefixes_json: '["tests/"]'

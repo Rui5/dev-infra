@@ -77,7 +77,9 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | `devkit autofix` | Legacy bounded TDD auto-fix & mini-design worker (`status`, `run`, `reset`, `install`) |
 | `devkit coder` | Specialized Coder worker (issues + `type:feature` slices + PR review revisions with label transitions and `max_fix_retries`) |
 | `devkit reviewer` | Read-only adversarial PR Reviewer worker (distinct flagship model, Checklist Locking, closed `blocking` enum, `max_review_rounds = 5`, stall/oscillation early-stop) |
-| `devkit dispatch` | Outbound 30–60s event dispatcher waking `coder` and `reviewer` without open ports (`status`, `run`, `install`) |
+| `devkit dispatch` | Outbound 30–60s event dispatcher waking `auto_merge`, `reviewer`, `self_heal` (`rebase`/`ci_fix`), `revision`, `coder`, roadmap promotion, auto-triage, and idle `scout` (`status`, `run`, `install`) |
+| `devkit scout` | Idle-time read-only Proactive Scout proposing daily-capped bounded next tasks from PRD/ROADMAP/DECISIONS (`status`, `run`, `reset`) |
+| `devkit autopilot` | Host-wide fleet autopilot coordinating `dispatch`, `deploy-watcher`, and `watchdog` across registered repos (`discover`, `run`, `status`, `install`, `uninstall`) |
 | `devkit ops-notify` | Host-level sanitized severity-tiered alert relay (`urgent`/`action`/`info`, quiet hours, structured JSON for Telegram inline buttons) |
 | `devkit deploy-watcher` | Pull-only GitOps deploy watcher with detached verify, build/snapshot/migrate hooks, rollback, and optional auto-incident filing |
 | `devkit backup` | Online SQLite backup, snapshot retention pruning, and LaunchAgent log rotation (`status`, `run`, `install`) |

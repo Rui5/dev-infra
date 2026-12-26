@@ -30,6 +30,10 @@ def run_smoke(
         with tempfile.TemporaryDirectory(prefix="devkit-smoke-") as tmp_dir:
             env = dict(os.environ)
             env["DEV_INFRA_SMOKE_DATA_DIR"] = str(Path(tmp_dir).resolve())
+            src_dir = cfg.repo_root / "src"
+            if src_dir.is_dir():
+                old_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{src_dir.resolve()}:{old_pp}" if old_pp else str(src_dir.resolve())
             try:
                 proc = runner(
                     list(cfg.verify.smoke),

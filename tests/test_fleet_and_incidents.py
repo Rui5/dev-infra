@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import deploy_watcher, fleet, incidents, ports, watchdog
+from dev_infra import deploy_watcher, fleet, incidents, land_branch, ports, watchdog
 from dev_infra.config import load_project_config
 
 
@@ -171,6 +171,50 @@ class FleetAndIncidentsTests(unittest.TestCase):
             self.assertEqual(r2["reason"], "restart_budget_exhausted")
             self.assertEqual(len(filed), 1)
             self.assertEqual(filed[0]["source"], "watchdog")
+
+    def test_watchdog_incident_labels_auto_design_and_run_verify_sets_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "src-app"
+            (repo / "src/pkg").mkdir(parents=True)
+            (repo / "src/pkg/__init__.py").write_text("VAL = 7\n", encoding="utf-8")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "src-app",
+                        "repo": "example-owner/src-app",
+                        "paths": {"data_root": str(root / "src-app-data")},
+                        "verify": {"tier1": ["python3", "-c", "import pkg; assert pkg.VAL == 7"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_project_config(repo)
+            ok, msg = land_branch.run_verify(repo, cfg, tier="1")
+            self.assertTrue(ok, msg=msg)
+
+            created_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["issue", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["issue", "create"]:
+                    created_cmds.append(cmd_list)
+                    return _ok("https://github.com/example-owner/src-app/issues/12\n", cmd_list)
+                return _ok("", cmd_list)
+
+            res = incidents.file_incident_issue(
+                cfg,
+                source="watchdog",
+                fingerprint="watchdog:src-app:restart_budget_exhausted",
+                title="Watchdog restart_budget_exhausted",
+                detail="health probe failed",
+                gh_bin="gh",
+                runner=fake_runner,
+            )
+            self.assertEqual(res["label"], "auto:design")
+            self.assertIn("auto:design", created_cmds[0])
 
 
 if __name__ == "__main__":

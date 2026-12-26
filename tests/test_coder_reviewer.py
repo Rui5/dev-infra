@@ -448,9 +448,157 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(res["state"], "review_passed")
             self.assertEqual(res["tier"], 3)
             pr_edits = [c for c in calls if Path(c[0]).name == "gh" and c[1:3] == ["pr", "edit"]]
-            self.assertTrue(any("review:passed" in c and "tier:3" in c for c in pr_edits))
+            self.assertEqual(len(pr_edits), 2)
+            self.assertIn("tier:3", pr_edits[0])
+            self.assertNotIn("review:passed", pr_edits[0])
+            self.assertIn("review:passed", pr_edits[1])
             comments = [c for c in calls if Path(c[0]).name == "gh" and c[1:3] == ["pr", "comment"]]
             self.assertTrue(any(f"sha={head_sha} tier=3" in " ".join(c) for c in comments))
+
+    def test_reviewer_worker_tier2_auto_ship_and_labeling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["tier2_auto_ship"] = True
+            cfg_data["autofix"]["tier3_auto_ship"] = True
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json")
+            _git(repo, "commit", "-m", "chore: enable t2")
+            _git(repo, "checkout", "-b", "coder/issue-12")
+            (repo / "src/mod.py").write_text("VALUE = 12\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat(#12): update")
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "coder/issue-12")
+            _git(repo, "checkout", "main")
+
+            pr_edits: list[list[str]] = []
+            comments: list[str] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 12,
+                                        "title": "feat(#12): update",
+                                        "headRefName": "coder/issue-12",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": "review:needed"}, {"name": "type:feature"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/12",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 25, "deletions": 2}]}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        pr_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(" ".join(cmd_list))
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"findings": [], "summary": "clean"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res = reviewer_worker.run_once(repo, runner=fake_runner)
+            self.assertEqual(res["state"], "review_passed")
+            self.assertEqual(res["tier"], 2)
+            self.assertEqual(len(pr_edits), 2)
+            self.assertIn("tier:2", pr_edits[0])
+            self.assertIn("review:passed", pr_edits[1])
+            self.assertTrue(any("eligible for Tier 2 auto-ship" in c for c in comments))
+
+    def test_triage_untriaged_issues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["auto_triage_issues"] = True
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            cfg = load_project_config(repo)
+            issues = [
+                {"number": 1, "state": "OPEN", "author": {"login": "owner1"}, "body": "fix bug", "labels": []},
+                {"number": 2, "state": "OPEN", "author": {"login": "owner1"}, "body": "auth", "labels": [{"name": "risk:high"}]},
+                {"number": 3, "state": "OPEN", "author": {"login": "owner1"}, "body": "no ac yet", "labels": [{"name": "type:feature"}]},
+                {"number": 4, "state": "OPEN", "author": {"login": "owner1"}, "body": "skip me", "labels": [{"name": "auto:skip"}]},
+                {"number": 5, "state": "OPEN", "author": {"login": "stranger"}, "body": "untrusted", "labels": []},
+            ]
+            edits: list[list[str]] = []
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                edits.append([str(c) for c in cmd])
+                return _ok("", cmd)
+
+            triaged = autofix_worker.triage_untriaged_issues(repo, issues, cfg, gh_bin="gh", runner=fake_runner)
+            by_num = {t["issue"]: t["label"] for t in triaged}
+            self.assertEqual(by_num, {1: "auto:ready", 2: "auto:design", 3: "auto:design"})
+            self.assertEqual(len(edits), 3)
+
+    def test_run_pr_self_heal_rebase_ci_fix_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-20")
+            (repo / "src/mod.py").write_text("VALUE = 20\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#20): init")
+            _git(repo, "push", "-u", "origin", "autofix/issue-20")
+            _git(repo, "checkout", "main")
+            (repo / "README.md").write_text("main change\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "docs: main")
+            _git(repo, "push", "origin", "main")
+
+            calls: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                calls.append(cmd_list)
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "number": 20,
+                                    "title": "fix(#20)",
+                                    "headRefName": "autofix/issue-20",
+                                    "headRefOid": "abc",
+                                    "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                    "author": {"login": "owner1"},
+                                    "url": "https://github.com/example-owner/app/pull/20",
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    return _ok("", cmd_list)
+                if head == "git" and "push" in cmd_list:
+                    return _ok("", cmd_list)
+                if head == "agy":
+                    assert cwd is not None
+                    (Path(cwd) / "src/mod.py").write_text("VALUE = 21\n", encoding="utf-8")
+                    return _ok(json.dumps({"status": "ok", "summary": "repaired CI"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                r1 = autofix_worker.run_pr_self_heal(repo, pr_number=20, mode="rebase", runner=fake_runner)
+                self.assertEqual(r1["state"], "healed")
+                r2 = autofix_worker.run_pr_self_heal(repo, pr_number=20, mode="ci_fix", ci_summary="test failed", runner=fake_runner)
+                self.assertEqual(r2["state"], "healed")
+                # Default max_ci_heal_attempts=2 -> 3rd attempt escalates to needs_human
+                r3 = autofix_worker.run_pr_self_heal(repo, pr_number=20, mode="ci_fix", ci_summary="still failing", runner=fake_runner)
+                self.assertEqual(r3["state"], "needs_human")
+                self.assertEqual(r3["reason"], "heal_budget_exhausted")
 
     def test_dispatcher_priority_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -483,6 +631,132 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 )
             self.assertEqual(r1["dispatched"], "reviewer")
             self.assertEqual(seen, ["reviewer"])
+
+    def test_dispatcher_full_priority_auto_merge_heal_roadmap_and_scout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"].update(
+                {
+                    "tier2_auto_ship": True,
+                    "tier3_auto_ship": True,
+                    "auto_promote_roadmap": True,
+                    "auto_triage_issues": True,
+                    "auto_heal_pr_ci": True,
+                    "auto_merge_fallback": True,
+                    "scout_enabled": True,
+                }
+            )
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            (repo / "docs").mkdir(exist_ok=True)
+            rm_content = "# Roadmap\n\n## M1\n\n1. **Auto Slice**: build it (risk:low)\n\n<!-- app-issues-sync:start -->\n<!-- app-issues-sync:end -->\n"
+            (repo / "docs/ROADMAP.md").write_text(rm_content, encoding="utf-8")
+
+            # Priority 0: auto-merge fallback on review:passed tier:2 PR
+            def fake_merge_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "number": 30,
+                                    "headRefName": "coder/30",
+                                    "headRefOid": "deadbeef",
+                                    "baseRefName": "main",
+                                    "headRepositoryOwner": {"login": "example-owner"},
+                                    "headRepository": {"name": "app"},
+                                    "labels": [{"name": "review:passed"}, {"name": "tier:2"}],
+                                    "mergeStateStatus": "CLEAN",
+                                    "isDraft": False,
+                                    "author": {"login": "owner1"},
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1:3] == ["pr", "view"]:
+                    return _ok(
+                        json.dumps(
+                            {
+                                "state": "OPEN",
+                                "baseRefName": "main",
+                                "headRefOid": "deadbeef",
+                                "headRepositoryOwner": {"login": "example-owner"},
+                                "headRepository": {"name": "app"},
+                                "labels": [{"name": "review:passed"}, {"name": "tier:2"}],
+                                "files": [{"path": "src/mod.py", "additions": 20, "deletions": 2}],
+                                "comments": [{"author": {"login": "owner1"}, "body": "<!-- devkit-review-passed: sha=deadbeef tier=2 round=1 -->"}],
+                                "isDraft": False,
+                                "mergeStateStatus": "CLEAN",
+                                "url": "https://github.com/example-owner/app/pull/30",
+                            }
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1] == "api" and "check-runs" in cmd_list[2]:
+                    return _ok(json.dumps({"check_runs": [{"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": "success"}]}), cmd_list)
+                if cmd_list[1:3] == ["pr", "merge"]:
+                    return _ok("", cmd_list)
+                return _ok("", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                rm = dispatcher.run_once(repo, runner=fake_merge_gh, self_heal_fn=lambda *a, **kw: {"state": "healed"})
+            self.assertEqual(rm["dispatched"], "auto_merge")
+            self.assertTrue(rm["result"]["merged"])
+
+            # Priority 2: CI failure self-heal on open bot PR
+            def fake_ci_fail_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "number": 31,
+                                    "headRefName": "autofix/31",
+                                    "headRefOid": "badsha",
+                                    "labels": [],
+                                    "mergeStateStatus": "CLEAN",
+                                    "author": {"login": "owner1"},
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1] == "api" and "check-runs" in cmd_list[2]:
+                    return _ok(json.dumps({"check_runs": [{"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": "failure", "output": {"summary": "boom"}}]}), cmd_list)
+                return _ok("", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                rh = dispatcher.run_once(repo, runner=fake_ci_fail_gh, self_heal_fn=lambda *a, **kw: {"state": "healed", "mode": kw["mode"]})
+            self.assertEqual(rh["dispatched"], "self_heal")
+            self.assertEqual(rh["mode"], "ci_fix")
+
+            # Priority 4 + 6: idle repo promotes roadmap without modifying ROADMAP.md on disk, then dispatches scout
+            created_issue_cmds: list[list[str]] = []
+            triaged_cmds: list[list[str]] = []
+
+            def fake_idle_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["issue", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["issue", "create"]:
+                    created_issue_cmds.append(cmd_list)
+                    return _ok("https://github.com/example-owner/app/issues/50\n", cmd_list)
+                if cmd_list[1:3] == ["issue", "edit"]:
+                    triaged_cmds.append(cmd_list)
+                    return _ok("", cmd_list)
+                return _ok("", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                rs = dispatcher.run_once(repo, runner=fake_idle_gh, scout_fn=lambda *a, **kw: {"state": "filed", "created_issues": [51]})
+            self.assertEqual(rs["dispatched"], "scout")
+            self.assertEqual(len(created_issue_cmds), 1)
+            # Primary checkout docs/ROADMAP.md must stay untouched (write_roadmap=False)
+            self.assertEqual((repo / "docs/ROADMAP.md").read_text(encoding="utf-8"), rm_content)
 
 
 if __name__ == "__main__":

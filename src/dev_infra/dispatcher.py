@@ -10,8 +10,8 @@ import subprocess
 import time
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import autofix_worker, reviewer_worker
-from dev_infra.config import ProjectConfig, load_project_config
+from dev_infra import autofix_worker, reviewer_worker, roadmap_sync, scout
+from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
 from dev_infra.fs import (
     LockBusy,
     atomic_private_json,
@@ -22,6 +22,7 @@ from dev_infra.fs import (
     write_exec_wrapper,
     write_launch_agent_plist,
 )
+from dev_infra.ops_notify import send_ops_notification
 from dev_infra.ship_pr import resolve_gh_bin
 
 
@@ -44,6 +45,195 @@ def read_status(cfg: ProjectConfig) -> dict[str, Any]:
         return {"project": cfg.project, "state": "corrupt_status"}
 
 
+def _labels_set(obj: dict[str, Any]) -> set[str]:
+    return {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (obj.get("labels") or [])}
+
+
+def _is_authorized_pr(pr: dict[str, Any], cfg: ProjectConfig) -> bool:
+    allowed = set(cfg.allowed_authors)
+    if not allowed:
+        return True
+    author = (pr.get("author") or {}).get("login") if isinstance(pr.get("author"), dict) else pr.get("author")
+    head_branch = str(pr.get("headRefName") or "")
+    return author in allowed or head_branch.startswith(("autofix/", "coder/"))
+
+
+def _inspect_pr_checks(
+    gh: str,
+    repo_slug: str,
+    head_sha: str,
+    required_check: str,
+    cwd: Path,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> tuple[str, str]:
+    """Inspect check-runs for head_sha; return (SUCCESS|PENDING|FAILURE|NONE, detail)."""
+    if not head_sha:
+        return "NONE", "missing head_sha"
+    proc = runner(
+        [gh, "api", f"repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100"],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return "NONE", "check-runs query failed"
+    try:
+        runs = list(json.loads(proc.stdout or "{}").get("check_runs") or [])
+    except ValueError:
+        return "NONE", "invalid check-runs JSON"
+    matched = [
+        r for r in runs
+        if isinstance(r, dict) and (r.get("name") == required_check or str(r.get("name") or "").endswith(f" / {required_check}"))
+    ]
+    if not matched:
+        return "NONE", "no matching check runs"
+    latest = sorted(matched, key=lambda r: int(r.get("id") or 0))[-1]
+    if latest.get("status") != "completed":
+        return "PENDING", str(latest.get("name") or required_check)
+    conclusion = str(latest.get("conclusion") or "failure").upper()
+    if conclusion == "SUCCESS":
+        return "SUCCESS", str(latest.get("name") or required_check)
+    output = latest.get("output") if isinstance(latest.get("output"), dict) else {}
+    detail = str(output.get("summary") or output.get("title") or f"{required_check} finished with {conclusion}")
+    return "FAILURE", detail[:600]
+
+
+def try_auto_merge_pr(
+    cfg: ProjectConfig,
+    pr: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    required_check: str = "tier0-ci",
+    gh_bin: Optional[str] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Client-side fallback enforcing identical Tier 2/3 auto-ship invariants before squash-merging."""
+    if not cfg.repo:
+        return {"merged": False, "reason": "no_repo"}
+    pr_num = int(pr.get("number") or 0)
+    labels = _labels_set(pr)
+    if autofix_worker.REVIEW_PASSED not in labels:
+        return {"merged": False, "reason": "missing_review_passed"}
+    for forbidden in ("risk:high", autofix_worker.AUTO_NEEDS_HUMAN, autofix_worker.REVIEW_CHANGES_REQUESTED):
+        if forbidden in labels:
+            return {"merged": False, "reason": f"forbidden_label:{forbidden}"}
+
+    if autofix_worker.TIER3_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(3):
+        tier = 3
+        max_loc = cfg.autofix.tier3_max_non_test_loc
+    elif autofix_worker.TIER2_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(2):
+        tier = 2
+        max_loc = cfg.autofix.max_non_test_loc
+    else:
+        return {"merged": False, "reason": "tier_not_enabled"}
+
+    gh = resolve_gh_bin(gh_bin)
+    view_proc = runner(
+        [
+            gh,
+            "pr",
+            "view",
+            str(pr_num),
+            "--repo",
+            cfg.repo,
+            "--json",
+            "state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files,comments,isDraft,mergeStateStatus,url",
+        ],
+        cwd=cfg.repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    full = json.loads(view_proc.stdout or "{}")
+    if full.get("state") != "OPEN":
+        return {"merged": False, "reason": "not_open"}
+    if full.get("baseRefName") != cfg.default_branch:
+        return {"merged": False, "reason": "unexpected_base"}
+    expected_owner, _, expected_repo = cfg.repo.partition("/")
+    owner = (full.get("headRepositoryOwner") or {}).get("login")
+    repo_name = (full.get("headRepository") or {}).get("name")
+    if owner != expected_owner or repo_name != expected_repo:
+        return {"merged": False, "reason": "fork_pr_refused"}
+
+    full_labels = _labels_set(full)
+    if autofix_worker.REVIEW_PASSED not in full_labels:
+        return {"merged": False, "reason": "missing_review_passed"}
+    for forbidden in ("risk:high", autofix_worker.AUTO_NEEDS_HUMAN, autofix_worker.REVIEW_CHANGES_REQUESTED):
+        if forbidden in full_labels:
+            return {"merged": False, "reason": f"forbidden_label:{forbidden}"}
+
+    head_sha = str(full.get("headRefOid") or "")
+    marker = f"<!-- devkit-review-passed: sha={head_sha} tier={tier}"
+    allowed = set(cfg.allowed_authors)
+
+    def _marker_ok(comment: Any) -> bool:
+        if not isinstance(comment, dict):
+            return False
+        if marker not in str(comment.get("body") or ""):
+            return False
+        if allowed and isinstance(comment.get("author"), dict) and comment["author"].get("login"):
+            return comment["author"]["login"] in allowed
+        return True
+
+    if not head_sha or not any(_marker_ok(c) for c in (full.get("comments") or [])):
+        return {"merged": False, "reason": "missing_matching_marker"}
+
+    non_test_loc = 0
+    for f in (full.get("files") or []):
+        if not isinstance(f, dict):
+            continue
+        p = str(f.get("path") or "")
+        if matches_any_path(p, cfg.high_risk_paths):
+            return {"merged": False, "reason": f"high_risk_path:{p}"}
+        if not matches_any_path(p, cfg.autofix.test_path_prefixes):
+            non_test_loc += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+    if non_test_loc > max_loc:
+        return {"merged": False, "reason": "loc_cap_exceeded"}
+
+    check_state, _ = _inspect_pr_checks(gh, cfg.repo, head_sha, required_check, cfg.repo_root, runner)
+    if check_state != "SUCCESS":
+        return {"merged": False, "reason": f"check_{check_state.lower()}"}
+
+    if dry_run:
+        return {"merged": False, "dry_run": True, "pr": pr_num, "tier": tier, "state": "would_merge"}
+
+    if full.get("isDraft"):
+        runner([gh, "pr", "ready", str(pr_num), "--repo", cfg.repo], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+    if full.get("mergeStateStatus") == "BEHIND":
+        runner(
+            [gh, "api", "-X", "PUT", f"repos/{cfg.repo}/pulls/{pr_num}/update-branch", "-f", f"expected_head_sha={head_sha}"],
+            cwd=cfg.repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        return {"merged": False, "state": "updating_branch", "pr": pr_num, "tier": tier}
+
+    merge_proc = runner(
+        [gh, "pr", "merge", str(pr_num), "--repo", cfg.repo, "--squash", "--delete-branch", "--match-head-commit", head_sha],
+        cwd=cfg.repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if merge_proc.returncode != 0:
+        return {"merged": False, "state": "merge_failed", "pr": pr_num, "detail": (merge_proc.stderr or merge_proc.stdout).strip()[-240:]}
+
+    send_ops_notification(
+        f"Auto-merged PR #{pr_num} (Tier {tier}).",
+        project=cfg.project,
+        source="dispatch",
+        severity="info",
+        url=str(full.get("url") or f"https://github.com/{cfg.repo}/pull/{pr_num}"),
+        repo=cfg.repo,
+        target_kind="pr",
+        target_number=pr_num,
+        runner=runner,
+    )
+    return {"merged": True, "state": "merged", "pr": pr_num, "tier": tier, "sha": head_sha}
+
+
 def run_once(
     repo: Path,
     *,
@@ -52,6 +242,9 @@ def run_once(
     reviewer_fn: Callable[..., dict[str, Any]] = reviewer_worker.run_once,
     revision_fn: Callable[..., dict[str, Any]] = autofix_worker.run_pr_revision,
     coder_fn: Callable[..., dict[str, Any]] = autofix_worker.run_once,
+    self_heal_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    scout_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    auto_merge_fn: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Poll GitHub outbound and dispatch exactly one highest-priority task."""
@@ -65,13 +258,23 @@ def run_once(
         with exclusive_lock(lock_path, repo_root=cfg.repo_root):
             gh = resolve_gh_bin(gh_bin)
             prs_proc = runner(
-                [gh, "pr", "list", "--repo", cfg.repo, "--state", "open", "--json", "number,headRefName,headRefOid,labels"],
+                [
+                    gh,
+                    "pr",
+                    "list",
+                    "--repo",
+                    cfg.repo,
+                    "--state",
+                    "open",
+                    "--json",
+                    "number,headRefName,headRefOid,labels,author,isDraft,mergeStateStatus,baseRefName,headRepository,headRepositoryOwner,url",
+                ],
                 cwd=cfg.repo_root,
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            prs = json.loads(prs_proc.stdout or "[]")
+            prs = sorted(json.loads(prs_proc.stdout or "[]"), key=lambda x: int(x.get("number", 0)))
             rev_state_path = reviewer_worker.state_paths(cfg)[1]
             reviewed_map: dict[str, str] = {}
             if rev_state_path.exists():
@@ -80,9 +283,52 @@ def run_once(
                 except (OSError, ValueError):
                     reviewed_map = {}
 
+            # Priority 0: review:passed PR with auto-ship enabled (self-heal dirty/CI or fallback auto-merge)
+            merge_impl = auto_merge_fn or try_auto_merge_pr
+            for pr in prs:
+                labels = _labels_set(pr)
+                pr_num = int(pr.get("number", 0))
+                sha = str(pr.get("headRefOid") or "")
+                if (
+                    autofix_worker.REVIEW_PASSED not in labels
+                    or autofix_worker.AUTO_NEEDS_HUMAN in labels
+                    or "risk:high" in labels
+                ):
+                    continue
+                tier_enabled = (
+                    (autofix_worker.TIER3_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(3))
+                    or (autofix_worker.TIER2_LABEL in labels and cfg.autofix.auto_ship_enabled_for_tier(2))
+                )
+                if not tier_enabled:
+                    continue
+                if pr.get("mergeStateStatus") == "DIRTY" and self_heal_fn is not None and _is_authorized_pr(pr, cfg):
+                    if dry_run:
+                        return {"project": cfg.project, "dispatched": "self_heal", "mode": "rebase", "pr": pr_num, "dry_run": True}
+                    out = self_heal_fn(repo, pr_number=pr_num, mode="rebase", gh_bin=gh_bin, runner=runner)
+                    status = {"project": cfg.project, "dispatched": "self_heal", "mode": "rebase", "pr": pr_num, "result": out, "ts": _now_iso()}
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
+                if cfg.autofix.auto_heal_pr_ci and self_heal_fn is not None and _is_authorized_pr(pr, cfg):
+                    chk_state, chk_detail = _inspect_pr_checks(gh, cfg.repo, sha, "tier0-ci", cfg.repo_root, runner)
+                    if chk_state == "FAILURE":
+                        if dry_run:
+                            return {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "dry_run": True}
+                        out = self_heal_fn(repo, pr_number=pr_num, mode="ci_fix", ci_summary=chk_detail, gh_bin=gh_bin, runner=runner)
+                        status = {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "result": out, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+                if cfg.autofix.auto_merge_fallback:
+                    if dry_run:
+                        return {"project": cfg.project, "dispatched": "auto_merge", "pr": pr_num, "dry_run": True}
+                    out = merge_impl(cfg, pr, dry_run=False, gh_bin=gh_bin, runner=runner)
+                    if out.get("merged") or out.get("state") == "updating_branch":
+                        status = {"project": cfg.project, "dispatched": "auto_merge", "pr": pr_num, "result": out, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+
             # Priority 1: unreviewed PR labeled review:needed
-            for pr in sorted(prs, key=lambda x: int(x.get("number", 0))):
-                labels = {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (pr.get("labels") or [])}
+            for pr in prs:
+                labels = _labels_set(pr)
                 pr_num = int(pr.get("number", 0))
                 sha = str(pr.get("headRefOid") or "")
                 if autofix_worker.REVIEW_NEEDED in labels and reviewed_map.get(str(pr_num)) != sha:
@@ -93,9 +339,33 @@ def run_once(
                     atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                     return status
 
-            # Priority 2: PR labeled review:changes-requested
-            for pr in sorted(prs, key=lambda x: int(x.get("number", 0))):
-                labels = {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (pr.get("labels") or [])}
+            # Priority 2: open bot/allowed PR with merge conflicts or failing CI
+            if self_heal_fn is not None:
+                for pr in prs:
+                    labels = _labels_set(pr)
+                    pr_num = int(pr.get("number", 0))
+                    if autofix_worker.AUTO_NEEDS_HUMAN in labels or not _is_authorized_pr(pr, cfg):
+                        continue
+                    if pr.get("mergeStateStatus") == "DIRTY":
+                        if dry_run:
+                            return {"project": cfg.project, "dispatched": "self_heal", "mode": "rebase", "pr": pr_num, "dry_run": True}
+                        out = self_heal_fn(repo, pr_number=pr_num, mode="rebase", gh_bin=gh_bin, runner=runner)
+                        status = {"project": cfg.project, "dispatched": "self_heal", "mode": "rebase", "pr": pr_num, "result": out, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+                    if cfg.autofix.auto_heal_pr_ci and autofix_worker.REVIEW_CHANGES_REQUESTED not in labels:
+                        chk_state, chk_detail = _inspect_pr_checks(gh, cfg.repo, str(pr.get("headRefOid") or ""), "tier0-ci", cfg.repo_root, runner)
+                        if chk_state == "FAILURE":
+                            if dry_run:
+                                return {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "dry_run": True}
+                            out = self_heal_fn(repo, pr_number=pr_num, mode="ci_fix", ci_summary=chk_detail, gh_bin=gh_bin, runner=runner)
+                            status = {"project": cfg.project, "dispatched": "self_heal", "mode": "ci_fix", "pr": pr_num, "result": out, "ts": _now_iso()}
+                            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                            return status
+
+            # Priority 3: PR labeled review:changes-requested
+            for pr in prs:
+                labels = _labels_set(pr)
                 pr_num = int(pr.get("number", 0))
                 if autofix_worker.REVIEW_CHANGES_REQUESTED in labels and autofix_worker.AUTO_NEEDS_HUMAN not in labels:
                     if dry_run:
@@ -105,7 +375,22 @@ def run_once(
                     atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                     return status
 
-            # Priority 3: eligible issue (auto:design or auto:ready)
+            # Priority 4: Proactive roadmap promotion (without dirtying primary checkout) + auto-triage
+            roadmap_file = cfg.repo_root / cfg.roadmap.path
+            if cfg.autofix.auto_promote_roadmap and roadmap_file.is_file():
+                try:
+                    parsed = roadmap_sync.parse_roadmap(roadmap_file.read_text(encoding="utf-8"), cfg)
+                    if parsed.unlinked_items and not parsed.marker_error:
+                        roadmap_sync.create_issues_from_roadmap(
+                            cfg.repo_root,
+                            apply=not dry_run,
+                            write_roadmap=False,
+                            gh_bin=gh_bin,
+                            runner=runner,
+                        )
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+
             issues_proc = runner(
                 [gh, "issue", "list", "--repo", cfg.repo, "--state", "open", "--limit", "100", "--json", "number,title,body,author,labels,state"],
                 cwd=cfg.repo_root,
@@ -114,6 +399,17 @@ def run_once(
                 text=True,
             )
             issues = json.loads(issues_proc.stdout or "[]")
+            if cfg.autofix.auto_triage_issues:
+                autofix_worker.triage_untriaged_issues(
+                    cfg.repo_root,
+                    issues,
+                    cfg,
+                    dry_run=dry_run,
+                    gh_bin=gh_bin,
+                    runner=runner,
+                )
+
+            # Priority 5: eligible issue (auto:design or auto:ready)
             selected = autofix_worker.select_eligible_issue(issues, cfg)
             if selected is not None:
                 issue, mode = selected
@@ -122,6 +418,15 @@ def run_once(
                     return {"project": cfg.project, "dispatched": "coder", "issue": issue_num, "mode": mode, "dry_run": True}
                 out = coder_fn(repo, issue_override=issue_num, split_review=True, gh_bin=gh_bin, runner=runner)
                 status = {"project": cfg.project, "dispatched": "coder", "issue": issue_num, "result": out, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            # Priority 6: idle-time proactive scout
+            if cfg.autofix.scout_enabled and scout_fn is not None:
+                if dry_run:
+                    return {"project": cfg.project, "dispatched": "scout", "dry_run": True}
+                out = scout_fn(repo, gh_bin=gh_bin, runner=runner)
+                status = {"project": cfg.project, "dispatched": "scout", "result": out, "ts": _now_iso()}
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 return status
 
@@ -195,12 +500,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _cod(r, **kw):
         return autofix_worker.run_once(r, design_reviewer_fn=design_reviewer.review_design, **kw)
 
+    def _heal(r, **kw):
+        return autofix_worker.run_pr_self_heal(r, **kw)
+
+    def _sct(r, **kw):
+        return scout.run_once(r, **kw)
+
     if args.once or args.dry_run:
-        res = run_once(repo, dry_run=args.dry_run, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod)
+        res = run_once(repo, dry_run=args.dry_run, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod, self_heal_fn=_heal, scout_fn=_sct)
         print(json.dumps(res, indent=2))
         return 0
 
     interval = max(15, cfg.autofix.dispatch_interval_seconds)
     while True:
-        run_once(repo, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod)
+        run_once(repo, reviewer_fn=_rev, revision_fn=_revs, coder_fn=_cod, self_heal_fn=_heal, scout_fn=_sct)
         time.sleep(interval)

@@ -17,6 +17,7 @@ from dev_infra.autofix_worker import (
     REVIEW_CHANGES_REQUESTED,
     REVIEW_NEEDED,
     REVIEW_PASSED,
+    TIER2_LABEL,
     TIER3_LABEL,
     TYPE_FEATURE,
     _edit_pr_labels,
@@ -346,6 +347,89 @@ def _select_pr_for_review(prs: Sequence[dict[str, Any]], cfg: ProjectConfig, pr_
     return candidates[0][1]
 
 
+def _finalize_review_pass(
+    *,
+    cfg: ProjectConfig,
+    gh: str,
+    pr_num: int,
+    pr_title: str,
+    pr_url: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+    non_test_loc: int,
+    labels: Sequence[str],
+    state_obj: dict[str, Any],
+    summary_suffix: str = "",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Post 5-line Review Packet, apply tier label strictly before review:passed, and notify."""
+    tier = classify_pr_risk_tier(changed_files, non_test_loc, labels, cfg)
+    auto_ship = cfg.autofix.auto_ship_enabled_for_tier(tier)
+    marker = REVIEW_PASSED_MARKER_FMT.format(sha=head_sha, tier=tier, round=state_obj["round"])
+    gate_line = f"None (eligible for Tier {tier} auto-ship)" if auto_ship else "Owner /ship required"
+    checks_line = f"read-only `devkit reviewer` passed round {state_obj['round']} (0 blocking findings)"
+    if summary_suffix:
+        checks_line = f"{checks_line} — {summary_suffix}"
+    packet = (
+        "## 5-Line Review Packet\n\n"
+        f"1. **PR #{pr_num}:** {pr_title} ({len(changed_files)} file(s), {non_test_loc} non-test LOC)\n"
+        f"2. **Risk tier:** Tier {tier}\n"
+        f"3. **Checks:** {checks_line}\n"
+        f"4. **Manual gates:** {gate_line}\n"
+        "5. **Rollback:** `git revert <merge-commit>`\n\n"
+        f"{marker}\n{render_review_state(state_obj)}"
+    )
+    runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", packet], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+
+    # Two-step race-free labeling: set exact tier label before review:passed triggers CI.
+    if tier == 3:
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL], cwd=cfg.repo_root, runner=runner)
+    elif tier == 2:
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL], cwd=cfg.repo_root, runner=runner)
+    else:
+        _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, runner=runner)
+
+    _edit_pr_labels(
+        gh,
+        cfg.repo,
+        pr_num,
+        add=[REVIEW_PASSED],
+        remove=[REVIEW_NEEDED, REVIEW_CHANGES_REQUESTED],
+        cwd=cfg.repo_root,
+        runner=runner,
+    )
+    if auto_ship:
+        send_ops_notification(
+            f"PR #{pr_num} passed Tier {tier} review (auto-ship eligible).",
+            project=cfg.project,
+            source="reviewer",
+            severity="info",
+            url=pr_url,
+            repo=cfg.repo,
+            target_kind="pr",
+            target_number=pr_num,
+            runner=runner,
+        )
+    else:
+        send_ops_notification(
+            f"PR #{pr_num} passed Tier {tier} review; awaiting /ship.",
+            project=cfg.project,
+            source="reviewer",
+            severity="action",
+            url=pr_url,
+            repo=cfg.repo,
+            target_kind="pr",
+            target_number=pr_num,
+            actions=[
+                {"label": "Ship", "kind": "pr_comment", "body": "/ship"},
+                {"label": "Revise", "kind": "prompt_reply", "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [REVIEW_PASSED]},
+                {"label": "Hold", "kind": "ack"},
+            ],
+            runner=runner,
+        )
+    return {"project": cfg.project, "state": "review_passed", "pr": pr_num, "tier": tier, "sha": head_sha, "ts": _now_iso()}
+
+
 def run_once(
     repo: Path,
     *,
@@ -470,60 +554,19 @@ def run_once(
             atomic_private_json(state_path, state, repo_root=cfg.repo_root)
 
             if action == "pass":
-                tier = classify_pr_risk_tier(changed_files, non_test_loc, labels, cfg)
-                marker = REVIEW_PASSED_MARKER_FMT.format(sha=head_sha, tier=tier, round=eval_res["state"]["round"])
-                packet = (
-                    "## 5-Line Review Packet\n\n"
-                    f"1. **PR #{pr_num}:** {selected.get('title', '')} ({len(changed_files)} file(s), {non_test_loc} non-test LOC)\n"
-                    f"2. **Risk tier:** Tier {tier}\n"
-                    f"3. **Checks:** read-only `devkit reviewer` passed round {eval_res['state']['round']} (0 blocking findings)\n"
-                    f"4. **Manual gates:** {'None (eligible for Tier 3 auto-ship)' if tier == 3 else 'Owner /ship required'}\n"
-                    "5. **Rollback:** `git revert <merge-commit>`\n\n"
-                    f"{marker}\n{render_review_state(eval_res['state'])}"
-                )
-                runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", packet], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-                add_labels = [REVIEW_PASSED]
-                if tier == 3:
-                    add_labels.append(TIER3_LABEL)
-                _edit_pr_labels(
-                    gh,
-                    cfg.repo,
-                    pr_num,
-                    add=add_labels,
-                    remove=[REVIEW_NEEDED, REVIEW_CHANGES_REQUESTED],
-                    cwd=cfg.repo_root,
+                status = _finalize_review_pass(
+                    cfg=cfg,
+                    gh=gh,
+                    pr_num=pr_num,
+                    pr_title=str(selected.get("title", "")),
+                    pr_url=pr_url,
+                    head_sha=head_sha,
+                    changed_files=changed_files,
+                    non_test_loc=non_test_loc,
+                    labels=labels,
+                    state_obj=eval_res["state"],
                     runner=runner,
                 )
-                if tier == 3 and cfg.autofix.tier3_auto_ship:
-                    send_ops_notification(
-                        f"PR #{pr_num} passed Tier 3 review (auto-ship eligible).",
-                        project=cfg.project,
-                        source="reviewer",
-                        severity="info",
-                        url=pr_url,
-                        repo=cfg.repo,
-                        target_kind="pr",
-                        target_number=pr_num,
-                        runner=runner,
-                    )
-                else:
-                    send_ops_notification(
-                        f"PR #{pr_num} passed Tier {tier} review; awaiting /ship.",
-                        project=cfg.project,
-                        source="reviewer",
-                        severity="action",
-                        url=pr_url,
-                        repo=cfg.repo,
-                        target_kind="pr",
-                        target_number=pr_num,
-                        actions=[
-                            {"label": "Ship", "kind": "pr_comment", "body": "/ship"},
-                            {"label": "Revise", "kind": "prompt_reply", "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [REVIEW_PASSED]},
-                            {"label": "Hold", "kind": "ack"},
-                        ],
-                        runner=runner,
-                    )
-                status = {"project": cfg.project, "state": "review_passed", "pr": pr_num, "tier": tier, "sha": head_sha, "ts": _now_iso()}
             elif action == "request_changes":
                 body = _format_checklist_comment(eval_res, eval_res["non_blocking"], str(review_out.get("summary") or ""))
                 runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", body], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
@@ -555,7 +598,34 @@ def run_once(
                         agy_bin=agy_bin,
                         runner=runner,
                     )
-                if arbiter_res and arbiter_res.get("resolution") == "coder_fix":
+                arb_resolution = str((arbiter_res or {}).get("resolution") or "").strip().lower()
+                if arbiter_res and arb_resolution == "reviewer_waive":
+                    waived_state = dict(eval_res["state"])
+                    resolved_hist = list(waived_state.get("resolved_history") or [])
+                    for item in eval_res["blocking"]:
+                        fid = str(item.get("id") or "")
+                        if fid and fid not in resolved_hist:
+                            resolved_hist.append(fid)
+                    waived_state["open_findings"] = []
+                    waived_state["resolved_history"] = resolved_hist
+                    waived_state["last_open_count"] = 0
+                    waived_state["waived_by_arbiter"] = True
+                    waive_note = str(arbiter_res.get("directive") or "waived by arbiter")
+                    status = _finalize_review_pass(
+                        cfg=cfg,
+                        gh=gh,
+                        pr_num=pr_num,
+                        pr_title=str(selected.get("title", "")),
+                        pr_url=pr_url,
+                        head_sha=head_sha,
+                        changed_files=changed_files,
+                        non_test_loc=non_test_loc,
+                        labels=labels,
+                        state_obj=waived_state,
+                        summary_suffix=f"arbiter waived ({waive_note})",
+                        runner=runner,
+                    )
+                elif arbiter_res and arb_resolution == "coder_fix":
                     directive = str(arbiter_res.get("directive") or "Apply arbiter directive")
                     runner(
                         [gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"**Arbiter Directive:** {directive}\n\n{render_review_state(eval_res['state'])}"],
