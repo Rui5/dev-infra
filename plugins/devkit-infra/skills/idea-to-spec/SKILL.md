@@ -60,4 +60,4 @@ Required sections:
    ```sh
    devkit roadmap-sync create-issues --repo-dir . --apply
    ```
-3. Commit `docs/PRD.md` and `docs/ROADMAP.md` cleanly from a linked worktree. The outbound event dispatcher (`devkit dispatch`) automatically picks up `auto:design` and `auto:ready` issues.
+3. Commit `docs/PRD.md` and `docs/ROADMAP.md` cleanly from a linked worktree. The host-wide `devkit autopilot` (or per-repo `devkit dispatch`) automatically promotes unlinked roadmap slices, triages owner issues, runs the `coder` ↔ `reviewer` loop, heals failing PR CI/conflicts, auto-ships Tier 2/3 PRs, and wakes `devkit scout` during idle time (leaving only Tier 1 for owner approval).

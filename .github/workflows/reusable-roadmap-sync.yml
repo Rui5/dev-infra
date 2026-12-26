@@ -21,6 +21,9 @@ on:
       infra_ref:
         type: string
         default: "main"
+      auto_create_issues:
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -49,6 +52,7 @@ jobs:
       DISPATCH_MODE: ${{ inputs.mode }}
       ROADMAP_PATH: ${{ inputs.roadmap_path }}
       BASE_BRANCH: ${{ inputs.base_branch }}
+      AUTO_CREATE_ISSUES: ${{ inputs.auto_create_issues }}
     steps:
       - name: Checkout target repo
         uses: actions/checkout@v4
@@ -86,7 +90,11 @@ jobs:
           fi
 
           if [[ "$run_r2i" == "true" ]]; then
-            python3 .dev-infra-tools/bin/devkit roadmap-sync roadmap-to-issues --repo-dir . --repo "$REPO_FULL" --apply
+            extra_flags=()
+            if [[ "$AUTO_CREATE_ISSUES" == "true" ]]; then
+              extra_flags+=(--create-issues)
+            fi
+            python3 .dev-infra-tools/bin/devkit roadmap-sync roadmap-to-issues --repo-dir . --repo "$REPO_FULL" "${extra_flags[@]}" --apply
           fi
           if [[ "$run_i2r" == "true" ]]; then
             python3 .dev-infra-tools/bin/devkit roadmap-sync issues-to-roadmap --repo-dir . --repo "$REPO_FULL" --apply

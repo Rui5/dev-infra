@@ -48,4 +48,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -d src ]; then
+            export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"
+          fi
           eval "${{ inputs.verify_command }}"

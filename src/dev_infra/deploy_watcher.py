@@ -385,9 +385,14 @@ def install_launch_agent(
     cfg = load_project_config(repo)
     label = f"{cfg.ops.launchd_prefix}.deploy"
     base_home = Path(home) if home is not None else Path.home()
+    target_repo = (
+        cfg.paths.live_checkout
+        if cfg.paths.live_checkout is not None and (cfg.paths.live_checkout / ".git").is_dir()
+        else cfg.repo_root
+    )
     wrapper = write_exec_wrapper(
         base_home / f".local/bin/{cfg.project}-deploy.sh",
-        [devkit_bin, "deploy-watcher", "run", "--repo", str(cfg.repo_root)],
+        [devkit_bin, "deploy-watcher", "run", "--repo", str(target_repo)],
     )
     log_dir, _, _, _ = deploy_paths(cfg)
     stdout_log = secure_service_log(log_dir / "launchd.out.log", repo_root=cfg.repo_root)

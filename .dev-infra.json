@@ -34,5 +34,33 @@
   "roadmap": {
     "path": "docs/ROADMAP.md",
     "marker_prefix": "dev-infra"
+  },
+  "autofix": {
+    "tier2_auto_ship": true,
+    "tier3_auto_ship": true,
+    "tier3_max_non_test_loc": 200,
+    "max_non_test_loc": 400,
+    "design_auto_promote": true,
+    "auto_promote_roadmap": true,
+    "auto_triage_issues": true,
+    "auto_heal_pr_ci": true,
+    "auto_merge_fallback": true,
+    "scout_enabled": true,
+    "scout_interval_hours": 12,
+    "scout_max_issues_per_day": 2
+  },
+  "ops": {
+    "auto_file_incidents": true
+  },
+  "decisions": {
+    "enabled": true,
+    "model": "gemini-decision-2",
+    "min_confidence": 0.8,
+    "risk_threshold": 0.7,
+    "enable_triage": true,
+    "enable_pre_ship_gate": true,
+    "enable_design_fast_path": true,
+    "enable_scout_filter": true,
+    "scout_min_score": 3.0
   }
 }

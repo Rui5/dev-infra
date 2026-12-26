@@ -30,6 +30,10 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("review:needed", "1d76db", "Draft PR awaiting read-only reviewer"),
     ("review:changes-requested", "e99695", "Blocking review checklist remains open"),
     ("review:passed", "0e8a16", "Read-only reviewer passed with 0 blocking items"),
+    ("tier:2", "fbca04", "Standard feature PR eligible for Tier 2 auto-ship"),
+    ("tier:3", "0e8a16", "Low-risk PR eligible for Tier 3 auto-ship"),
+    ("auto:scout", "006b75", "Filed proactively by idle-time devkit scout"),
+    ("auto:skip", "cfd3d7", "Opt out of automated triage and workers"),
 )
 
 TEMPLATES = ("base", "python-cli", "telegram-bot", "mcp-daemon")
@@ -94,6 +98,7 @@ def _render_dev_infra_json(
             "protect_main_checkout": True,
             "enable_command_guard": True,
             "use_global_plugin": True,
+            "allow_worktree_dev_commands": True,
             "sensitive_path_segments": [data_marker, f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"],
             "extra_allowed_binaries": [],
             "extra_allowed_scripts": [],
@@ -128,9 +133,17 @@ def _render_dev_infra_json(
             "max_review_rounds": 5,
             "max_stall_rounds": 2,
             "dispatch_interval_seconds": 45,
-            "tier3_auto_ship": False,
+            "tier2_auto_ship": True,
+            "tier3_auto_ship": True,
             "tier3_max_non_test_loc": 200,
             "design_auto_promote": True,
+            "auto_promote_roadmap": True,
+            "auto_triage_issues": True,
+            "auto_heal_pr_ci": True,
+            "auto_merge_fallback": True,
+            "scout_enabled": True,
+            "scout_interval_hours": 12,
+            "scout_max_issues_per_day": 2,
         },
         "ops": {
             "launchd_prefix": f"org.{project}",
@@ -145,10 +158,21 @@ def _render_dev_infra_json(
             "pre_deploy_snapshot_dbs": [],
             "backup_retention_count": 14,
             "max_log_bytes": 5242880,
-            "auto_file_incidents": False,
+            "auto_file_incidents": True,
             "app_reload_paths": ["src/"],
             "manual_reload_paths": ["AGENTS.md", CONFIG_FILENAME],
             "managed_agents": [f"org.{project}.watchdog", f"org.{project}.deploy"],
+        },
+        "decisions": {
+            "enabled": True,
+            "model": "gemini-decision-2",
+            "min_confidence": 0.8,
+            "risk_threshold": 0.7,
+            "enable_triage": True,
+            "enable_pre_ship_gate": True,
+            "enable_design_fast_path": True,
+            "enable_scout_filter": True,
+            "scout_min_score": 3.0,
         },
     }
     return json.dumps(payload, indent=2) + "\n"
@@ -344,6 +368,166 @@ def parse_prd_metadata(prd_path: Path) -> dict[str, str]:
     return meta
 
 
+PR_TEMPLATE_CONTENT = (
+    "## 5-Line Review Packet\n\n"
+    "1. **What changed & why:**\n   -\n"
+    "2. **Risk tier & security impact:** (`Tier 1 — High Risk` / `Tier 2 — Standard` / `Tier 3 — Low Risk`)\n   -\n"
+    "3. **Checks run & exact results:**\n"
+    "   - [ ] `devkit commit-safety --staged` (0 findings)\n"
+    "   - [ ] Tier 1 verification passed\n"
+    "4. **Remaining manual owner gates:**\n   -\n"
+    "5. **Rollback procedure:**\n   - `git revert <merge-commit>`\n"
+)
+
+
+def _yaml_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def render_managed_workflows(
+    *,
+    owner: str,
+    infra_ref: str = "Rui5/dev-infra@v1",
+    default_branch: str = "main",
+    verify_command: str = "python3 -m unittest discover -s tests",
+    high_risk_paths: Sequence[str] = ("AGENTS.md", CONFIG_FILENAME, "configs/"),
+    test_path_prefixes: Sequence[str] = ("tests/",),
+    enable_tier2_auto_ship: bool = True,
+    enable_tier3_auto_ship: bool = True,
+    tier2_max_non_test_loc: int = 400,
+    tier3_max_non_test_loc: int = 200,
+    with_roadmap_sync: bool = True,
+    roadmap_path: str = "docs/ROADMAP.md",
+    auto_create_issues: bool = True,
+    self_infra_repo: bool = False,
+) -> dict[str, str]:
+    """Render canonical managed GitHub Actions caller workflows for a project."""
+    infra_repo, _, ref = infra_ref.partition("@")
+    ref = ref or "main"
+    t2_flag = "true" if enable_tier2_auto_ship else "false"
+    t3_flag = "true" if enable_tier3_auto_ship else "false"
+    auto_create_flag = "true" if auto_create_issues else "false"
+    high_risk_json = json.dumps(list(high_risk_paths), separators=(",", ":"))
+    test_prefixes_json = json.dumps(list(test_path_prefixes), separators=(",", ":"))
+
+    if self_infra_repo:
+        merge_uses = "./.github/workflows/reusable-pr-auto-merge.yml"
+        cmds_uses = "./.github/workflows/reusable-pr-commands.yml"
+        roadmap_uses = "./.github/workflows/reusable-roadmap-sync.yml"
+    else:
+        merge_uses = f"{infra_repo}/.github/workflows/reusable-pr-auto-merge.yml@{ref}"
+        cmds_uses = f"{infra_repo}/.github/workflows/reusable-pr-commands.yml@{ref}"
+        roadmap_uses = f"{infra_repo}/.github/workflows/reusable-roadmap-sync.yml@{ref}"
+
+    merge_with_lines = [
+        f"      allowed_actor: {owner}",
+    ]
+    if default_branch != "main":
+        merge_with_lines.append(f"      base_branch: {default_branch}")
+    merge_with_lines.append("      required_check: tier0-ci")
+    if with_roadmap_sync:
+        merge_with_lines.append("      roadmap_workflow: sync-roadmap-issues.yml")
+    merge_with_lines.extend(
+        [
+            f"      enable_tier2_auto_ship: {t2_flag}",
+            f"      enable_tier3_auto_ship: {t3_flag}",
+            f"      tier2_max_non_test_loc: {int(tier2_max_non_test_loc)}",
+            f"      tier3_max_non_test_loc: {int(tier3_max_non_test_loc)}",
+            f"      high_risk_paths_json: {_yaml_single_quote(high_risk_json)}",
+            f"      test_path_prefixes_json: {_yaml_single_quote(test_prefixes_json)}",
+        ]
+    )
+
+    workflows: dict[str, str] = {}
+    if not self_infra_repo:
+        workflows[".github/workflows/tier0-ci.yml"] = (
+            "name: Tier 0 CI\n\n"
+            "on:\n"
+            "  pull_request:\n"
+            f"    branches: [{default_branch}]\n"
+            "  push:\n"
+            f"    branches: [{default_branch}]\n\n"
+            "permissions:\n  contents: read\n\n"
+            "jobs:\n"
+            "  tier0-ci:\n"
+            f"    uses: {infra_repo}/.github/workflows/reusable-tier0-ci.yml@{ref}\n"
+            "    with:\n"
+            f"      infra_ref: {ref}\n"
+            f"      verify_command: {json.dumps(verify_command)}\n"
+        )
+
+    workflows[".github/workflows/pr-auto-merge.yml"] = (
+        "name: Owner PR Auto-Merge\n\n"
+        "on:\n"
+        "  pull_request_review:\n    types: [submitted]\n"
+        "  pull_request:\n    types: [labeled]\n"
+        "  issue_comment:\n    types: [created]\n\n"
+        "permissions:\n"
+        "  contents: write\n"
+        "  pull-requests: write\n"
+        "  checks: read\n"
+        "  issues: write\n"
+        "  actions: write\n\n"
+        "concurrency:\n"
+        "  group: ${{ github.repository }}-main-merge\n"
+        "  cancel-in-progress: false\n\n"
+        "jobs:\n"
+        "  auto-merge:\n"
+        f"    uses: {merge_uses}\n"
+        "    with:\n"
+        + "\n".join(merge_with_lines)
+        + "\n"
+    )
+
+    workflows[".github/workflows/pr-commands.yml"] = (
+        "name: PR and Issue Owner Commands\n\n"
+        "on:\n"
+        "  issue_comment:\n    types: [created]\n\n"
+        "permissions:\n"
+        "  issues: write\n"
+        "  pull-requests: write\n\n"
+        "jobs:\n"
+        "  commands:\n"
+        f"    uses: {cmds_uses}\n"
+        "    with:\n"
+        f"      allowed_actor: {owner}\n"
+    )
+
+    if with_roadmap_sync:
+        roadmap_with_lines = []
+        if not self_infra_repo:
+            roadmap_with_lines.append(f"      infra_ref: {ref}")
+        roadmap_with_lines.extend(
+            [
+                f"      allowed_actor: {owner}",
+                "      mode: ${{ inputs.mode || 'both' }}",
+                f"      auto_create_issues: {auto_create_flag}",
+            ]
+        )
+        workflows[".github/workflows/sync-roadmap-issues.yml"] = (
+            "name: Sync Roadmap and GitHub Issues\n\n"
+            "on:\n"
+            "  push:\n"
+            f"    branches: [{default_branch}]\n"
+            f"    paths: [{roadmap_path}]\n"
+            "  issues:\n"
+            "    types: [opened, edited, closed, reopened, labeled, unlabeled]\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n      mode:\n        type: choice\n        default: both\n        options: [both, roadmap-to-issues, issues-to-roadmap]\n\n"
+            "permissions:\n  contents: write\n  issues: write\n\n"
+            "concurrency:\n"
+            "  group: ${{ github.repository }}-roadmap-sync\n"
+            "  cancel-in-progress: false\n\n"
+            "jobs:\n"
+            "  sync:\n"
+            f"    uses: {roadmap_uses}\n"
+            "    with:\n"
+            + "\n".join(roadmap_with_lines)
+            + "\n"
+        )
+    return workflows
+
+
 def scaffold_project(
     target_dir: Path,
     *,
@@ -366,67 +550,10 @@ def scaffold_project(
 
     root = Path(target_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    infra_repo, _, ref = infra_ref.partition("@")
-    ref = ref or "main"
 
     files: dict[str, str] = {
         CONFIG_FILENAME: _render_dev_infra_json(project, repo_slug, owner, layout=layout, template=template, port=port),
-        ".github/PULL_REQUEST_TEMPLATE.md": (
-            "## 5-Line Review Packet\n\n"
-            "1. **What changed & why:**\n   -\n"
-            "2. **Risk tier & security impact:** (`Tier 1 — High Risk` / `Tier 2 — Standard` / `Tier 3 — Low Risk`)\n   -\n"
-            "3. **Checks run & exact results:**\n"
-            "   - [ ] `devkit commit-safety --staged` (0 findings)\n"
-            "   - [ ] Tier 1 verification passed\n"
-            "4. **Remaining manual owner gates:**\n   -\n"
-            "5. **Rollback procedure:**\n   - `git revert <merge-commit>`\n"
-        ),
-        ".github/workflows/tier0-ci.yml": (
-            "name: Tier 0 CI\n\n"
-            "on:\n"
-            "  pull_request:\n    branches: [main]\n"
-            "  push:\n    branches: [main]\n\n"
-            "permissions:\n  contents: read\n\n"
-            "jobs:\n"
-            "  tier0-ci:\n"
-            f"    uses: {infra_repo}/.github/workflows/reusable-tier0-ci.yml@{ref}\n"
-            "    with:\n"
-            '      verify_command: "python3 -m unittest discover -s tests"\n'
-        ),
-        ".github/workflows/pr-auto-merge.yml": (
-            "name: Owner PR Auto-Merge\n\n"
-            "on:\n"
-            "  pull_request_review:\n    types: [submitted]\n"
-            "  issue_comment:\n    types: [created]\n\n"
-            "permissions:\n"
-            "  contents: write\n"
-            "  pull-requests: write\n"
-            "  checks: read\n"
-            "  issues: write\n"
-            "  actions: write\n\n"
-            "concurrency:\n"
-            "  group: ${{ github.repository }}-main-merge\n"
-            "  cancel-in-progress: false\n\n"
-            "jobs:\n"
-            "  auto-merge:\n"
-            f"    uses: {infra_repo}/.github/workflows/reusable-pr-auto-merge.yml@{ref}\n"
-            "    with:\n"
-            f"      allowed_actor: {owner}\n"
-            "      required_check: tier0-ci\n"
-        ),
-        ".github/workflows/pr-commands.yml": (
-            "name: PR and Issue Owner Commands\n\n"
-            "on:\n"
-            "  issue_comment:\n    types: [created]\n\n"
-            "permissions:\n"
-            "  issues: write\n"
-            "  pull-requests: write\n\n"
-            "jobs:\n"
-            "  commands:\n"
-            f"    uses: {infra_repo}/.github/workflows/reusable-pr-commands.yml@{ref}\n"
-            "    with:\n"
-            f"      allowed_actor: {owner}\n"
-        ),
+        ".github/PULL_REQUEST_TEMPLATE.md": PR_TEMPLATE_CONTENT,
         "docs/ROADMAP.md": (
             f"# {project} Roadmap\n\n"
             "## Active Milestones\n\n"
@@ -438,25 +565,13 @@ def scaffold_project(
         ),
         "docs/DECISIONS.md": f"# {project} Architecture Decision Log\n\nRecord dated architectural decisions here.\n",
     }
-
-    if with_roadmap_sync:
-        files[".github/workflows/sync-roadmap-issues.yml"] = (
-            "name: Sync Roadmap and GitHub Issues\n\n"
-            "on:\n"
-            "  push:\n    branches: [main]\n    paths: [docs/ROADMAP.md]\n"
-            "  issues:\n    types: [opened, edited, closed, reopened, labeled, unlabeled]\n"
-            "  workflow_dispatch:\n    inputs:\n      mode:\n        type: choice\n        default: both\n        options: [both, roadmap-to-issues, issues-to-roadmap]\n\n"
-            "permissions:\n  contents: write\n  issues: write\n\n"
-            "concurrency:\n"
-            "  group: ${{ github.repository }}-roadmap-sync\n"
-            "  cancel-in-progress: false\n\n"
-            "jobs:\n"
-            "  sync:\n"
-            f"    uses: {infra_repo}/.github/workflows/reusable-roadmap-sync.yml@{ref}\n"
-            "    with:\n"
-            f"      allowed_actor: {owner}\n"
-            "      mode: ${{ inputs.mode || 'both' }}\n"
+    files.update(
+        render_managed_workflows(
+            owner=owner,
+            infra_ref=infra_ref,
+            with_roadmap_sync=with_roadmap_sync,
         )
+    )
 
     if with_local_plugin:
         files[".agents/plugins.json"] = (

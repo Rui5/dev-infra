@@ -41,7 +41,10 @@ TYPE_FEATURE = "type:feature"
 REVIEW_NEEDED = "review:needed"
 REVIEW_CHANGES_REQUESTED = "review:changes-requested"
 REVIEW_PASSED = "review:passed"
+TIER2_LABEL = "tier:2"
 TIER3_LABEL = "tier:3"
+AUTO_SCOUT = "auto:scout"
+AUTO_SKIP = "auto:skip"
 
 
 class SafetyViolation(ValueError):
@@ -219,7 +222,7 @@ def build_agy_command(
     if cfg.autofix.agy_project:
         cmd.extend(["--project", cfg.autofix.agy_project])
 
-    if phase in ("red", "green"):
+    if phase in ("red", "green", "ci_fix"):
         if step_up and cfg.autofix.coder_step_up_model:
             model = cfg.autofix.coder_step_up_model
             effort = cfg.autofix.coder_step_up_effort or cfg.autofix.coder_effort
@@ -229,6 +232,9 @@ def build_agy_command(
     elif phase in ("review", "design_review"):
         model = cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
+    elif phase == "scout":
+        model = cfg.autofix.scout_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
+        effort = cfg.autofix.scout_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
     elif phase == "arbiter":
         model = cfg.autofix.arbiter_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.arbiter_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
@@ -534,6 +540,7 @@ def run_once(
                         text=True,
                     )
                     promoted = False
+                    created_slices: list[int] = []
                     if cfg.autofix.design_auto_promote and design_reviewer_fn is not None:
                         dr_res = design_reviewer_fn(
                             cfg.repo_root,
@@ -543,16 +550,92 @@ def run_once(
                             runner=runner,
                         )
                         if dr_res.get("verdict") == "promote":
-                            _edit_issue_labels(
-                                gh,
-                                cfg.repo,
-                                issue_num,
-                                add=[AUTO_READY],
-                                remove=[AUTO_IN_PROGRESS, AUTO_DESIGN],
-                                cwd=work_dir,
-                                runner=runner,
-                            )
-                            promoted = True
+                            raw_slices = [
+                                s for s in (dr_res.get("child_slices") or [])
+                                if isinstance(s, dict) and str(s.get("title") or "").strip()
+                            ][:5]
+                            if raw_slices:
+                                existing_titles = {
+                                    str(i.get("title") or "").strip().lower()
+                                    for i in issues
+                                    if isinstance(i, dict) and i.get("title")
+                                }
+                                for sl in raw_slices:
+                                    s_title = str(sl.get("title") or "").strip()
+                                    if s_title.lower() in existing_titles:
+                                        continue
+                                    s_body_raw = str(sl.get("body") or "").strip()
+                                    s_body = f"Parent design: #{issue_num}\n\n{s_body_raw}".strip()
+                                    if scan_content(
+                                        "<content>",
+                                        f"{s_title}\n{s_body}".encode("utf-8"),
+                                        cfg=cfg,
+                                        check_path_allowlist=False,
+                                    ):
+                                        raise SafetyViolation("child_slice_content_unsafe")
+                                    c_proc = runner(
+                                        [
+                                            gh,
+                                            "issue",
+                                            "create",
+                                            "--repo",
+                                            cfg.repo,
+                                            "--title",
+                                            s_title,
+                                            "--body",
+                                            s_body,
+                                            "--label",
+                                            AUTO_READY,
+                                            "--label",
+                                            TYPE_FEATURE,
+                                        ],
+                                        cwd=work_dir,
+                                        check=True,
+                                        capture_output=True,
+                                        text=True,
+                                    )
+                                    c_num = _extract_pr_number(c_proc.stdout or "")
+                                    if c_num:
+                                        created_slices.append(c_num)
+                                    existing_titles.add(s_title.lower())
+                                slice_summary = ", ".join(f"#{n}" for n in created_slices) if created_slices else "none (all deduplicated)"
+                                runner(
+                                    [
+                                        gh,
+                                        "issue",
+                                        "comment",
+                                        str(issue_num),
+                                        "--repo",
+                                        cfg.repo,
+                                        "--body",
+                                        f"Design auto-promoted into child slices: {slice_summary}.",
+                                    ],
+                                    cwd=work_dir,
+                                    check=True,
+                                    capture_output=True,
+                                    text=True,
+                                )
+                                _edit_issue_labels(
+                                    gh,
+                                    cfg.repo,
+                                    issue_num,
+                                    add=[AUTO_DESIGN_POSTED],
+                                    remove=[AUTO_IN_PROGRESS, AUTO_DESIGN],
+                                    cwd=work_dir,
+                                    runner=runner,
+                                )
+                                promoted = True
+                            else:
+                                _edit_issue_labels(
+                                    gh,
+                                    cfg.repo,
+                                    issue_num,
+                                    add=[AUTO_READY],
+                                    remove=[AUTO_IN_PROGRESS, AUTO_DESIGN],
+                                    cwd=work_dir,
+                                    runner=runner,
+                                )
+                                promoted = True
                     if not promoted:
                         _edit_issue_labels(
                             gh,
@@ -563,12 +646,21 @@ def run_once(
                             cwd=work_dir,
                             runner=runner,
                         )
-                    status = {
-                        "project": cfg.project,
-                        "state": "design_promoted" if promoted else "design_posted",
-                        "issue": issue_num,
-                        "ts": _now_iso(),
-                    }
+                    if created_slices or (promoted and raw_slices if cfg.autofix.design_auto_promote and design_reviewer_fn is not None and dr_res.get("verdict") == "promote" else False):
+                        status = {
+                            "project": cfg.project,
+                            "state": "design_sliced",
+                            "issue": issue_num,
+                            "created_slices": created_slices,
+                            "ts": _now_iso(),
+                        }
+                    else:
+                        status = {
+                            "project": cfg.project,
+                            "state": "design_promoted" if promoted else "design_posted",
+                            "issue": issue_num,
+                            "ts": _now_iso(),
+                        }
                     state["consecutive_failures"] = 0
                 else:
                     is_feature = mode == "feature"
@@ -773,7 +865,7 @@ def run_pr_revision(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Address blocking review comments on an open PR labeled review:changes-requested."""
-    from dev_infra.reviewer_worker import parse_review_state
+    from dev_infra.reviewer_worker import parse_review_state, render_review_state
 
     cfg = load_project_config(repo)
     if not cfg.repo:
@@ -854,7 +946,76 @@ def run_pr_revision(
                             agy_bin=agy_bin,
                             runner=runner,
                         )
-                    if not arb_res or arb_res.get("resolution") != "coder_fix":
+                    resolution = str((arb_res or {}).get("resolution") or "").strip().lower()
+                    if arb_res and resolution == "reviewer_waive":
+                        disputed_ids = {str(r.get("id")) for r in disputed if r.get("id")}
+                        remaining_findings = [f for f in open_findings if str(f.get("id")) not in disputed_ids]
+                        resolved_hist = list(rev_state.get("resolved_history") or [])
+                        for fid in sorted(disputed_ids):
+                            if fid not in resolved_hist:
+                                resolved_hist.append(fid)
+                        rev_state["open_findings"] = remaining_findings
+                        rev_state["resolved_history"] = resolved_hist
+                        rev_state["last_open_count"] = len(remaining_findings)
+                        rev_state["last_reviewed_sha"] = ""
+                        rev_state["waived_by_arbiter"] = True
+                        waive_note = str(arb_res.get("directive") or "Disputed finding waived by arbiter.")
+                        dirty_proc = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
+                        if dirty_proc.stdout.strip():
+                            green_info = validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
+                            ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                            if not ok:
+                                raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                            if cfg.verify.smoke:
+                                from dev_infra import smoke
+                                sm = smoke.run_smoke(wt, runner=runner)
+                                if not sm.get("ok"):
+                                    raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+                            if green_info["behavioral_touched"] and cfg.verify.eval_cmd:
+                                ev = runner(list(cfg.verify.eval_cmd), cwd=wt, check=False, capture_output=True, text=True)
+                                if ev.returncode != 0:
+                                    raise ValueError("eval_failed")
+                            runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                            runner(["git", "commit", "-m", f"chore(pr-{pr_num}): address review round {round_num}"], cwd=wt, check=True, capture_output=True, text=True)
+                            runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
+                        runner(
+                            [
+                                gh,
+                                "pr",
+                                "comment",
+                                str(pr_num),
+                                "--repo",
+                                cfg.repo,
+                                "--body",
+                                f"**Arbiter Waiver:** {waive_note}\n\n{render_review_state(rev_state)}",
+                            ],
+                            cwd=wt,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[REVIEW_NEEDED],
+                            remove=[REVIEW_CHANGES_REQUESTED],
+                            cwd=wt,
+                            runner=runner,
+                        )
+                        status = {"project": cfg.project, "state": "arbiter_waived", "pr": pr_num, "waived": sorted(disputed_ids), "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+                    if arb_res and resolution == "coder_fix":
+                        directive = str(arb_res.get("directive") or "Apply the arbiter directive to resolve the finding.")
+                        directive_prompt = (
+                            f"[PR #{pr_num} | green | arbiter directive]\n"
+                            f"Arbiter directed coder_fix: {directive}\n"
+                            f"Open findings: {json.dumps(open_findings)}.\n"
+                            f"Return JSON {{status,responses:[{{id,resolution:'fixed',detail}}],summary}}."
+                        )
+                        out = _invoke_phase(wt, cfg, "green", directive_prompt, step_up=True, agy_bin=agy_bin, runner=runner)
+                    else:
                         owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
                         mention = f"@{owner} " if owner else ""
                         question = str((arb_res or {}).get("owner_question") or f"Disputed findings on PR #{pr_num}: {json.dumps(disputed)}")
@@ -889,10 +1050,19 @@ def run_pr_revision(
                         atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                         return status
 
-                validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
+                green_info = validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
                 ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
                 if not ok:
                     raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                if cfg.verify.smoke:
+                    from dev_infra import smoke
+                    sm = smoke.run_smoke(wt, runner=runner)
+                    if not sm.get("ok"):
+                        raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+                if green_info["behavioral_touched"] and cfg.verify.eval_cmd:
+                    ev = runner(list(cfg.verify.eval_cmd), cwd=wt, check=False, capture_output=True, text=True)
+                    if ev.returncode != 0:
+                        raise ValueError("eval_failed")
                 runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
                 runner(["git", "commit", "-m", f"chore(pr-{pr_num}): address review round {round_num}"], cwd=wt, check=True, capture_output=True, text=True)
                 runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
@@ -908,6 +1078,259 @@ def run_pr_revision(
                     runner=runner,
                 )
                 status = {"project": cfg.project, "state": "revision_pushed", "pr": pr_num, "step_up": step_up, "ts": _now_iso()}
+            finally:
+                if wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+
+            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            return status
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def triage_untriaged_issues(
+    repo: Path,
+    issues: Sequence[dict[str, Any]],
+    cfg: ProjectConfig,
+    *,
+    dry_run: bool = False,
+    gh_bin: Optional[str] = None,
+    decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> list[dict[str, Any]]:
+    """Auto-label untriaged open owner-authored issues into auto:ready or auto:design."""
+    if not cfg.autofix.auto_triage_issues or not cfg.repo:
+        return []
+    skip_labels = {
+        AUTO_READY,
+        AUTO_DESIGN,
+        AUTO_IN_PROGRESS,
+        AUTO_PR_OPENED,
+        AUTO_DESIGN_POSTED,
+        AUTO_NEEDS_HUMAN,
+        AUTO_SKIP,
+        "wontfix",
+        "duplicate",
+        "manual",
+    }
+    allowed = set(cfg.allowed_authors)
+    allowed_extra = {"risk:high", "risk:low", TYPE_FEATURE}
+    use_decisions = decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_triage)
+    eval_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None
+    prd_text = ""
+    if use_decisions:
+        from dev_infra import decisions
+
+        eval_fn = decisions_fn or decisions.evaluate_issue_triage
+        prd_path = Path(repo) / "docs/PRD.md"
+        if prd_path.is_file():
+            try:
+                prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:4000]
+            except OSError:
+                prd_text = ""
+
+    gh = resolve_gh_bin(gh_bin) if not dry_run else ""
+    triaged: list[dict[str, Any]] = []
+
+    for item in issues:
+        if str(item.get("state", "")).upper() != "OPEN":
+            continue
+        author = (item.get("author") or {}).get("login") if isinstance(item.get("author"), dict) else item.get("author")
+        if allowed and author not in allowed:
+            continue
+        raw_labels = list(item.get("labels") or [])
+        labels = {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in raw_labels}
+        if labels & skip_labels:
+            continue
+        body_low = str(item.get("body") or "").lower()
+        if "risk:high" in labels:
+            target = AUTO_DESIGN
+        elif TYPE_FEATURE in labels and "risk:low" not in labels and "acceptance criteria" not in body_low:
+            target = AUTO_DESIGN
+        else:
+            target = AUTO_READY
+
+        extra_add: list[str] = []
+        if eval_fn is not None:
+            dec = eval_fn(cfg, item, prd_text=prd_text)
+            if isinstance(dec, dict):
+                dec_target = str(dec.get("target_label") or "").strip()
+                if dec_target in (AUTO_READY, AUTO_DESIGN):
+                    target = AUTO_DESIGN if "risk:high" in labels else dec_target
+                for lbl in (dec.get("extra_labels") or []):
+                    if isinstance(lbl, str) and lbl in allowed_extra and lbl not in labels and lbl not in extra_add:
+                        extra_add.append(lbl)
+                if "risk:high" in extra_add:
+                    target = AUTO_DESIGN
+
+        to_add = [target, *extra_add]
+        issue_num = int(item.get("number", 0))
+        if not dry_run:
+            _edit_issue_labels(gh, cfg.repo, issue_num, add=to_add, cwd=cfg.repo_root, runner=runner)
+        for lbl in to_add:
+            raw_labels.append({"name": lbl})
+        if isinstance(item, dict):
+            item["labels"] = raw_labels
+        triaged.append({"issue": issue_num, "label": target, "extra_labels": extra_add, "dry_run": dry_run})
+    return triaged
+
+
+def run_pr_self_heal(
+    repo: Path,
+    *,
+    pr_number: int,
+    mode: str,
+    ci_summary: str = "",
+    dry_run: bool = False,
+    gh_bin: Optional[str] = None,
+    agy_bin: str = "agy",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Self-heal a PR with merge conflicts ('rebase') or failing CI ('ci_fix')."""
+    if mode not in ("rebase", "ci_fix"):
+        raise ValueError(f"Unsupported self-heal mode: {mode}")
+    cfg = load_project_config(repo)
+    if not cfg.repo:
+        raise ValueError("Missing 'repo' slug in .dev-infra.json")
+    log_dir, state_path, status_path, lock_path = state_paths(cfg)
+    private_directory(log_dir, repo_root=cfg.repo_root)
+
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            state = _read_state(state_path)
+            heal_attempts = dict(state.get("pr_heal_attempts") or {})
+            attempts = int(heal_attempts.get(str(pr_number), 0))
+
+            gh = resolve_gh_bin(gh_bin)
+            view_proc = runner(
+                [gh, "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "number,title,headRefName,headRefOid,labels,author,url"],
+                cwd=cfg.repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            pr = json.loads(view_proc.stdout or "{}")
+            labels = {lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (pr.get("labels") or [])}
+            branch = str(pr.get("headRefName") or "")
+            author = (pr.get("author") or {}).get("login") if isinstance(pr.get("author"), dict) else pr.get("author")
+            pr_url = str(pr.get("url") or f"https://github.com/{cfg.repo}/pull/{pr_number}")
+            allowed = set(cfg.allowed_authors)
+
+            if AUTO_NEEDS_HUMAN in labels:
+                return {"project": cfg.project, "state": "skipped_needs_human", "pr": pr_number, "ts": _now_iso()}
+            if allowed and author not in allowed and not branch.startswith(("autofix/", "coder/")):
+                return {"project": cfg.project, "state": "skipped_unauthorized", "pr": pr_number, "ts": _now_iso()}
+
+            if dry_run:
+                return {"project": cfg.project, "state": "dry_run", "pr": pr_number, "mode": mode, "attempts": attempts}
+
+            if attempts >= int(cfg.autofix.max_ci_heal_attempts):
+                msg = f"Self-heal budget exhausted ({attempts}/{cfg.autofix.max_ci_heal_attempts}) for mode `{mode}` on PR #{pr_number}."
+                runner(
+                    [gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", msg],
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                _edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_number,
+                    add=[AUTO_NEEDS_HUMAN],
+                    remove=[REVIEW_NEEDED, REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL],
+                    cwd=cfg.repo_root,
+                    runner=runner,
+                )
+                send_ops_notification(
+                    msg,
+                    project=cfg.project,
+                    source="coder",
+                    severity="action",
+                    url=pr_url,
+                    repo=cfg.repo,
+                    target_kind="pr",
+                    target_number=pr_number,
+                    runner=runner,
+                )
+                status = {"project": cfg.project, "state": "needs_human", "pr": pr_number, "mode": mode, "reason": "heal_budget_exhausted", "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+
+            heal_attempts[str(pr_number)] = attempts + 1
+            state["pr_heal_attempts"] = heal_attempts
+            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+
+            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+            wt = cfg.paths.worktree_root / f"heal-pr-{pr_number}"
+            if wt.exists():
+                runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+            runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+
+            try:
+                if mode == "rebase":
+                    reb = runner(["git", "rebase", base_ref], cwd=wt, check=False, capture_output=True, text=True)
+                    if reb.returncode != 0:
+                        conflict_out = (reb.stderr or reb.stdout or "").strip()[-400:]
+                        runner(["git", "rebase", "--abort"], cwd=wt, check=False, capture_output=True, text=True)
+                        prompt = (
+                            f"[PR #{pr_number} | ci_fix | rebase]\n"
+                            f"Rebase onto {base_ref} conflicted ({conflict_out}). "
+                            f"Merge/resolve changes cleanly against {base_ref} without touching high-risk paths. "
+                            f"Return JSON {{status,summary}}."
+                        )
+                        out = _invoke_phase(wt, cfg, "ci_fix", prompt, step_up=True, agy_bin=agy_bin, runner=runner)
+                        dirty_chk = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
+                        if dirty_chk.stdout.strip():
+                            runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                            runner(["git", "commit", "-m", f"chore(pr-{pr_number}): resolve rebase conflicts"], cwd=wt, check=True, capture_output=True, text=True)
+                        comment_text = f"Auto-heal (rebase conflict resolved): {out.get('summary', 'resolved')}"
+                    else:
+                        comment_text = f"Auto-heal: cleanly rebased onto `{base_ref}`."
+                else:
+                    safe_summary = ci_summary.strip()[:800]
+                    if scan_content("<content>", safe_summary.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
+                        safe_summary = "CI failure detail omitted by commit-safety scan."
+                    prompt = (
+                        f"[PR #{pr_number} | ci_fix]\n"
+                        f"Fix the failing CI check without modifying high-risk paths or weakening tests.\n"
+                        f"Failure summary:\n{safe_summary}\n\n"
+                        f"Return JSON {{status,summary}}."
+                    )
+                    out = _invoke_phase(wt, cfg, "ci_fix", prompt, step_up=(attempts > 0), agy_bin=agy_bin, runner=runner)
+                    dirty_chk = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
+                    if dirty_chk.stdout.strip():
+                        runner(["git", "add", "-A"], cwd=wt, check=True, capture_output=True, text=True)
+                        runner(["git", "commit", "-m", f"fix(pr-{pr_number}): repair failing CI"], cwd=wt, check=True, capture_output=True, text=True)
+                    comment_text = f"Auto-heal (CI fix attempt {attempts + 1}): {out.get('summary', 'applied fix')}"
+
+                validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
+                ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                if not ok:
+                    raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                if cfg.verify.smoke:
+                    from dev_infra import smoke
+                    sm = smoke.run_smoke(wt, runner=runner)
+                    if not sm.get("ok"):
+                        raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+
+                runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
+                runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", comment_text], cwd=wt, check=False, capture_output=True, text=True)
+                _edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_number,
+                    add=[REVIEW_NEEDED],
+                    remove=[REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED],
+                    cwd=wt,
+                    runner=runner,
+                )
+                status = {"project": cfg.project, "state": "healed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "ts": _now_iso()}
+            except Exception as exc:
+                status = {"project": cfg.project, "state": "heal_failed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "error": str(exc)[:400], "ts": _now_iso()}
             finally:
                 if wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)

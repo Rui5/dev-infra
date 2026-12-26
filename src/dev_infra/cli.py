@@ -7,8 +7,10 @@ from typing import Optional, Sequence
 
 from dev_infra import (
     autofix_worker,
+    autopilot,
     backup,
     commit_safety,
+    decisions,
     deploy_watcher,
     dispatcher,
     fleet,
@@ -18,6 +20,7 @@ from dev_infra import (
     ops_notify,
     reviewer_worker,
     roadmap_sync,
+    scout,
     ship_pr,
     smoke,
     watchdog,
@@ -36,6 +39,9 @@ Commands:
   coder           Specialized Coder worker (issues + PR review revisions)
   reviewer        Read-only adversarial PR Reviewer worker (monotonic ratchet)
   dispatch        Outbound event dispatcher waking coder/reviewer workers
+  scout           Idle-time read-only Proactive Scout proposing bounded tasks
+  autopilot       Host-wide fleet autopilot (discover, run, status, install)
+  decisions       Gemini Decisions API (gemini-decision-2) client & checks
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
   backup          Online SQLite backups, retention pruning, and log rotation
@@ -64,6 +70,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "coder": autofix_worker.coder_main,
         "reviewer": reviewer_worker.main,
         "dispatch": dispatcher.main,
+        "scout": scout.main,
+        "autopilot": autopilot.main,
+        "decisions": decisions.main,
         "ops-notify": ops_notify.main,
         "deploy-watcher": deploy_watcher.main,
         "backup": backup.main,

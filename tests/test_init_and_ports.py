@@ -118,6 +118,15 @@ class InitAndPortsTests(unittest.TestCase):
             self.assertTrue(any(c[1:3] == ["repo", "create"] for c in gh_calls))
             label_calls = [c for c in gh_calls if c[1:3] == ["label", "create"]]
             self.assertEqual(len(label_calls), len(init_project.STANDARD_LABELS))
+            self.assertIn("tier:2", [lbl[0] for lbl in init_project.STANDARD_LABELS])
+            self.assertIn("tier:3", [lbl[0] for lbl in init_project.STANDARD_LABELS])
+            self.assertIn("auto:scout", [lbl[0] for lbl in init_project.STANDARD_LABELS])
+            self.assertIn("auto:skip", [lbl[0] for lbl in init_project.STANDARD_LABELS])
+            wf_text = (proj / ".github/workflows/pr-auto-merge.yml").read_text(encoding="utf-8")
+            self.assertIn("types: [labeled]", wf_text)
+            self.assertIn("enable_tier2_auto_ship: true", wf_text)
+            scaffold_cfg = json.loads((proj / ".dev-infra.json").read_text(encoding="utf-8"))
+            self.assertEqual(scaffold_cfg["decisions"]["model"], "gemini-decision-2")
             self.assertTrue(any(c[1] == "api" and "protection" in " ".join(c) for c in gh_calls))
 
 

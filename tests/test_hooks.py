@@ -116,6 +116,45 @@ class HooksTests(unittest.TestCase):
             self.assertFalse(command_guard.is_low_risk_command("git push origin main", cfg=cfg)[0])
             self.assertFalse(command_guard.is_low_risk_command("rm -rf /tmp/x", cfg=cfg)[0])
 
+            # Env prefix PYTHONPATH=src allowed; git worktree add inside worktree_root allowed
+            self.assertTrue(
+                command_guard.is_low_risk_command("PYTHONPATH=src python3 -m unittest discover -s tests", cfg=cfg)[0]
+            )
+            wt_cfg = load_project_config(repo)
+            target_wt = wt_cfg.paths.worktree_root / "new-slice"
+            self.assertTrue(
+                command_guard.is_low_risk_command(f"git worktree add {target_wt} -b feat/new-slice main", cfg=wt_cfg, cwd=repo)[0]
+            )
+            self.assertFalse(
+                command_guard.is_low_risk_command(f"git worktree add {repo}/bad -b feat/bad main", cfg=wt_cfg, cwd=repo)[0]
+            )
+
+            # Chained git add && git commit allowed ONLY inside linked worktree
+            chain = "git add -A && git commit -m feat"
+            self.assertFalse(command_guard.is_low_risk_command(chain, cfg=wt_cfg, in_worktree=False)[0])
+            self.assertTrue(command_guard.is_low_risk_command(chain, cfg=wt_cfg, in_worktree=True)[0])
+            # git push, sensitive paths, and pipes still fail closed even inside worktree
+            self.assertFalse(command_guard.is_low_risk_command("git push origin feat/x", cfg=wt_cfg, in_worktree=True)[0])
+            self.assertFalse(command_guard.is_low_risk_command("git add . && git status | cat", cfg=wt_cfg, in_worktree=True)[0])
+            self.assertFalse(command_guard.is_low_risk_command("cat ../proj-data/secret.json && git status", cfg=wt_cfg, in_worktree=True)[0])
+
+            # devkit decisions read-only/dry-run allowed; live API call asks
+            self.assertTrue(command_guard.is_low_risk_command("devkit decisions status", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit decisions check --dry-run --text hi", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit decisions check --text hi", cfg=wt_cfg)[0])
+
+            # devkit fleet read-only allowed; mutating flags/subcommands ask
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet sync", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet sync --dry-run --offline", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --apply", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --open-pr", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --sync-labels", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet defaults show", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet defaults init", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet defaults init --overwrite", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet discover", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet discover --register", cfg=wt_cfg)[0])
+
     def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = self._make_repo_with_worktree(Path(tmp))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import namedtuple
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,9 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
-from dev_infra import autofix_worker, design_reviewer
+from dev_infra import autofix_worker, design_reviewer, reviewer_worker
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -28,6 +30,15 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self._old_desk = os.environ.get("DEV_INFRA_DISABLE_DESKTOP_NOTIFY")
         os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
         os.environ["DEV_INFRA_DISABLE_DESKTOP_NOTIFY"] = "1"
+        usage = namedtuple("usage", ["total", "used", "free"])(100 * 1024**3, 10 * 1024**3, 90 * 1024**3)
+        for target, kwargs in (
+            ("dev_infra.autofix_worker.shutil.disk_usage", {"return_value": usage}),
+            ("dev_infra.autofix_worker._in_quiet_window", {"return_value": False}),
+            ("dev_infra.reviewer_worker._in_quiet_window", {"return_value": False}),
+        ):
+            p = patch(target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self) -> None:
         for key, old in (
@@ -188,6 +199,279 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self.assertNotEqual(eval_case(base_pr(labels=[{"name": "tier:3"}]), good_comments)[0], 0)
         # review:changes-requested label present -> rejected
         self.assertNotEqual(eval_case(base_pr(labels=[{"name": "review:passed"}, {"name": "tier:3"}, {"name": "review:changes-requested"}]), good_comments)[0], 0)
+
+    def test_tier2_auto_ship_ci_gate_and_author_check(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+        text = wf.read_text(encoding="utf-8")
+        marker = (
+            'TIER3_PR_JSON="$pr_json" TIER3_COMMENTS_JSON="$comments_json" '
+            'HIGH_RISK_JSON="$HIGH_RISK_PATHS_JSON" TEST_PREFIXES_JSON="$TEST_PREFIXES_JSON" '
+            "TIER3_MAX_LOC=\"$TIER3_MAX_LOC\" python3 - <<'PY'\n"
+        )
+        start = text.index(marker) + len(marker)
+        end = text.index("\n          PY\n", start)
+        snippet = textwrap.dedent(text[start:end])
+
+        def eval_case(pr: dict, comments: list[dict], *, enable_t2: str = "true", enable_t3: str = "true", max_t2: int = 400, allowed_actor: str = "example-owner") -> tuple[int, str]:
+            env = {
+                **os.environ,
+                "REPO_FULL": "example-owner/app",
+                "BASE_BRANCH": "main",
+                "TIER3_PR_JSON": json.dumps(pr),
+                "TIER3_COMMENTS_JSON": json.dumps(comments),
+                "HIGH_RISK_JSON": json.dumps(["AGENTS.md", "configs/"]),
+                "TEST_PREFIXES_JSON": json.dumps(["tests/"]),
+                "ENABLE_TIER2": enable_t2,
+                "ENABLE_TIER3": enable_t3,
+                "TIER2_MAX_LOC": str(max_t2),
+                "TIER3_MAX_LOC": "200",
+                "ALLOWED_ACTOR": allowed_actor,
+            }
+            proc = subprocess.run([sys.executable, "-c", snippet], env=env, capture_output=True, text=True)
+            return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+        def t2_pr(**overrides) -> dict:
+            pr = {
+                "state": "OPEN",
+                "baseRefName": "main",
+                "headRefOid": "cafebabe1234",
+                "headRepositoryOwner": {"login": "example-owner"},
+                "headRepository": {"name": "app"},
+                "labels": [{"name": "review:passed"}, {"name": "tier:2"}],
+                "files": [{"path": "src/feat.py", "additions": 250, "deletions": 20}],
+            }
+            pr.update(overrides)
+            return pr
+
+        good_comment = [{"author": {"login": "example-owner"}, "body": "<!-- devkit-review-passed: sha=cafebabe1234 tier=2 round=1 -->"}]
+        # Valid Tier 2 passes when enabled
+        code, out = eval_case(t2_pr(), good_comment)
+        self.assertEqual(code, 0, msg=out)
+        self.assertIn("TIER2_OK", out)
+        # Rejected when Tier 2 disabled
+        self.assertNotEqual(eval_case(t2_pr(), good_comment, enable_t2="false")[0], 0)
+        # Rejected when over 400 LOC
+        self.assertNotEqual(eval_case(t2_pr(files=[{"path": "src/feat.py", "additions": 401, "deletions": 0}]), good_comment)[0], 0)
+        # Rejected when high-risk path touched
+        self.assertNotEqual(eval_case(t2_pr(files=[{"path": "configs/x.json", "additions": 2, "deletions": 0}]), good_comment)[0], 0)
+        # Rejected when spoofed comment author
+        spoof = [{"author": {"login": "evil-user"}, "body": "<!-- devkit-review-passed: sha=cafebabe1234 tier=2 round=1 -->"}]
+        self.assertNotEqual(eval_case(t2_pr(), spoof)[0], 0)
+
+    def test_design_child_slices_dedupe_and_secret_scrub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            origin = base / "origin.git"
+            _git(base, "init", "-b", "main", "--bare", str(origin))
+            repo = base / "app"
+            _git(base, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "allowed_authors": ["owner1"],
+                        "paths": {"worktree_root": str(base / "app-work"), "data_root": str(base / "app-data")},
+                        "autofix": {"design_auto_promote": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            _git(repo, "push", "-u", "origin", "main")
+
+            created: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok("[]", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {"number": 1, "title": "Big feature", "body": "spec", "author": {"login": "owner1"}, "labels": [{"name": "auto:design"}], "state": "OPEN"},
+                                    {"number": 2, "title": "Existing Slice", "body": "dup", "author": {"login": "owner1"}, "labels": [{"name": "auto:ready"}], "state": "OPEN"},
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        created.append(cmd_list)
+                        return _ok("https://github.com/example-owner/app/issues/30\n", cmd_list)
+                    if cmd_list[1:3] in (["issue", "comment"], ["issue", "edit"]):
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"status": "ok", "title": "Design", "markdown": "# Plan\nAll good."}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            def fake_dr(repo_path, issue, md, **kw):
+                return {
+                    "verdict": "promote",
+                    "summary": "split",
+                    "child_slices": [
+                        {"title": "Existing Slice", "body": "should be skipped"},
+                        {"title": "Slice One", "body": "Acceptance criteria: ok"},
+                    ],
+                }
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                res = autofix_worker.run_once(repo, design_reviewer_fn=fake_dr, runner=fake_runner)
+            self.assertEqual(res["state"], "design_sliced")
+            self.assertEqual(res["created_slices"], [30])
+            self.assertEqual(len(created), 1)
+            self.assertIn("Slice One", created[0])
+            self.assertIn("auto:ready", created[0])
+
+            # Secret in child slice must fail closed
+            secret = "gh" + "p_" + "Z" * 24
+
+            def bad_dr(repo_path, issue, md, **kw):
+                return {"verdict": "promote", "child_slices": [{"title": "Bad", "body": f"tok={secret}"}]}
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                res_bad = autofix_worker.run_once(repo, design_reviewer_fn=bad_dr, runner=fake_runner)
+            self.assertEqual(res_bad["state"], "failed")
+            self.assertIn("child_slice_content_unsafe", res_bad["error"])
+
+    def test_arbiter_reviewer_waive_in_reviewer_and_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            origin = base / "origin.git"
+            _git(base, "init", "-b", "main", "--bare", str(origin))
+            repo = base / "app"
+            _git(base, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "allowed_authors": ["owner1"],
+                        "paths": {"worktree_root": str(base / "app-work"), "data_root": str(base / "app-data")},
+                        "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                        "autofix": {"tier2_auto_ship": True, "tier3_auto_ship": True, "max_stall_rounds": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            _git(repo, "push", "-u", "origin", "main")
+            _git(repo, "checkout", "-b", "autofix/issue-5")
+            (repo / "src/a.py").write_text("X = 2\n", encoding="utf-8")
+            _git(repo, "add", "src/a.py")
+            _git(repo, "commit", "-m", "fix(#5): update")
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-5")
+            _git(repo, "checkout", "main")
+
+            prev_comment = reviewer_worker.render_review_state(
+                {
+                    "round": 1,
+                    "last_reviewed_sha": "oldsha",
+                    "open_findings": [{"id": "F1", "category": "spec_mismatch", "summary": "scope nit"}],
+                    "resolved_history": [],
+                    "reopened_counts": {},
+                    "stall_rounds": 0,
+                    "last_open_count": 1,
+                }
+            )
+            rev_edits: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_rev_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 5,
+                                        "title": "fix(#5): update",
+                                        "headRefName": "autofix/issue-5",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/5",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": [{"body": prev_comment}], "files": [{"path": "src/a.py", "additions": 1, "deletions": 1}]}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        rev_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"checklist_updates": {"F1": "still_open"}, "new_regressions": [], "summary": "still open"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            waive_arb = lambda *a, **kw: {"resolution": "reviewer_waive", "directive": "out of scope", "owner_question": "", "options": []}
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_r = reviewer_worker.run_once(repo, arbiter_fn=waive_arb, runner=fake_rev_runner)
+            self.assertEqual(res_r["state"], "review_passed")
+            self.assertEqual(res_r["tier"], 3)
+            self.assertTrue(any("tier:3" in c for c in rev_edits))
+            self.assertTrue(any("review:passed" in c for c in rev_edits))
+
+            # Also verify run_pr_revision honors reviewer_waive without escalating to needs_human
+            cod_edits: list[list[str]] = []
+
+            def fake_cod_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 5,
+                                        "title": "fix(#5): update",
+                                        "headRefName": "autofix/issue-5",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": "review:changes-requested"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": [{"body": prev_comment}]}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        cod_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok(json.dumps({"status": "disputed", "responses": [{"id": "F1", "resolution": "disputed", "detail": "out of scope"}], "summary": "dispute"}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                res_c = autofix_worker.run_pr_revision(repo, arbiter_fn=waive_arb, runner=fake_cod_runner)
+            self.assertEqual(res_c["state"], "arbiter_waived")
+            self.assertTrue(any("review:needed" in c for c in cod_edits))
+            self.assertFalse(any("auto:needs-human" in c for c in cod_edits))
 
     def test_reusable_pr_commands_workflow_owner_gated(self) -> None:
         wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-commands.yml"

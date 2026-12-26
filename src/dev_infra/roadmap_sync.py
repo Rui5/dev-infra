@@ -331,6 +331,7 @@ def create_issues_from_roadmap(
     repo_slug: Optional[str] = None,
     apply: bool = False,
     default_label: str = "auto:ready",
+    write_roadmap: bool = True,
     gh_bin: Optional[str] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -392,7 +393,7 @@ def create_issues_from_roadmap(
                 by_title[norm_title] = num
                 lines[idx] = f"{raw_line.rstrip()} ([#{num}](https://github.com/{slug}/issues/{num}))"
 
-    if apply and (created_issues or linked_existing):
+    if apply and write_roadmap and (created_issues or linked_existing):
         new_text = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
         if scan_content(cfg.roadmap.path, new_text.encode("utf-8"), cfg=cfg):
             raise SafetyViolation(f"Updated {cfg.roadmap.path} failed commit-safety scan")

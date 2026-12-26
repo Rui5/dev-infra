@@ -4,13 +4,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Optional, Sequence
 
+from dev_infra.fs import StorageError, atomic_private_json, read_private
+
 CONFIG_FILENAME = ".dev-infra.json"
+DEFAULT_HOST_DEFAULTS_PATH = Path.home() / ".config/dev-infra/defaults.json"
+INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "sync"})
+_NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
+    "guards": frozenset({"sensitive_path_segments", "extra_allowed_scripts"}),
+    "roadmap": frozenset({"marker_prefix"}),
+    "autofix": frozenset({"agy_project", "test_path_prefixes", "behavioral_paths"}),
+    "ops": frozenset(
+        {
+            "launchd_prefix",
+            "health_url",
+            "start_command",
+            "stop_command",
+            "build_command",
+            "migrate_command",
+            "pre_deploy_snapshot_dbs",
+            "app_reload_paths",
+            "manual_reload_paths",
+            "managed_agents",
+        }
+    ),
+    "decisions": frozenset(),
+    "sync": frozenset({"skip_files"}),
+}
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_INFRA_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:@[^\s]+)?$")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -32,6 +59,7 @@ class GuardConfig:
     protect_main_checkout: bool = True
     enable_command_guard: bool = True
     use_global_plugin: bool = True
+    allow_worktree_dev_commands: bool = True
     sensitive_path_segments: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".env")
     extra_allowed_binaries: tuple[str, ...] = ()
     extra_allowed_scripts: tuple[str, ...] = ()
@@ -81,6 +109,8 @@ class AutofixConfig:
             "design": 450,
             "design_review": 300,
             "arbiter": 300,
+            "scout": 300,
+            "ci_fix": 600,
         }
     )
     phase_models: dict[str, Optional[str]] = field(
@@ -100,15 +130,37 @@ class AutofixConfig:
     max_review_rounds: int = 5
     max_stall_rounds: int = 2
     dispatch_interval_seconds: int = 45
+    tier2_auto_ship: bool = False
     tier3_auto_ship: bool = False
     tier3_max_non_test_loc: int = 200
     design_auto_promote: bool = True
+    auto_promote_roadmap: bool = True
+    auto_triage_issues: bool = False
+    auto_heal_pr_ci: bool = True
+    max_ci_heal_attempts: int = 2
+    auto_merge_fallback: bool = True
+    scout_enabled: bool = False
+    scout_interval_hours: int = 12
+    scout_max_issues_per_day: int = 2
+    scout_max_open_issues: int = 3
+    scout_model: Optional[str] = None
+    scout_effort: Optional[str] = None
     transient_retries: int = 2
     timezone: str = "America/Los_Angeles"
     schedule_times: tuple[str, ...] = ("04:30", "10:30", "16:30", "22:30")
     backup_quiet_start: str = "02:45"
     backup_quiet_end: str = "03:45"
     min_free_gib: int = 5
+
+    def auto_ship_enabled_for_tier(self, tier: int) -> bool:
+        """Return True if automatic merge is enabled for the given PR risk tier."""
+        if tier <= 1:
+            return False
+        if tier == 2:
+            return self.tier2_auto_ship
+        if tier == 3:
+            return self.tier3_auto_ship or self.tier2_auto_ship
+        return False
 
 
 @dataclass(frozen=True)
@@ -145,6 +197,29 @@ class OpsConfig:
 
 
 @dataclass(frozen=True)
+class DecisionsConfig:
+    enabled: bool = False
+    model: str = "gemini-decision-2"
+    endpoint: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+    timeout_seconds: float = 15.0
+    min_confidence: float = 0.80
+    risk_threshold: float = 0.70
+    max_input_chars: int = 120000
+    enable_triage: bool = True
+    enable_pre_ship_gate: bool = True
+    enable_design_fast_path: bool = True
+    enable_scout_filter: bool = True
+    scout_min_score: float = 3.0
+
+
+@dataclass(frozen=True)
+class SyncConfig:
+    enabled: bool = True
+    infra_ref: str = "Rui5/dev-infra@v1"
+    skip_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     repo_root: Path
     config_path: Optional[Path]
@@ -160,6 +235,9 @@ class ProjectConfig:
     roadmap: RoadmapConfig
     autofix: AutofixConfig
     ops: OpsConfig
+    decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
+    sync: SyncConfig = field(default_factory=SyncConfig)
+    inherit_host_defaults: bool = True
 
 
 def _as_str_tuple(raw: Any, field_name: str, *, allow_none: bool = False) -> Optional[tuple[str, ...]]:
@@ -174,6 +252,15 @@ def _as_positive_int(raw: Any, field_name: str) -> int:
     if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
         raise ConfigError(f"'{field_name}' must be a positive integer")
     return raw
+
+
+def _as_bounded_float(raw: Any, field_name: str, *, low: float, high: float) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(f"'{field_name}' must be a number between {low} and {high}")
+    val = float(raw)
+    if val < low or val > high:
+        raise ConfigError(f"'{field_name}' must be between {low} and {high} (got {val})")
+    return val
 
 
 def _validate_hhmm(raw: Any, field_name: str) -> str:
@@ -256,13 +343,151 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
         roadmap=RoadmapConfig(marker_prefix=slug),
         autofix=AutofixConfig(agy_project=f"{slug}-worker"),
         ops=OpsConfig(launchd_prefix=f"org.{slug}"),
+        decisions=DecisionsConfig(),
     )
+
+
+def _deepcopy_dict(data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            out[k] = _deepcopy_dict(v)
+        elif isinstance(v, list):
+            out[k] = list(v)
+        else:
+            out[k] = v
+    return out
+
+
+def resolve_host_defaults_path(explicit: Optional[Path] = None) -> Optional[Path]:
+    """Resolve host-level defaults.json path, honoring disable and env overrides."""
+    if os.environ.get("DEV_INFRA_DISABLE_HOST_DEFAULTS") == "1":
+        return None
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    if "DEV_INFRA_DEFAULTS_PATH" in os.environ:
+        raw_env = os.environ["DEV_INFRA_DEFAULTS_PATH"].strip()
+        if not raw_env or raw_env.lower() == "none":
+            return None
+        return Path(raw_env).expanduser()
+    return DEFAULT_HOST_DEFAULTS_PATH
+
+
+def validate_host_defaults_payload(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate that host defaults only contain inheritable policy sections and keys."""
+    if not isinstance(raw, dict):
+        raise ConfigError("Host defaults must contain a JSON object")
+    cleaned: dict[str, dict[str, Any]] = {}
+    for section, value in raw.items():
+        if section not in INHERITABLE_SECTIONS:
+            raise ConfigError(
+                f"Host defaults section '{section}' is not inheritable "
+                f"(allowed: {', '.join(sorted(INHERITABLE_SECTIONS))})"
+            )
+        if not isinstance(value, dict):
+            raise ConfigError(f"Host defaults section '{section}' must be a JSON object")
+        forbidden = _NON_INHERITABLE_SUBKEYS.get(section, frozenset())
+        bad_keys = sorted(k for k in value if k in forbidden)
+        if bad_keys:
+            raise ConfigError(
+                f"Host defaults section '{section}' may not set repo-specific key(s): {', '.join(bad_keys)}"
+            )
+        cleaned[str(section)] = _deepcopy_dict(value)
+    return cleaned
+
+
+def load_host_defaults(explicit: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Load and validate owner-only (0600) host-level defaults.json if present."""
+    path = resolve_host_defaults_path(explicit)
+    if path is None or (not path.exists() and not path.is_symlink()):
+        return {}
+    try:
+        raw = json.loads(read_private(path))
+    except (OSError, ValueError, StorageError) as exc:
+        raise ConfigError(f"Failed to load host defaults {path}: {exc}") from exc
+    return validate_host_defaults_payload(raw)
+
+
+def starter_host_defaults() -> dict[str, Any]:
+    """Return recommended shared host-level policy defaults for ~/.config/dev-infra/defaults.json."""
+    return {
+        "guards": {
+            "allow_worktree_dev_commands": True,
+        },
+        "autofix": {
+            "tier2_auto_ship": True,
+            "tier3_auto_ship": True,
+            "tier3_max_non_test_loc": 200,
+            "design_auto_promote": True,
+            "auto_promote_roadmap": True,
+            "auto_triage_issues": True,
+            "auto_heal_pr_ci": True,
+            "auto_merge_fallback": True,
+            "scout_enabled": True,
+            "scout_interval_hours": 12,
+            "scout_max_issues_per_day": 2,
+        },
+        "ops": {
+            "auto_file_incidents": True,
+        },
+        "decisions": {
+            "enabled": True,
+            "model": "gemini-decision-2",
+            "min_confidence": 0.8,
+            "risk_threshold": 0.7,
+            "enable_triage": True,
+            "enable_pre_ship_gate": True,
+            "enable_design_fast_path": True,
+            "enable_scout_filter": True,
+            "scout_min_score": 3.0,
+        },
+        "sync": {
+            "enabled": True,
+            "infra_ref": "Rui5/dev-infra@v1",
+        },
+    }
+
+
+def write_host_defaults(payload: dict[str, Any], *, explicit: Optional[Path] = None) -> Path:
+    """Validate and atomically write owner-only (0600) host-level defaults.json."""
+    validated = validate_host_defaults_payload(payload)
+    target = Path(explicit).expanduser() if explicit is not None else DEFAULT_HOST_DEFAULTS_PATH
+    return atomic_private_json(target, validated)
+
+
+def _merge_dict_prefer_repo(defaults_dict: dict[str, Any], repo_dict: dict[str, Any]) -> dict[str, Any]:
+    merged = _deepcopy_dict(defaults_dict)
+    for k, v in repo_dict.items():
+        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
+            merged[k] = _merge_dict_prefer_repo(merged[k], v)
+        elif isinstance(v, dict):
+            merged[k] = _deepcopy_dict(v)
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _merge_host_defaults(
+    host_defaults: dict[str, dict[str, Any]], repo_raw: dict[str, Any]
+) -> dict[str, Any]:
+    merged = dict(repo_raw)
+    for section, section_defaults in host_defaults.items():
+        existing = repo_raw.get(section)
+        if section not in repo_raw or existing is None:
+            merged[section] = _deepcopy_dict(section_defaults)
+        elif isinstance(existing, dict):
+            merged[section] = _merge_dict_prefer_repo(section_defaults, existing)
+    return merged
 
 
 def load_project_config(
     repo_root: Optional[Path] = None,
     *,
     require_file: bool = False,
+    host_defaults_path: Optional[Path] = None,
+    use_host_defaults: bool = True,
 ) -> ProjectConfig:
     """Load and validate .dev-infra.json from repo_root (or discovered git root)."""
     root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
@@ -280,6 +505,12 @@ def load_project_config(
         raise ConfigError(f"Failed to parse {cfg_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{cfg_path} must contain a JSON object")
+
+    inherit_host_defaults = bool(raw.get("inherit_host_defaults", True))
+    if use_host_defaults and inherit_host_defaults:
+        host_defaults = load_host_defaults(host_defaults_path)
+        if host_defaults:
+            raw = _merge_host_defaults(host_defaults, raw)
 
     defaults = default_config_for_repo(root)
 
@@ -329,6 +560,7 @@ def load_project_config(
         protect_main_checkout=bool(raw_guards.get("protect_main_checkout", True)),
         enable_command_guard=bool(raw_guards.get("enable_command_guard", True)),
         use_global_plugin=bool(raw_guards.get("use_global_plugin", True)),
+        allow_worktree_dev_commands=bool(raw_guards.get("allow_worktree_dev_commands", True)),
         sensitive_path_segments=_as_str_tuple(
             raw_guards.get("sensitive_path_segments", [f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"]),
             "guards.sensitive_path_segments",
@@ -436,6 +668,8 @@ def load_project_config(
     reviewer_effort = _opt_str(raw_af.get("reviewer_effort")) or phase_efforts.get("review")
     arbiter_model = _opt_str(raw_af.get("arbiter_model")) or reviewer_model
     arbiter_effort = _opt_str(raw_af.get("arbiter_effort")) or reviewer_effort
+    scout_model = _opt_str(raw_af.get("scout_model")) or reviewer_model
+    scout_effort = _opt_str(raw_af.get("scout_effort")) or reviewer_effort
 
     autofix = AutofixConfig(
         agy_project=(
@@ -478,11 +712,35 @@ def load_project_config(
         dispatch_interval_seconds=_as_positive_int(
             raw_af.get("dispatch_interval_seconds", 45), "autofix.dispatch_interval_seconds"
         ),
+        tier2_auto_ship=bool(raw_af.get("tier2_auto_ship", False)),
         tier3_auto_ship=bool(raw_af.get("tier3_auto_ship", False)),
         tier3_max_non_test_loc=_as_positive_int(
             raw_af.get("tier3_max_non_test_loc", 200), "autofix.tier3_max_non_test_loc"
         ),
         design_auto_promote=bool(raw_af.get("design_auto_promote", True)),
+        auto_promote_roadmap=bool(raw_af.get("auto_promote_roadmap", True)),
+        auto_triage_issues=bool(raw_af.get("auto_triage_issues", False)),
+        auto_heal_pr_ci=bool(raw_af.get("auto_heal_pr_ci", True)),
+        max_ci_heal_attempts=(
+            raw_af["max_ci_heal_attempts"]
+            if isinstance(raw_af.get("max_ci_heal_attempts"), int)
+            and not isinstance(raw_af.get("max_ci_heal_attempts"), bool)
+            and raw_af["max_ci_heal_attempts"] >= 0
+            else _as_positive_int(raw_af.get("max_ci_heal_attempts", 2), "autofix.max_ci_heal_attempts")
+        ),
+        auto_merge_fallback=bool(raw_af.get("auto_merge_fallback", True)),
+        scout_enabled=bool(raw_af.get("scout_enabled", False)),
+        scout_interval_hours=_as_positive_int(
+            raw_af.get("scout_interval_hours", 12), "autofix.scout_interval_hours"
+        ),
+        scout_max_issues_per_day=_as_positive_int(
+            raw_af.get("scout_max_issues_per_day", 2), "autofix.scout_max_issues_per_day"
+        ),
+        scout_max_open_issues=_as_positive_int(
+            raw_af.get("scout_max_open_issues", 3), "autofix.scout_max_open_issues"
+        ),
+        scout_model=scout_model,
+        scout_effort=scout_effort,
         transient_retries=(
             raw_af["transient_retries"]
             if isinstance(raw_af.get("transient_retries"), int) and not isinstance(raw_af.get("transient_retries"), bool) and raw_af["transient_retries"] >= 0
@@ -567,6 +825,69 @@ def load_project_config(
         backup_lock_relpath=str(raw_ops.get("backup_lock_relpath", "backups/scheduler/job.lock")),
     )
 
+    # Decisions (Gemini Decisions API / gemini-decision-2)
+    raw_dec = raw.get("decisions") or {}
+    if not isinstance(raw_dec, dict):
+        raise ConfigError("'decisions' must be an object")
+    dec_defaults = DecisionsConfig()
+    dec_model = raw_dec.get("model", dec_defaults.model)
+    if not isinstance(dec_model, str) or not dec_model.strip():
+        raise ConfigError("'decisions.model' must be a non-empty string")
+    dec_endpoint = raw_dec.get("endpoint", dec_defaults.endpoint)
+    if not isinstance(dec_endpoint, str) or not dec_endpoint.strip().startswith("https://"):
+        raise ConfigError("'decisions.endpoint' must be an https:// URL")
+    decisions = DecisionsConfig(
+        enabled=bool(raw_dec.get("enabled", dec_defaults.enabled)),
+        model=dec_model.strip(),
+        endpoint=dec_endpoint.strip(),
+        timeout_seconds=_as_bounded_float(
+            raw_dec.get("timeout_seconds", dec_defaults.timeout_seconds),
+            "decisions.timeout_seconds",
+            low=1.0,
+            high=60.0,
+        ),
+        min_confidence=_as_bounded_float(
+            raw_dec.get("min_confidence", dec_defaults.min_confidence),
+            "decisions.min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        risk_threshold=_as_bounded_float(
+            raw_dec.get("risk_threshold", dec_defaults.risk_threshold),
+            "decisions.risk_threshold",
+            low=0.0,
+            high=1.0,
+        ),
+        max_input_chars=_as_positive_int(
+            raw_dec.get("max_input_chars", dec_defaults.max_input_chars),
+            "decisions.max_input_chars",
+        ),
+        enable_triage=bool(raw_dec.get("enable_triage", dec_defaults.enable_triage)),
+        enable_pre_ship_gate=bool(raw_dec.get("enable_pre_ship_gate", dec_defaults.enable_pre_ship_gate)),
+        enable_design_fast_path=bool(raw_dec.get("enable_design_fast_path", dec_defaults.enable_design_fast_path)),
+        enable_scout_filter=bool(raw_dec.get("enable_scout_filter", dec_defaults.enable_scout_filter)),
+        scout_min_score=_as_bounded_float(
+            raw_dec.get("scout_min_score", dec_defaults.scout_min_score),
+            "decisions.scout_min_score",
+            low=1.0,
+            high=5.0,
+        ),
+    )
+
+    # Sync (managed workflow fan-out)
+    raw_sync = raw.get("sync") or {}
+    if not isinstance(raw_sync, dict):
+        raise ConfigError("'sync' must be an object")
+    sync_defaults = SyncConfig()
+    sync_infra_ref = raw_sync.get("infra_ref", sync_defaults.infra_ref)
+    if not isinstance(sync_infra_ref, str) or not _INFRA_REF_RE.fullmatch(sync_infra_ref.strip()):
+        raise ConfigError(f"'sync.infra_ref' must match 'owner/repo[@ref]' (got {sync_infra_ref!r})")
+    sync_cfg = SyncConfig(
+        enabled=bool(raw_sync.get("enabled", sync_defaults.enabled)),
+        infra_ref=sync_infra_ref.strip(),
+        skip_files=_as_str_tuple(raw_sync.get("skip_files", []), "sync.skip_files") or (),
+    )
+
     return ProjectConfig(
         repo_root=root,
         config_path=cfg_path,
@@ -582,6 +903,9 @@ def load_project_config(
         roadmap=roadmap,
         autofix=autofix,
         ops=ops,
+        decisions=decisions,
+        sync=sync_cfg,
+        inherit_host_defaults=inherit_host_defaults,
     )
 
 

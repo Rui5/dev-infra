@@ -1,0 +1,315 @@
+"""Tests for idle-time Proactive Scout worker and host-wide fleet autopilot."""
+
+from __future__ import annotations
+
+from collections import namedtuple
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from dev_infra import autofix_worker, autopilot, fleet, scout
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _ok(stdout: str = "", cmd: list[str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(cmd or [], 0, stdout, "")
+
+
+class ScoutAndAutopilotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_ext = os.environ.get("DEV_INFRA_DISABLE_EXTERNAL_NOTIFY")
+        self._old_desk = os.environ.get("DEV_INFRA_DISABLE_DESKTOP_NOTIFY")
+        os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
+        os.environ["DEV_INFRA_DISABLE_DESKTOP_NOTIFY"] = "1"
+        usage = namedtuple("usage", ["total", "used", "free"])(100 * 1024**3, 10 * 1024**3, 90 * 1024**3)
+        for target, kwargs in (
+            ("dev_infra.scout.shutil.disk_usage", {"return_value": usage}),
+            ("dev_infra.scout._in_quiet_window", {"return_value": False}),
+        ):
+            p = patch(target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self) -> None:
+        for key, old in (
+            ("DEV_INFRA_DISABLE_EXTERNAL_NOTIFY", self._old_ext),
+            ("DEV_INFRA_DISABLE_DESKTOP_NOTIFY", self._old_desk),
+        ):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+    def _setup_repo(self, base: Path, name: str = "app", **extra_autofix) -> Path:
+        repo = base / name
+        repo.mkdir(parents=True, exist_ok=True)
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.name", "Synthetic")
+        _git(repo, "config", "user.email", "dev@example.invalid")
+        autofix = {
+            "scout_enabled": True,
+            "scout_interval_hours": 12,
+            "scout_max_issues_per_day": 2,
+            "scout_max_open_issues": 2,
+        }
+        autofix.update(extra_autofix)
+        (repo / ".dev-infra.json").write_text(
+            json.dumps(
+                {
+                    "project": name,
+                    "repo": f"example-owner/{name}",
+                    "allowed_authors": ["owner1"],
+                    "paths": {"worktree_root": str(base / f"{name}-work"), "data_root": str(base / f"{name}-data")},
+                    "autofix": autofix,
+                    "ops": {"health_url": "http://127.0.0.1:9999/health"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (repo / "docs").mkdir()
+        (repo / "docs/PRD.md").write_text("# PRD\nShip clean CLI.\n", encoding="utf-8")
+        (repo / "docs/ROADMAP.md").write_text("# Roadmap\n", encoding="utf-8")
+        (repo / "docs/DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        return repo.resolve()
+
+    def test_scout_read_only_dedupe_scrub_labels_cooldown_and_caps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._setup_repo(Path(tmp).resolve())
+            t0 = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            created: list[list[str]] = []
+            secret = "gh" + "p_" + "S" * 24
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [{"number": 1, "title": "Already Filed", "state": "CLOSED", "labels": []}]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        created.append(cmd_list)
+                        return _ok(f"https://github.com/example-owner/app/issues/{10 + len(created)}\n", cmd_list)
+                if head == "agy":
+                    return _ok(
+                        json.dumps(
+                            {
+                                "proposals": [
+                                    {"title": "Already Filed", "body": "dup", "kind": "fix", "risk": "low"},
+                                    {"title": "Leaked Secret", "body": f"tok={secret}", "kind": "fix", "risk": "low"},
+                                    {"title": "Add edge case test", "body": "Acceptance criteria: pass", "kind": "feature", "risk": "low"},
+                                    {"title": "Auth refactor", "body": "change auth", "kind": "feature", "risk": "high"},
+                                ],
+                                "summary": "ok",
+                            }
+                        ),
+                        cmd_list,
+                    )
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                res = scout.run_once(repo, now=t0, runner=fake_runner)
+            self.assertEqual(res["state"], "idle")
+            self.assertEqual(res["created_issues"], [])
+            self.assertEqual(created, [])
+
+            # Now test clean proposals with exact label mapping + daily cap + cooldown
+            created.clear()
+            t1 = t0 + timedelta(hours=13)
+
+            def fake_clean_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok("[]", cmd_list)
+                    if cmd_list[1:3] == ["issue", "create"]:
+                        created.append(cmd_list)
+                        return _ok(f"https://github.com/example-owner/app/issues/{20 + len(created)}\n", cmd_list)
+                if head == "agy":
+                    return _ok(
+                        json.dumps(
+                            {
+                                "proposals": [
+                                    {"title": "Small fix", "body": "fix edge case", "kind": "fix", "risk": "low"},
+                                    {"title": "Risky migration", "body": "schema", "kind": "feature", "risk": "high"},
+                                ]
+                            }
+                        ),
+                        cmd_list,
+                    )
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                r_ok = scout.run_once(repo, now=t1, runner=fake_clean_runner)
+            self.assertEqual(r_ok["state"], "filed")
+            self.assertEqual(r_ok["created_issues"], [21, 22])
+            self.assertIn("auto:scout", created[0])
+            self.assertIn("risk:low", created[0])
+            self.assertIn("auto:ready", created[0])
+            self.assertIn("auto:scout", created[1])
+            self.assertIn("risk:high", created[1])
+            self.assertIn("auto:design", created[1])
+
+            # Cooldown blocks immediate re-run
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                r_cd = scout.run_once(repo, now=t1 + timedelta(hours=1), runner=fake_clean_runner)
+            self.assertEqual(r_cd["reason"], "cooldown")
+
+            # Daily cap blocks forced re-run same day
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                r_cap = scout.run_once(repo, force=True, now=t1 + timedelta(hours=1), runner=fake_clean_runner)
+            self.assertEqual(r_cap["reason"], "daily_cap_reached")
+
+            # Backlog-not-idle deferral on next day
+            def fake_busy_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if Path(cmd_list[0]).name == "gh" and cmd_list[1:3] == ["issue", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {"number": 1, "title": "A", "state": "OPEN", "labels": [{"name": "auto:ready"}]},
+                                {"number": 2, "title": "B", "state": "OPEN", "labels": [{"name": "auto:design"}]},
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                r_busy = scout.run_once(repo, now=t1 + timedelta(days=1), runner=fake_busy_gh)
+            self.assertEqual(r_busy["reason"], "backlog_not_idle")
+
+            # Editing a file inside read-only scout worktree raises SafetyViolation
+            def fake_mutating_agy(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh" and cmd_list[1:3] == ["issue", "list"]:
+                    return _ok("[]", cmd_list)
+                if head == "agy":
+                    assert cwd is not None
+                    (Path(cwd) / "dirty.txt").write_text("nope\n", encoding="utf-8")
+                    return _ok(json.dumps({"proposals": []}), cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+
+            with patch("dev_infra.scout.resolve_gh_bin", return_value="gh"):
+                with self.assertRaises(autofix_worker.SafetyViolation):
+                    scout.run_once(repo, force=True, now=t1 + timedelta(days=2), runner=fake_mutating_agy)
+
+    def test_autopilot_discover_cycle_and_launch_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            alpha = self._setup_repo(root, "alpha")
+            beta = self._setup_repo(root, "beta")
+            # Create dirs that must be skipped by discover_projects
+            for suffix in ("-work", "-worker", "-live", "-data"):
+                skipped = root / f"alpha{suffix}"
+                skipped.mkdir()
+                (skipped / ".dev-infra.json").write_text("{}", encoding="utf-8")
+                (skipped / ".git").mkdir()
+
+            # Point alpha's live_checkout to alpha-live (with .git dir) so autopilot prefers it for ops
+            (root / "alpha-live/.git").mkdir(parents=True, exist_ok=True)
+            cfg_a = json.loads((alpha / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_a["paths"]["live_checkout"] = str(root / "alpha-live")
+            (alpha / ".dev-infra.json").write_text(json.dumps(cfg_a), encoding="utf-8")
+
+            discovered = autopilot.discover_projects(root)
+            self.assertEqual([d["project"] for d in discovered], ["alpha", "beta"])
+
+            reg = root / "cfg/projects.json"
+            state_dir = root / "cfg/state"
+            fleet.register_project(alpha, registry_path=reg)
+            fleet.register_project(beta, registry_path=reg)
+
+            seen_deploy_targets: dict[str, str] = {}
+
+            def fake_dispatch(repo_root, **kw):
+                if Path(repo_root).name == "alpha":
+                    raise RuntimeError("transient github error")
+                return {"dispatched": None, "state": "idle"}
+
+            def fake_deploy(target, **kw):
+                seen_deploy_targets[Path(target).name] = str(target)
+                return {"state": "up_to_date"}
+
+            def fake_watchdog(target, **kw):
+                return {"state": "healthy"}
+
+            res = autopilot.run_fleet_cycle(
+                registry_path=reg,
+                state_dir=state_dir,
+                dispatch_fn=fake_dispatch,
+                deploy_fn=fake_deploy,
+                watchdog_fn=fake_watchdog,
+            )
+            self.assertEqual(res["projects_checked"], 2)
+            by_proj = {r["project"]: r for r in res["results"]}
+            self.assertIn("dispatch_error", by_proj["alpha"])
+            self.assertEqual(by_proj["alpha"]["ops_target"], str(root / "alpha-live"))
+            self.assertEqual(by_proj["beta"]["dispatch"]["state"], "idle")
+            self.assertEqual(by_proj["beta"]["ops_target"], str(beta))
+
+            # install_launch_agent dry_run writes nothing
+            home = root / "home"
+            agents = home / "Library/LaunchAgents"
+            dry = autopilot.install_launch_agent(devkit_bin="/usr/bin/true", agents_dir=agents, home=home, dry_run=True)
+            self.assertFalse(Path(dry["plist"]).exists())
+            self.assertFalse(Path(dry["wrapper"]).exists())
+
+            # load=False writes plist + wrapper without calling launchctl
+            calls: list[list[str]] = []
+
+            def fake_launchctl(cmd, check=False, capture_output=True, text=True):
+                calls.append([str(c) for c in cmd])
+                return _ok("", cmd)
+
+            no_load = autopilot.install_launch_agent(
+                devkit_bin="/usr/bin/true",
+                agents_dir=agents,
+                home=home,
+                load=False,
+                runner=fake_launchctl,
+            )
+            self.assertFalse(no_load["loaded"])
+            self.assertEqual(calls, [])
+            plist_data = plistlib.loads(Path(no_load["plist"]).read_bytes())
+            self.assertEqual(plist_data["Label"], autopilot.AUTOPILOT_LABEL)
+
+            # load=True invokes bootout + bootstrap
+            loaded = autopilot.install_launch_agent(
+                devkit_bin="/usr/bin/true",
+                agents_dir=agents,
+                home=home,
+                load=True,
+                runner=fake_launchctl,
+            )
+            self.assertTrue(loaded["loaded"])
+            self.assertTrue(any("bootout" in c for c in calls))
+            self.assertTrue(any("bootstrap" in c for c in calls))
+
+            # uninstall_launch_agent removes files and invokes bootout when unload=True
+            calls.clear()
+            un = autopilot.uninstall_launch_agent(agents_dir=agents, home=home, unload=True, runner=fake_launchctl)
+            self.assertTrue(un["unloaded"])
+            self.assertTrue(un["removed_plist"])
+            self.assertTrue(un["removed_wrapper"])
+
+
+if __name__ == "__main__":
+    unittest.main()

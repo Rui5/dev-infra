@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -79,7 +80,14 @@ def run_verify(
         raise ValueError(f"Unsupported verify tier: {tier}")
     if not cmd:
         return True, f"no verify command configured for tier {tier}"
-    proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True)
+    src_dir = repo / "src"
+    if src_dir.is_dir():
+        env = dict(os.environ)
+        old_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir.resolve()}:{old_pp}" if old_pp else str(src_dir.resolve())
+        proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True, env=env)
+    else:
+        proc = runner(list(cmd), cwd=repo, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         return False, detail[-1000:]

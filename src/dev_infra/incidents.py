@@ -69,7 +69,7 @@ def file_incident_issue(
             )
             return {"action": "commented", "issue_number": num, "url": url}
 
-    label = "auto:design" if failing_sha else "auto:needs-human"
+    label = "auto:design"
     body_lines = [
         f"Automated incident reported by `{source}` at `{stamp}`.",
         "",
