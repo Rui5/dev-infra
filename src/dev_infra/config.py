@@ -4,13 +4,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Optional, Sequence
 
+from dev_infra.fs import StorageError, atomic_private_json, read_private
+
 CONFIG_FILENAME = ".dev-infra.json"
+DEFAULT_HOST_DEFAULTS_PATH = Path.home() / ".config/dev-infra/defaults.json"
+INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "sync"})
+_NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
+    "guards": frozenset({"sensitive_path_segments", "extra_allowed_scripts"}),
+    "roadmap": frozenset({"marker_prefix"}),
+    "autofix": frozenset({"agy_project", "test_path_prefixes", "behavioral_paths"}),
+    "ops": frozenset(
+        {
+            "launchd_prefix",
+            "health_url",
+            "start_command",
+            "stop_command",
+            "build_command",
+            "migrate_command",
+            "pre_deploy_snapshot_dbs",
+            "app_reload_paths",
+            "manual_reload_paths",
+            "managed_agents",
+        }
+    ),
+    "decisions": frozenset(),
+    "sync": frozenset({"skip_files"}),
+}
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_INFRA_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:@[^\s]+)?$")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -186,6 +213,13 @@ class DecisionsConfig:
 
 
 @dataclass(frozen=True)
+class SyncConfig:
+    enabled: bool = True
+    infra_ref: str = "Rui5/dev-infra@v1"
+    skip_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     repo_root: Path
     config_path: Optional[Path]
@@ -202,6 +236,8 @@ class ProjectConfig:
     autofix: AutofixConfig
     ops: OpsConfig
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
+    sync: SyncConfig = field(default_factory=SyncConfig)
+    inherit_host_defaults: bool = True
 
 
 def _as_str_tuple(raw: Any, field_name: str, *, allow_none: bool = False) -> Optional[tuple[str, ...]]:
@@ -311,10 +347,147 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
     )
 
 
+def _deepcopy_dict(data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            out[k] = _deepcopy_dict(v)
+        elif isinstance(v, list):
+            out[k] = list(v)
+        else:
+            out[k] = v
+    return out
+
+
+def resolve_host_defaults_path(explicit: Optional[Path] = None) -> Optional[Path]:
+    """Resolve host-level defaults.json path, honoring disable and env overrides."""
+    if os.environ.get("DEV_INFRA_DISABLE_HOST_DEFAULTS") == "1":
+        return None
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    if "DEV_INFRA_DEFAULTS_PATH" in os.environ:
+        raw_env = os.environ["DEV_INFRA_DEFAULTS_PATH"].strip()
+        if not raw_env or raw_env.lower() == "none":
+            return None
+        return Path(raw_env).expanduser()
+    return DEFAULT_HOST_DEFAULTS_PATH
+
+
+def validate_host_defaults_payload(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate that host defaults only contain inheritable policy sections and keys."""
+    if not isinstance(raw, dict):
+        raise ConfigError("Host defaults must contain a JSON object")
+    cleaned: dict[str, dict[str, Any]] = {}
+    for section, value in raw.items():
+        if section not in INHERITABLE_SECTIONS:
+            raise ConfigError(
+                f"Host defaults section '{section}' is not inheritable "
+                f"(allowed: {', '.join(sorted(INHERITABLE_SECTIONS))})"
+            )
+        if not isinstance(value, dict):
+            raise ConfigError(f"Host defaults section '{section}' must be a JSON object")
+        forbidden = _NON_INHERITABLE_SUBKEYS.get(section, frozenset())
+        bad_keys = sorted(k for k in value if k in forbidden)
+        if bad_keys:
+            raise ConfigError(
+                f"Host defaults section '{section}' may not set repo-specific key(s): {', '.join(bad_keys)}"
+            )
+        cleaned[str(section)] = _deepcopy_dict(value)
+    return cleaned
+
+
+def load_host_defaults(explicit: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Load and validate owner-only (0600) host-level defaults.json if present."""
+    path = resolve_host_defaults_path(explicit)
+    if path is None or (not path.exists() and not path.is_symlink()):
+        return {}
+    try:
+        raw = json.loads(read_private(path))
+    except (OSError, ValueError, StorageError) as exc:
+        raise ConfigError(f"Failed to load host defaults {path}: {exc}") from exc
+    return validate_host_defaults_payload(raw)
+
+
+def starter_host_defaults() -> dict[str, Any]:
+    """Return recommended shared host-level policy defaults for ~/.config/dev-infra/defaults.json."""
+    return {
+        "guards": {
+            "allow_worktree_dev_commands": True,
+        },
+        "autofix": {
+            "tier2_auto_ship": True,
+            "tier3_auto_ship": True,
+            "tier3_max_non_test_loc": 200,
+            "design_auto_promote": True,
+            "auto_promote_roadmap": True,
+            "auto_triage_issues": True,
+            "auto_heal_pr_ci": True,
+            "auto_merge_fallback": True,
+            "scout_enabled": True,
+            "scout_interval_hours": 12,
+            "scout_max_issues_per_day": 2,
+        },
+        "ops": {
+            "auto_file_incidents": True,
+        },
+        "decisions": {
+            "enabled": True,
+            "model": "gemini-decision-2",
+            "min_confidence": 0.8,
+            "risk_threshold": 0.7,
+            "enable_triage": True,
+            "enable_pre_ship_gate": True,
+            "enable_design_fast_path": True,
+            "enable_scout_filter": True,
+            "scout_min_score": 3.0,
+        },
+        "sync": {
+            "enabled": True,
+            "infra_ref": "Rui5/dev-infra@v1",
+        },
+    }
+
+
+def write_host_defaults(payload: dict[str, Any], *, explicit: Optional[Path] = None) -> Path:
+    """Validate and atomically write owner-only (0600) host-level defaults.json."""
+    validated = validate_host_defaults_payload(payload)
+    target = Path(explicit).expanduser() if explicit is not None else DEFAULT_HOST_DEFAULTS_PATH
+    return atomic_private_json(target, validated)
+
+
+def _merge_dict_prefer_repo(defaults_dict: dict[str, Any], repo_dict: dict[str, Any]) -> dict[str, Any]:
+    merged = _deepcopy_dict(defaults_dict)
+    for k, v in repo_dict.items():
+        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
+            merged[k] = _merge_dict_prefer_repo(merged[k], v)
+        elif isinstance(v, dict):
+            merged[k] = _deepcopy_dict(v)
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _merge_host_defaults(
+    host_defaults: dict[str, dict[str, Any]], repo_raw: dict[str, Any]
+) -> dict[str, Any]:
+    merged = dict(repo_raw)
+    for section, section_defaults in host_defaults.items():
+        existing = repo_raw.get(section)
+        if section not in repo_raw or existing is None:
+            merged[section] = _deepcopy_dict(section_defaults)
+        elif isinstance(existing, dict):
+            merged[section] = _merge_dict_prefer_repo(section_defaults, existing)
+    return merged
+
+
 def load_project_config(
     repo_root: Optional[Path] = None,
     *,
     require_file: bool = False,
+    host_defaults_path: Optional[Path] = None,
+    use_host_defaults: bool = True,
 ) -> ProjectConfig:
     """Load and validate .dev-infra.json from repo_root (or discovered git root)."""
     root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
@@ -332,6 +505,12 @@ def load_project_config(
         raise ConfigError(f"Failed to parse {cfg_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{cfg_path} must contain a JSON object")
+
+    inherit_host_defaults = bool(raw.get("inherit_host_defaults", True))
+    if use_host_defaults and inherit_host_defaults:
+        host_defaults = load_host_defaults(host_defaults_path)
+        if host_defaults:
+            raw = _merge_host_defaults(host_defaults, raw)
 
     defaults = default_config_for_repo(root)
 
@@ -695,6 +874,20 @@ def load_project_config(
         ),
     )
 
+    # Sync (managed workflow fan-out)
+    raw_sync = raw.get("sync") or {}
+    if not isinstance(raw_sync, dict):
+        raise ConfigError("'sync' must be an object")
+    sync_defaults = SyncConfig()
+    sync_infra_ref = raw_sync.get("infra_ref", sync_defaults.infra_ref)
+    if not isinstance(sync_infra_ref, str) or not _INFRA_REF_RE.fullmatch(sync_infra_ref.strip()):
+        raise ConfigError(f"'sync.infra_ref' must match 'owner/repo[@ref]' (got {sync_infra_ref!r})")
+    sync_cfg = SyncConfig(
+        enabled=bool(raw_sync.get("enabled", sync_defaults.enabled)),
+        infra_ref=sync_infra_ref.strip(),
+        skip_files=_as_str_tuple(raw_sync.get("skip_files", []), "sync.skip_files") or (),
+    )
+
     return ProjectConfig(
         repo_root=root,
         config_path=cfg_path,
@@ -711,6 +904,8 @@ def load_project_config(
         autofix=autofix,
         ops=ops,
         decisions=decisions,
+        sync=sync_cfg,
+        inherit_host_defaults=inherit_host_defaults,
     )
 
 

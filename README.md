@@ -86,7 +86,7 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | `devkit backup` | Online SQLite backup, snapshot retention pruning, and LaunchAgent log rotation (`status`, `run`, `install`) |
 | `devkit smoke` | Lightweight synthetic smoke runner against an ephemeral `DEV_INFRA_SMOKE_DATA_DIR` |
 | `devkit watchdog` | Bounded local HTTP health watchdog with restart budget, cooldown, and optional auto-incident filing |
-| `devkit fleet` | Host-level project registry (`~/.config/dev-infra/projects.json`) and status dashboard (`status`, `register`, `unregister`) |
+| `devkit fleet` | Host-level project registry (`~/.config/dev-infra/projects.json`), shared defaults (`defaults show\|init`), discovery (`discover`), drift/PR fan-out (`sync [--apply] [--sync-labels] [--open-pr]`), and status dashboard (`status`, `register`, `unregister`) |
 | `devkit live-checkout` | Provision independent `<project>-live` clone and migrate LaunchAgent plists (`status`, `init`, `migrate`) |
 | `devkit hook` | Antigravity lifecycle hooks (`main-checkout-guard`, `command-guard`, `roadmap-sync`) |
 

@@ -10,8 +10,16 @@ import shutil
 import subprocess
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import autofix_worker, backup, deploy_watcher, dispatcher, ports, reviewer_worker, scout, watchdog
-from dev_infra.config import ConfigError, load_project_config
+from dev_infra import autofix_worker, autopilot, backup, deploy_watcher, dispatcher, fleet_sync, ports, reviewer_worker, scout, watchdog
+from dev_infra.config import (
+    ConfigError,
+    DEFAULT_HOST_DEFAULTS_PATH,
+    load_host_defaults,
+    load_project_config,
+    resolve_host_defaults_path,
+    starter_host_defaults,
+    write_host_defaults,
+)
 from dev_infra.fs import atomic_private_json, exclusive_lock, private_directory, read_private
 from dev_infra.ship_pr import resolve_gh_bin
 
@@ -129,6 +137,13 @@ def collect_fleet_status(
             except (FileNotFoundError, ValueError, OSError):
                 pass
 
+        workflow_drift: Optional[int] = None
+        try:
+            drift = fleet_sync.compute_repo_drift(cfg.repo_root)
+            workflow_drift = None if drift.get("state") == "opted_out" else len(drift.get("drifted_files") or [])
+        except (ConfigError, OSError, ValueError):
+            workflow_drift = None
+
         rows.append(
             {
                 "project": cfg.project,
@@ -146,6 +161,7 @@ def collect_fleet_status(
                 "free_gib": free_gib,
                 "open_prs": open_prs,
                 "needs_human": needs_human,
+                "workflow_drift": workflow_drift,
             }
         )
     return rows
@@ -154,7 +170,7 @@ def collect_fleet_status(
 def format_fleet_table(rows: Sequence[dict[str, Any]]) -> str:
     if not rows:
         return "No projects registered in fleet registry."
-    header = f"{'PROJECT':<20} {'SHA':<10} {'PORT':<6} {'WATCHDOG':<12} {'DEPLOY':<12} {'BACKUP':<10} {'PRs':<4} {'HUMAN':<5}"
+    header = f"{'PROJECT':<20} {'SHA':<10} {'PORT':<6} {'WATCHDOG':<12} {'DEPLOY':<12} {'BACKUP':<10} {'PRs':<4} {'HUMAN':<5} {'DRIFT':<5}"
     lines = [header, "-" * len(header)]
     for r in rows:
         if r.get("error"):
@@ -168,13 +184,14 @@ def format_fleet_table(rows: Sequence[dict[str, Any]]) -> str:
             f"{str(r.get('deploy_state') or '-'):<12} "
             f"{str(r.get('backup_state') or '-'):<10} "
             f"{str(r.get('open_prs') if r.get('open_prs') is not None else '-'):<4} "
-            f"{str(r.get('needs_human') if r.get('needs_human') is not None else '-'):<5}"
+            f"{str(r.get('needs_human') if r.get('needs_human') is not None else '-'):<5} "
+            f"{str(r.get('workflow_drift') if r.get('workflow_drift') is not None else '-'):<5}"
         )
     return "\n".join(lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Fleet registry and status dashboard.")
+    parser = argparse.ArgumentParser(description="Fleet registry, defaults, sync, and status dashboard.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_status = sub.add_parser("status")
     p_status.add_argument("--offline", action="store_true")
@@ -183,6 +200,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_reg.add_argument("--repo", default=".")
     p_unreg = sub.add_parser("unregister")
     p_unreg.add_argument("project")
+
+    p_disc = sub.add_parser("discover")
+    p_disc.add_argument("--root", default=str(Path.home() / "Projects"))
+    p_disc.add_argument("--register", action="store_true")
+
+    p_defaults = sub.add_parser("defaults")
+    def_sub = p_defaults.add_subparsers(dest="defaults_cmd", required=True)
+    p_def_show = def_sub.add_parser("show")
+    p_def_show.add_argument("--json", action="store_true")
+    p_def_init = def_sub.add_parser("init")
+    p_def_init.add_argument("--overwrite", action="store_true")
+    p_def_init.add_argument("--json", action="store_true")
+
+    p_sync = sub.add_parser("sync")
+    p_sync.add_argument("--project", default=None)
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--apply", action="store_true")
+    p_sync.add_argument("--open-pr", action="store_true")
+    p_sync.add_argument("--sync-labels", action="store_true")
+    p_sync.add_argument("--branch", default="ops/dev-infra-sync")
+    p_sync.add_argument("--infra-ref", default=None)
+    p_sync.add_argument("--skip-verify", action="store_true")
+    p_sync.add_argument("--offline", action="store_true")
+    p_sync.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "register":
@@ -193,6 +235,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         removed = unregister_project(args.project)
         print(json.dumps({"project": args.project, "removed": removed}, indent=2))
         return 0 if removed else 1
+    if args.cmd == "discover":
+        items = autopilot.discover_projects(Path(args.root), register=args.register)
+        print(json.dumps(items, indent=2))
+        return 0
+    if args.cmd == "defaults":
+        if args.defaults_cmd == "show":
+            path = resolve_host_defaults_path()
+            exists = bool(path is not None and (path.exists() or path.is_symlink()))
+            data = load_host_defaults(path) if path is not None and exists else {}
+            payload = {"path": str(path) if path is not None else None, "exists": exists, "defaults": data}
+            print(json.dumps(payload, indent=2))
+            return 0
+        target = resolve_host_defaults_path() or DEFAULT_HOST_DEFAULTS_PATH
+        if (target.exists() or target.is_symlink()) and not args.overwrite:
+            print(json.dumps({"path": str(target), "error": "exists_use_overwrite"}, indent=2))
+            return 1
+        written = write_host_defaults(starter_host_defaults(), explicit=target)
+        print(json.dumps({"path": str(written), "written": True}, indent=2))
+        return 0
+    if args.cmd == "sync":
+        report = fleet_sync.sync_fleet(
+            project_filter=args.project,
+            apply=args.apply,
+            open_pr=args.open_pr,
+            sync_labels=args.sync_labels,
+            dry_run=args.dry_run,
+            branch=args.branch,
+            infra_ref=args.infra_ref,
+            skip_verify=args.skip_verify,
+            offline=args.offline,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(fleet_sync.format_sync_report(report))
+        return 1 if fleet_sync.has_errors(report) else 0
 
     rows = collect_fleet_status(offline=args.offline)
     if args.json:

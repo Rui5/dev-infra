@@ -228,11 +228,25 @@ def _validate_single_command(
         return False, "Only read-only gh view/list/status commands are auto-allowed"
 
     if head == "devkit":
-        mutating_flags = {"--apply", "--install-hook", "--register", "--load", "--unload"}
+        mutating_flags = {
+            "--apply",
+            "--install-hook",
+            "--register",
+            "--load",
+            "--unload",
+            "--open-pr",
+            "--sync-labels",
+            "--overwrite",
+        }
         if any(f in tokens for f in mutating_flags):
             return False, "Mutating devkit flags require approval"
         if len(tokens) >= 2 and tokens[1] in ("commit-safety", "roadmap-sync", "smoke"):
             return True, f"Read-only devkit {tokens[1]}"
+        if len(tokens) >= 3 and tokens[1] == "fleet":
+            if tokens[2] in ("status", "discover", "sync"):
+                return True, f"Read-only devkit fleet {tokens[2]}"
+            if len(tokens) >= 4 and tokens[2] == "defaults" and tokens[3] == "show":
+                return True, "Read-only devkit fleet defaults show"
         if len(tokens) >= 3 and tokens[1] in (
             "ship-pr",
             "land-branch",

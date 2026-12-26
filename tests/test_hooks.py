@@ -143,6 +143,18 @@ class HooksTests(unittest.TestCase):
             self.assertTrue(command_guard.is_low_risk_command("devkit decisions check --dry-run --text hi", cfg=wt_cfg)[0])
             self.assertFalse(command_guard.is_low_risk_command("devkit decisions check --text hi", cfg=wt_cfg)[0])
 
+            # devkit fleet read-only allowed; mutating flags/subcommands ask
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet sync", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet sync --dry-run --offline", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --apply", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --open-pr", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet sync --sync-labels", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet defaults show", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet defaults init", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet defaults init --overwrite", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit fleet discover", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit fleet discover --register", cfg=wt_cfg)[0])
+
     def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = self._make_repo_with_worktree(Path(tmp))

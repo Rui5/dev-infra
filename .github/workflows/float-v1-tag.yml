@@ -1,0 +1,70 @@
+name: Float v1 Tag
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.repository }}-float-v1-tag
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run commit safety on tracked files
+        run: python3 bin/devkit commit-safety --repo . --tracked
+      - name: Run unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+  float-v1:
+    name: float-v1
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.repository == 'Rui5/dev-infra'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fast-forward v1 tag to verified main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          origin_main="$(git rev-parse origin/main)"
+          if [[ "$origin_main" != "$TARGET_SHA" ]]; then
+            echo "Skipping v1 float: origin/main ($origin_main) has moved past $TARGET_SHA."
+            exit 0
+          fi
+          if git rev-parse --verify --quiet refs/tags/v1 >/dev/null; then
+            current_v1="$(git rev-parse 'refs/tags/v1^{commit}')"
+            if [[ "$current_v1" == "$TARGET_SHA" ]]; then
+              echo "Tag v1 already points to $TARGET_SHA."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor "$current_v1" "$TARGET_SHA"; then
+              echo "Refusing to float v1: $current_v1 is not an ancestor of $TARGET_SHA." >&2
+              exit 1
+            fi
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f -a v1 "$TARGET_SHA" -m "Floating v1 tag -> $TARGET_SHA"
+          git push origin refs/tags/v1 --force
