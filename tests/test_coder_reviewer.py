@@ -111,14 +111,44 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(cfg.autofix.max_review_rounds, 5)
             self.assertEqual(cfg.autofix.max_stall_rounds, 2)
 
+            cmd_red = autofix_worker.build_agy_command(cfg, "red", "prompt")
             cmd_green = autofix_worker.build_agy_command(cfg, "green", "prompt")
+            cmd_ci = autofix_worker.build_agy_command(cfg, "ci_fix", "prompt")
             cmd_step = autofix_worker.build_agy_command(cfg, "green", "prompt", step_up=True)
             cmd_rev = autofix_worker.build_agy_command(cfg, "review", "prompt")
             cmd_arb = autofix_worker.build_agy_command(cfg, "arbiter", "prompt")
+            cmd_des = autofix_worker.build_agy_command(cfg, "design", "prompt")
+            cmd_des_rev = autofix_worker.build_agy_command(cfg, "design_review", "prompt")
+            cmd_scout = autofix_worker.build_agy_command(cfg, "scout", "prompt")
+            cmd_t1 = autofix_worker.build_agy_command(cfg, "tier1_safe_audit", "prompt")
             self.assertIn("fast-coder", cmd_green)
             self.assertIn("flagship-model", cmd_step)
             self.assertIn("flagship-reviewer", cmd_rev)
             self.assertIn("flagship-arbiter", cmd_arb)
+            for write_cmd in (cmd_red, cmd_green, cmd_ci):
+                self.assertIn("--sandbox", write_cmd)
+                self.assertIn("--print-timeout", write_cmd)
+                mode_idx = write_cmd.index("--mode")
+                self.assertEqual(write_cmd[mode_idx + 1], "accept-edits")
+                settings_idx = write_cmd.index("--settings")
+                self.assertEqual(json.loads(write_cmd[settings_idx + 1])["toolPermission"], "proceed-in-sandbox")
+            for ro_cmd in (cmd_rev, cmd_arb, cmd_des, cmd_des_rev, cmd_scout, cmd_t1):
+                self.assertIn("--sandbox", ro_cmd)
+                self.assertIn("--print-timeout", ro_cmd)
+                self.assertNotIn("accept-edits", ro_cmd)
+
+            with self.assertRaises(ValueError) as empty_ctx:
+                autofix_worker._invoke_phase(
+                    repo,
+                    cfg,
+                    "red",
+                    "prompt",
+                    runner=lambda *a, **kw: subprocess.CompletedProcess(
+                        a[0], 0, "", "write_file permission auto-denied"
+                    ),
+                )
+            self.assertIn("empty_agent_output in phase red", str(empty_ctx.exception))
+            self.assertIn("write_file permission auto-denied", str(empty_ctx.exception))
 
             issues = [
                 {
@@ -1461,6 +1491,7 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             real_run = subprocess.run
             verify_envs: list[dict[str, str]] = []
             pr_comments: list[str] = []
+            conflict_label_edits: list[list[str]] = []
 
             def conflict_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
                 cmd_list = [str(c) for c in cmd]
@@ -1474,7 +1505,7 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                                     "title": "fix(#70)",
                                     "headRefName": "autofix/issue-70",
                                     "headRefOid": "abc70",
-                                    "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                    "labels": [{"name": "review:passed"}, {"name": "tier:1-safe"}, {"name": "tier:3"}],
                                     "author": {"login": "owner1"},
                                     "url": "https://github.com/example-owner/app/pull/70",
                                     "comments": [{"author": {"login": "owner1"}, "body": "/ship"}],
@@ -1482,6 +1513,9 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                             ),
                             cmd_list,
                         )
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        conflict_label_edits.append(cmd_list)
+                        return _ok("", cmd_list)
                     if cmd_list[1:3] == ["pr", "comment"]:
                         pr_comments.append(cmd_list[-1])
                         return _ok("", cmd_list)
@@ -1507,6 +1541,10 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             # Conflict merge is NOT clean_rebase -> must NOT auto-reship
             self.assertFalse(rc["reshipped"])
             self.assertEqual(rc["reship_reason"], "rebase_not_clean")
+            self.assertTrue(
+                any("tier:1-safe" in " ".join(e) and "--remove-label" in e for e in conflict_label_edits),
+                msg=f"expected tier:1-safe removal in {conflict_label_edits}",
+            )
             self.assertTrue(verify_envs)
             self.assertEqual(verify_envs[0].get("GIT_CONFIG_NOSYSTEM"), "1")
             self.assertEqual(verify_envs[0].get("GIT_CONFIG_VALUE_0"), "true")
@@ -1625,7 +1663,9 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 rs = autofix_worker.run_pr_self_heal(repo, pr_number=733, mode="ci_fix", ci_summary="boom", runner=safe_run)
             self.assertEqual(rs["state"], "healed")
             self.assertTrue(rs["reshipped"])
-            self.assertTrue(any(p.startswith("/ship") for p in safe_posts))
+            self.assertGreaterEqual(len(safe_posts), 2)
+            self.assertEqual(safe_posts[-1], "/ship")
+            self.assertIn(rs["reship_reason"], safe_posts[-2])
 
             # 5) run_main_ci_self_heal: PR creation, failure incident fallback, budget exhaustion incident
             cur_main = subprocess.run(

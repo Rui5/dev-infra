@@ -709,6 +709,35 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         )
         self.assertFalse(eval_if(event_name="issues", actor="owner1", action="edited", changes_title=None))
 
+    def test_reusable_pr_auto_merge_accepts_multiline_ship_comment_only(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+        text = wf.read_text(encoding="utf-8")
+        marker = '          if [[ "$EVENT_NAME" == "issue_comment" ]]; then\n'
+        start = text.index(marker)
+        end = text.index("\n          fi\n", start) + len("\n          fi\n")
+        snippet = text[start:end] + '\necho "PROCEED"\n'
+
+        def run_filter(body: str) -> str:
+            proc = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{snippet}"],
+                env={**os.environ, "EVENT_NAME": "issue_comment", "COMMENT_BODY": body},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            return proc.stdout.strip()
+
+        self.assertEqual(run_filter("/ship"), "PROCEED")
+        self.assertEqual(run_filter("/approve"), "PROCEED")
+        self.assertEqual(
+            run_filter("/ship\n\nAuto-reship after safe self-heal (`clean_rebase_after_approval`)."),
+            "PROCEED",
+        )
+        self.assertEqual(run_filter("\n  /SHIP  \n\nextra context"), "PROCEED")
+        for ignored in ("do not /ship", "/approve-design", "/ship later", ""):
+            self.assertEqual(run_filter(ignored), "Ignoring non-ship PR comment.", msg=f"body={ignored!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

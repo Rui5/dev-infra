@@ -48,6 +48,7 @@ TIER2_LABEL = "tier:2"
 TIER3_LABEL = "tier:3"
 AUTO_SCOUT = "auto:scout"
 AUTO_SKIP = "auto:skip"
+WRITE_PHASES = frozenset({"red", "green", "ci_fix"})
 
 
 class SafetyViolation(ValueError):
@@ -289,7 +290,18 @@ def build_agy_command(
         },
         separators=(",", ":"),
     )
-    cmd = [resolve_agy_bin(agy_bin), "--sandbox", "--settings", settings, "--disable-slash-commands"]
+    timeout = cfg.autofix.phase_timeouts_seconds.get(phase, 600)
+    cmd = [
+        resolve_agy_bin(agy_bin),
+        "--sandbox",
+        "--settings",
+        settings,
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{timeout}s",
+    ]
+    if phase in WRITE_PHASES:
+        cmd.extend(["--mode", "accept-edits"])
     if cfg.autofix.agy_project:
         cmd.extend(["--project", cfg.autofix.agy_project])
 
@@ -442,7 +454,9 @@ def _invoke_phase(
                 raise err
             raw = (proc.stdout or "").strip()
             if not raw:
-                raise ValueError(f"empty_agent_output in phase {phase}")
+                err_tail = (proc.stderr or "").strip()[-240:]
+                suffix = f": {err_tail}" if err_tail else ""
+                raise ValueError(f"empty_agent_output in phase {phase}{suffix}")
             start = raw.find("{")
             end = raw.rfind("}")
             if start < 0 or end <= start:
@@ -1690,9 +1704,6 @@ def run_pr_self_heal(
                     if not sm.get("ok"):
                         raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
 
-                runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
-                runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", comment_text], cwd=wt, check=False, capture_output=True, text=True)
-
                 can_reship, reship_reason = auto_heal.should_reship_after_heal(
                     pr.get("comments") or [],
                     labels,
@@ -1704,6 +1715,11 @@ def run_pr_self_heal(
                     is_sensitive_fn=is_sensitive,
                 )
                 if can_reship:
+                    comment_text = f"{comment_text} Auto-reship queued (`{reship_reason}`)."
+                runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
+                runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", comment_text], cwd=wt, check=False, capture_output=True, text=True)
+
+                if can_reship:
                     runner(
                         [
                             gh,
@@ -1713,7 +1729,7 @@ def run_pr_self_heal(
                             "--repo",
                             cfg.repo,
                             "--body",
-                            f"/ship\n\nAuto-reship after safe self-heal (`{reship_reason}`).",
+                            "/ship",
                         ],
                         cwd=wt,
                         check=False,
@@ -1726,7 +1742,7 @@ def run_pr_self_heal(
                         cfg.repo,
                         pr_number,
                         add=[REVIEW_NEEDED],
-                        remove=[REVIEW_PASSED, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED],
+                        remove=[REVIEW_PASSED, TIER1_SAFE_LABEL, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED],
                         cwd=wt,
                         runner=runner,
                     )
