@@ -125,6 +125,8 @@ class InitAndPortsTests(unittest.TestCase):
             wf_text = (proj / ".github/workflows/pr-auto-merge.yml").read_text(encoding="utf-8")
             self.assertIn("types: [labeled]", wf_text)
             self.assertIn("enable_tier2_auto_ship: true", wf_text)
+            scaffold_cfg = json.loads((proj / ".dev-infra.json").read_text(encoding="utf-8"))
+            self.assertEqual(scaffold_cfg["decisions"]["model"], "gemini-decision-2")
             self.assertTrue(any(c[1] == "api" and "protection" in " ".join(c) for c in gh_calls))
 
 

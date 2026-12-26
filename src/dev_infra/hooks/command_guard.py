@@ -242,6 +242,7 @@ def _validate_single_command(
             "dispatch",
             "scout",
             "autopilot",
+            "decisions",
             "deploy-watcher",
             "backup",
             "watchdog",

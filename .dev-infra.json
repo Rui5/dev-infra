@@ -51,5 +51,16 @@
   },
   "ops": {
     "auto_file_incidents": true
+  },
+  "decisions": {
+    "enabled": true,
+    "model": "gemini-decision-2",
+    "min_confidence": 0.8,
+    "risk_threshold": 0.7,
+    "enable_triage": true,
+    "enable_pre_ship_gate": true,
+    "enable_design_fast_path": true,
+    "enable_scout_filter": true,
+    "scout_min_score": 3.0
   }
 }

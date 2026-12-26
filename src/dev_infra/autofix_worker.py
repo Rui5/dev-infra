@@ -1095,6 +1095,7 @@ def triage_untriaged_issues(
     *,
     dry_run: bool = False,
     gh_bin: Optional[str] = None,
+    decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> list[dict[str, Any]]:
     """Auto-label untriaged open owner-authored issues into auto:ready or auto:design."""
@@ -1113,6 +1114,21 @@ def triage_untriaged_issues(
         "manual",
     }
     allowed = set(cfg.allowed_authors)
+    allowed_extra = {"risk:high", "risk:low", TYPE_FEATURE}
+    use_decisions = decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_triage)
+    eval_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None
+    prd_text = ""
+    if use_decisions:
+        from dev_infra import decisions
+
+        eval_fn = decisions_fn or decisions.evaluate_issue_triage
+        prd_path = Path(repo) / "docs/PRD.md"
+        if prd_path.is_file():
+            try:
+                prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:4000]
+            except OSError:
+                prd_text = ""
+
     gh = resolve_gh_bin(gh_bin) if not dry_run else ""
     triaged: list[dict[str, Any]] = []
 
@@ -1133,13 +1149,29 @@ def triage_untriaged_issues(
             target = AUTO_DESIGN
         else:
             target = AUTO_READY
+
+        extra_add: list[str] = []
+        if eval_fn is not None:
+            dec = eval_fn(cfg, item, prd_text=prd_text)
+            if isinstance(dec, dict):
+                dec_target = str(dec.get("target_label") or "").strip()
+                if dec_target in (AUTO_READY, AUTO_DESIGN):
+                    target = AUTO_DESIGN if "risk:high" in labels else dec_target
+                for lbl in (dec.get("extra_labels") or []):
+                    if isinstance(lbl, str) and lbl in allowed_extra and lbl not in labels and lbl not in extra_add:
+                        extra_add.append(lbl)
+                if "risk:high" in extra_add:
+                    target = AUTO_DESIGN
+
+        to_add = [target, *extra_add]
         issue_num = int(item.get("number", 0))
         if not dry_run:
-            _edit_issue_labels(gh, cfg.repo, issue_num, add=[target], cwd=cfg.repo_root, runner=runner)
-        raw_labels.append({"name": target})
+            _edit_issue_labels(gh, cfg.repo, issue_num, add=to_add, cwd=cfg.repo_root, runner=runner)
+        for lbl in to_add:
+            raw_labels.append({"name": lbl})
         if isinstance(item, dict):
             item["labels"] = raw_labels
-        triaged.append({"issue": issue_num, "label": target, "dry_run": dry_run})
+        triaged.append({"issue": issue_num, "label": target, "extra_labels": extra_add, "dry_run": dry_run})
     return triaged
 
 

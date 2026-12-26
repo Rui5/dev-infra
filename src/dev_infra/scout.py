@@ -109,6 +109,7 @@ def run_once(
     now: Optional[datetime] = None,
     gh_bin: Optional[str] = None,
     agy_bin: str = "agy",
+    decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Run one read-only proactive scout pass to file bounded next tasks when backlog is idle."""
@@ -239,6 +240,13 @@ def run_once(
                 scout_out = _invoke_phase(wt, cfg, "scout", prompt, agy_bin=agy_bin, runner=runner)
                 validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
 
+                use_decisions = decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_scout_filter)
+                flt_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None
+                if use_decisions:
+                    from dev_infra import decisions
+
+                    flt_fn = decisions_fn or decisions.evaluate_scout_proposal
+
                 proposals = [p for p in (scout_out.get("proposals") or []) if isinstance(p, dict)][:cap]
                 for item in proposals:
                     title = str(item.get("title") or "").strip()
@@ -247,6 +255,13 @@ def run_once(
                         continue
                     if scan_content("<content>", f"{title}\n{body}".encode("utf-8"), cfg=cfg, check_path_allowlist=False):
                         continue
+                    if flt_fn is not None:
+                        verdict = flt_fn(cfg, proposal=item, existing_titles=existing_list, prd_text=prd)
+                        if isinstance(verdict, dict):
+                            if not verdict.get("keep", True):
+                                continue
+                            if verdict.get("upgrade_risk_high"):
+                                item = {**item, "risk": "high"}
                     labels = _labels_for_proposal(item, body)
                     cmd = [gh, "issue", "create", "--repo", cfg.repo, "--title", title, "--body", body or title]
                     for lbl in labels:

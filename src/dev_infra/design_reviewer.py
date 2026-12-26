@@ -26,6 +26,7 @@ def review_design(
     design_markdown: str,
     *,
     agy_bin: str = "agy",
+    decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Validate an auto:design proposal against docs/PRD.md and docs/DECISIONS.md (strictly read-only)."""
@@ -41,13 +42,27 @@ def review_design(
         }
 
     prd = _read_optional_doc(cfg.repo_root, "docs/PRD.md")
-    decisions = _read_optional_doc(cfg.repo_root, "docs/DECISIONS.md")
+    decisions_doc = _read_optional_doc(cfg.repo_root, "docs/DECISIONS.md")
+    if decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_design_fast_path):
+        from dev_infra import decisions
+
+        fp_fn = decisions_fn or decisions.evaluate_design_fast_path
+        fast = fp_fn(
+            cfg,
+            issue=issue,
+            design_markdown=design_markdown,
+            prd_text=prd,
+            decisions_text=decisions_doc,
+        )
+        if isinstance(fast, dict) and fast.get("verdict") in ("promote", "needs_human"):
+            return fast
+
     prompt = (
         f"[Issue #{issue.get('number', 0)} | design_review] {issue.get('title', '')}\n\n"
         "Read-only check against PRD and Architecture Decisions. Do NOT edit files. "
         "Escalate to 'needs_human' if the design touches auth/secrets/migrations/paid APIs/high-risk paths. "
         "Return JSON {verdict:'promote'|'needs_human',summary,reason,child_slices:[{title,body}]}.\n\n"
-        f"PRD:\n{prd}\n\nDecisions:\n{decisions}\n\nProposal:\n{design_markdown}"
+        f"PRD:\n{prd}\n\nDecisions:\n{decisions_doc}\n\nProposal:\n{design_markdown}"
     )
     out = _invoke_phase(cfg.repo_root, cfg, "design_review", prompt, agy_bin=agy_bin, runner=runner)
     validate_diff_guardrails(cfg.repo_root, cfg, base_ref="HEAD", phase="design", runner=runner)

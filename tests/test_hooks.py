@@ -138,6 +138,11 @@ class HooksTests(unittest.TestCase):
             self.assertFalse(command_guard.is_low_risk_command("git add . && git status | cat", cfg=wt_cfg, in_worktree=True)[0])
             self.assertFalse(command_guard.is_low_risk_command("cat ../proj-data/secret.json && git status", cfg=wt_cfg, in_worktree=True)[0])
 
+            # devkit decisions read-only/dry-run allowed; live API call asks
+            self.assertTrue(command_guard.is_low_risk_command("devkit decisions status", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit decisions check --dry-run --text hi", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit decisions check --text hi", cfg=wt_cfg)[0])
+
     def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = self._make_repo_with_worktree(Path(tmp))

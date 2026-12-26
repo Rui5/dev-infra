@@ -360,14 +360,19 @@ def _finalize_review_pass(
     labels: Sequence[str],
     state_obj: dict[str, Any],
     summary_suffix: str = "",
+    semantic_gate: Optional[dict[str, Any]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Post 5-line Review Packet, apply tier label strictly before review:passed, and notify."""
     tier = classify_pr_risk_tier(changed_files, non_test_loc, labels, cfg)
+    checks_line = f"read-only `devkit reviewer` passed round {state_obj['round']} (0 blocking findings)"
+    if semantic_gate and semantic_gate.get("upgrade_to_tier1") and tier > 1:
+        tier = 1
+        reasons = ", ".join(str(r) for r in (semantic_gate.get("reasons") or []))
+        checks_line = f"{checks_line}; semantic gate escalated to Tier 1 ({reasons})"
     auto_ship = cfg.autofix.auto_ship_enabled_for_tier(tier)
     marker = REVIEW_PASSED_MARKER_FMT.format(sha=head_sha, tier=tier, round=state_obj["round"])
     gate_line = f"None (eligible for Tier {tier} auto-ship)" if auto_ship else "Owner /ship required"
-    checks_line = f"read-only `devkit reviewer` passed round {state_obj['round']} (0 blocking findings)"
     if summary_suffix:
         checks_line = f"{checks_line} — {summary_suffix}"
     packet = (
@@ -438,6 +443,7 @@ def run_once(
     gh_bin: Optional[str] = None,
     agy_bin: str = "agy",
     arbiter_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Inspect one open PR labeled review:needed in a read-only detached worktree."""
@@ -517,6 +523,7 @@ def run_once(
             target_ref = head_sha if head_sha else f"{cfg.ops.remote}/{head_branch}"
             runner(["git", "worktree", "add", "--detach", str(wt), target_ref], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
 
+            semantic_gate: Optional[dict[str, Any]] = None
             try:
                 if int(prev_state.get("round", 0)) == 0:
                     prompt = (
@@ -535,6 +542,35 @@ def run_once(
                     )
                 review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
                 validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
+                if decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_pre_ship_gate):
+                    from dev_infra import decisions
+
+                    diff_proc = runner(
+                        ["git", "diff", f"{base_ref}...HEAD"],
+                        cwd=wt,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    pr_diff = diff_proc.stdout if (diff_proc.returncode == 0 and diff_proc.stdout) else ""
+                    if not pr_diff:
+                        fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
+                        pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
+                    prd_path = wt / "docs/PRD.md"
+                    prd_text = ""
+                    if prd_path.is_file():
+                        try:
+                            prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:3000]
+                        except OSError:
+                            prd_text = ""
+                    gate_fn = decisions_fn or decisions.evaluate_pr_safety_gate
+                    semantic_gate = gate_fn(
+                        cfg,
+                        pr_title=str(selected.get("title", "")),
+                        pr_diff=pr_diff,
+                        changed_files=changed_files,
+                        prd_text=prd_text,
+                    )
             finally:
                 if wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
@@ -565,6 +601,7 @@ def run_once(
                     non_test_loc=non_test_loc,
                     labels=labels,
                     state_obj=eval_res["state"],
+                    semantic_gate=semantic_gate,
                     runner=runner,
                 )
             elif action == "request_changes":
@@ -623,6 +660,7 @@ def run_once(
                         labels=labels,
                         state_obj=waived_state,
                         summary_suffix=f"arbiter waived ({waive_note})",
+                        semantic_gate=semantic_gate,
                         runner=runner,
                     )
                 elif arbiter_res and arb_resolution == "coder_fix":

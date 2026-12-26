@@ -170,6 +170,22 @@ class OpsConfig:
 
 
 @dataclass(frozen=True)
+class DecisionsConfig:
+    enabled: bool = False
+    model: str = "gemini-decision-2"
+    endpoint: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+    timeout_seconds: float = 15.0
+    min_confidence: float = 0.80
+    risk_threshold: float = 0.70
+    max_input_chars: int = 120000
+    enable_triage: bool = True
+    enable_pre_ship_gate: bool = True
+    enable_design_fast_path: bool = True
+    enable_scout_filter: bool = True
+    scout_min_score: float = 3.0
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     repo_root: Path
     config_path: Optional[Path]
@@ -185,6 +201,7 @@ class ProjectConfig:
     roadmap: RoadmapConfig
     autofix: AutofixConfig
     ops: OpsConfig
+    decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
 
 
 def _as_str_tuple(raw: Any, field_name: str, *, allow_none: bool = False) -> Optional[tuple[str, ...]]:
@@ -199,6 +216,15 @@ def _as_positive_int(raw: Any, field_name: str) -> int:
     if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
         raise ConfigError(f"'{field_name}' must be a positive integer")
     return raw
+
+
+def _as_bounded_float(raw: Any, field_name: str, *, low: float, high: float) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(f"'{field_name}' must be a number between {low} and {high}")
+    val = float(raw)
+    if val < low or val > high:
+        raise ConfigError(f"'{field_name}' must be between {low} and {high} (got {val})")
+    return val
 
 
 def _validate_hhmm(raw: Any, field_name: str) -> str:
@@ -281,6 +307,7 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
         roadmap=RoadmapConfig(marker_prefix=slug),
         autofix=AutofixConfig(agy_project=f"{slug}-worker"),
         ops=OpsConfig(launchd_prefix=f"org.{slug}"),
+        decisions=DecisionsConfig(),
     )
 
 
@@ -619,6 +646,55 @@ def load_project_config(
         backup_lock_relpath=str(raw_ops.get("backup_lock_relpath", "backups/scheduler/job.lock")),
     )
 
+    # Decisions (Gemini Decisions API / gemini-decision-2)
+    raw_dec = raw.get("decisions") or {}
+    if not isinstance(raw_dec, dict):
+        raise ConfigError("'decisions' must be an object")
+    dec_defaults = DecisionsConfig()
+    dec_model = raw_dec.get("model", dec_defaults.model)
+    if not isinstance(dec_model, str) or not dec_model.strip():
+        raise ConfigError("'decisions.model' must be a non-empty string")
+    dec_endpoint = raw_dec.get("endpoint", dec_defaults.endpoint)
+    if not isinstance(dec_endpoint, str) or not dec_endpoint.strip().startswith("https://"):
+        raise ConfigError("'decisions.endpoint' must be an https:// URL")
+    decisions = DecisionsConfig(
+        enabled=bool(raw_dec.get("enabled", dec_defaults.enabled)),
+        model=dec_model.strip(),
+        endpoint=dec_endpoint.strip(),
+        timeout_seconds=_as_bounded_float(
+            raw_dec.get("timeout_seconds", dec_defaults.timeout_seconds),
+            "decisions.timeout_seconds",
+            low=1.0,
+            high=60.0,
+        ),
+        min_confidence=_as_bounded_float(
+            raw_dec.get("min_confidence", dec_defaults.min_confidence),
+            "decisions.min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        risk_threshold=_as_bounded_float(
+            raw_dec.get("risk_threshold", dec_defaults.risk_threshold),
+            "decisions.risk_threshold",
+            low=0.0,
+            high=1.0,
+        ),
+        max_input_chars=_as_positive_int(
+            raw_dec.get("max_input_chars", dec_defaults.max_input_chars),
+            "decisions.max_input_chars",
+        ),
+        enable_triage=bool(raw_dec.get("enable_triage", dec_defaults.enable_triage)),
+        enable_pre_ship_gate=bool(raw_dec.get("enable_pre_ship_gate", dec_defaults.enable_pre_ship_gate)),
+        enable_design_fast_path=bool(raw_dec.get("enable_design_fast_path", dec_defaults.enable_design_fast_path)),
+        enable_scout_filter=bool(raw_dec.get("enable_scout_filter", dec_defaults.enable_scout_filter)),
+        scout_min_score=_as_bounded_float(
+            raw_dec.get("scout_min_score", dec_defaults.scout_min_score),
+            "decisions.scout_min_score",
+            low=1.0,
+            high=5.0,
+        ),
+    )
+
     return ProjectConfig(
         repo_root=root,
         config_path=cfg_path,
@@ -634,6 +710,7 @@ def load_project_config(
         roadmap=roadmap,
         autofix=autofix,
         ops=ops,
+        decisions=decisions,
     )
 
 

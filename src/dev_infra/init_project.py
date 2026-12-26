@@ -163,6 +163,17 @@ def _render_dev_infra_json(
             "manual_reload_paths": ["AGENTS.md", CONFIG_FILENAME],
             "managed_agents": [f"org.{project}.watchdog", f"org.{project}.deploy"],
         },
+        "decisions": {
+            "enabled": True,
+            "model": "gemini-decision-2",
+            "min_confidence": 0.8,
+            "risk_threshold": 0.7,
+            "enable_triage": True,
+            "enable_pre_ship_gate": True,
+            "enable_design_fast_path": True,
+            "enable_scout_filter": True,
+            "scout_min_score": 3.0,
+        },
     }
     return json.dumps(payload, indent=2) + "\n"
 
