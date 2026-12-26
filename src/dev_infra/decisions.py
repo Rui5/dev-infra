@@ -36,11 +36,19 @@ def load_api_key(config_path: Optional[Path] = None) -> tuple[Optional[str], str
     if env_key:
         return env_key, "env"
     path = _resolve_config_path(config_path)
-    if not path.exists() and not path.is_symlink():
+    try:
+        present = path.exists() or path.is_symlink()
+    except PermissionError:
+        return None, "permission_denied"
+    except OSError:
+        return None, "invalid_config"
+    if not present:
         return None, "unconfigured"
     try:
         raw = json.loads(read_private(path))
-    except (OSError, ValueError, TypeError, StorageError):
+    except (OSError, ValueError, TypeError, StorageError) as exc:
+        if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+            return None, "permission_denied"
         return None, "invalid_config"
     if not isinstance(raw, dict):
         return None, "invalid_config"

@@ -330,8 +330,11 @@ def find_repo_root(start: Optional[Path] = None) -> Optional[Path]:
     if proc.returncode == 0 and proc.stdout.strip():
         return Path(proc.stdout.strip()).resolve()
     for candidate in (base, *base.parents):
-        if (candidate / CONFIG_FILENAME).is_file() or (candidate / ".git").exists():
-            return candidate.resolve()
+        try:
+            if (candidate / CONFIG_FILENAME).is_file() or (candidate / ".git").exists():
+                return candidate.resolve()
+        except PermissionError:
+            continue
     return None
 
 
@@ -405,18 +408,27 @@ def _deepcopy_dict(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def resolve_host_defaults_path(explicit: Optional[Path] = None) -> Optional[Path]:
-    """Resolve host-level defaults.json path, honoring disable and env overrides."""
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError)
+
+
+def _resolve_host_defaults_target(explicit: Optional[Path] = None) -> tuple[Optional[Path], bool]:
+    """Resolve host-level defaults.json path and whether it was explicitly requested."""
     if os.environ.get("DEV_INFRA_DISABLE_HOST_DEFAULTS") == "1":
-        return None
+        return None, False
     if explicit is not None:
-        return Path(explicit).expanduser()
+        return Path(explicit).expanduser(), True
     if "DEV_INFRA_DEFAULTS_PATH" in os.environ:
         raw_env = os.environ["DEV_INFRA_DEFAULTS_PATH"].strip()
         if not raw_env or raw_env.lower() == "none":
-            return None
-        return Path(raw_env).expanduser()
-    return DEFAULT_HOST_DEFAULTS_PATH
+            return None, True
+        return Path(raw_env).expanduser(), True
+    return DEFAULT_HOST_DEFAULTS_PATH, False
+
+
+def resolve_host_defaults_path(explicit: Optional[Path] = None) -> Optional[Path]:
+    """Resolve host-level defaults.json path, honoring disable and env overrides."""
+    return _resolve_host_defaults_target(explicit)[0]
 
 
 def validate_host_defaults_payload(raw: Any) -> dict[str, dict[str, Any]]:
@@ -444,12 +456,24 @@ def validate_host_defaults_payload(raw: Any) -> dict[str, dict[str, Any]]:
 
 def load_host_defaults(explicit: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     """Load and validate owner-only (0600) host-level defaults.json if present."""
-    path = resolve_host_defaults_path(explicit)
-    if path is None or (not path.exists() and not path.is_symlink()):
+    path, is_explicit = _resolve_host_defaults_target(explicit)
+    if path is None:
+        return {}
+    try:
+        present = path.exists() or path.is_symlink()
+    except PermissionError as exc:
+        if not is_explicit:
+            return {}
+        raise ConfigError(f"Failed to probe host defaults {path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Failed to probe host defaults {path}: {exc}") from exc
+    if not present:
         return {}
     try:
         raw = json.loads(read_private(path))
     except (OSError, ValueError, StorageError) as exc:
+        if not is_explicit and _is_permission_error(exc):
+            return {}
         raise ConfigError(f"Failed to load host defaults {path}: {exc}") from exc
     return validate_host_defaults_payload(raw)
 
@@ -667,12 +691,18 @@ def load_proceed_config(
         repo_root = find_repo_root(cwd)
         if repo_root is not None:
             primary = resolve_primary_checkout(repo_root)
-            if (primary / CONFIG_FILENAME).is_file():
+            candidates = (primary, repo_root) if primary != repo_root else (primary,)
+            for root_candidate in candidates:
                 try:
-                    cfg = load_project_config(primary, host_defaults_path=host_defaults_path)
-                    return cfg.proceed, cfg.decisions, cfg
-                except ConfigError:
-                    pass
+                    has_cfg = (root_candidate / CONFIG_FILENAME).is_file()
+                except PermissionError:
+                    continue
+                if has_cfg:
+                    try:
+                        cfg = load_project_config(root_candidate, host_defaults_path=host_defaults_path)
+                        return cfg.proceed, cfg.decisions, cfg
+                    except (ConfigError, PermissionError):
+                        pass
     try:
         host_defaults = load_host_defaults(host_defaults_path)
     except ConfigError:
