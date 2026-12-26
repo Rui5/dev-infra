@@ -1007,7 +1007,7 @@ def run_pr_revision(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Address blocking review comments on an open PR labeled review:changes-requested."""
-    from dev_infra.reviewer_worker import parse_review_state, render_review_state
+    from dev_infra.reviewer_worker import clear_reviewed_sha, parse_review_state, render_review_state
 
     cfg = load_project_config(repo)
     if not cfg.repo:
@@ -1141,6 +1141,7 @@ def run_pr_revision(
                             capture_output=True,
                             text=True,
                         )
+                        clear_reviewed_sha(cfg, pr_num)
                         _edit_pr_labels(
                             gh,
                             cfg.repo,
