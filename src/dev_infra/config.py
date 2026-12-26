@@ -14,6 +14,13 @@ from dev_infra.fs import StorageError, atomic_private_json, read_private
 
 CONFIG_FILENAME = ".dev-infra.json"
 DEFAULT_HOST_DEFAULTS_PATH = Path.home() / ".config/dev-infra/defaults.json"
+DEFAULT_NEVER_AUTO_SHIP_PATHS: tuple[str, ...] = (
+    "plugins/devkit-infra/hooks.json",
+    "src/dev_infra/fs.py",
+    "src/dev_infra/commit_safety.py",
+    "src/dev_infra/hooks/",
+    "src/dev_infra/tier1_safety.py",
+)
 INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "sync"})
 _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
     "guards": frozenset({"sensitive_path_segments", "extra_allowed_scripts"}),
@@ -109,6 +116,7 @@ class AutofixConfig:
             "design": 450,
             "design_review": 300,
             "arbiter": 300,
+            "tier1_safe_audit": 300,
             "scout": 300,
             "ci_fix": 600,
         }
@@ -132,6 +140,8 @@ class AutofixConfig:
     dispatch_interval_seconds: int = 45
     tier2_auto_ship: bool = False
     tier3_auto_ship: bool = False
+    tier1_safe_auto_ship: bool = False
+    tier1_waiver_max_non_test_loc: int = 800
     tier3_max_non_test_loc: int = 200
     design_auto_promote: bool = True
     auto_promote_roadmap: bool = True
@@ -210,6 +220,10 @@ class DecisionsConfig:
     enable_design_fast_path: bool = True
     enable_scout_filter: bool = True
     scout_min_score: float = 3.0
+    enable_tier1_safety_check: bool = True
+    tier1_min_confidence: float = 0.90
+    tier1_min_safety_score: float = 4.5
+    tier1_max_hazard_prob: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -238,6 +252,7 @@ class ProjectConfig:
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     inherit_host_defaults: bool = True
+    never_auto_ship_paths: tuple[str, ...] = DEFAULT_NEVER_AUTO_SHIP_PATHS
 
 
 def _as_str_tuple(raw: Any, field_name: str, *, allow_none: bool = False) -> Optional[tuple[str, ...]]:
@@ -344,6 +359,7 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
         autofix=AutofixConfig(agy_project=f"{slug}-worker"),
         ops=OpsConfig(launchd_prefix=f"org.{slug}"),
         decisions=DecisionsConfig(),
+        never_auto_ship_paths=DEFAULT_NEVER_AUTO_SHIP_PATHS,
     )
 
 
@@ -417,6 +433,8 @@ def starter_host_defaults() -> dict[str, Any]:
         "autofix": {
             "tier2_auto_ship": True,
             "tier3_auto_ship": True,
+            "tier1_safe_auto_ship": True,
+            "tier1_waiver_max_non_test_loc": 800,
             "tier3_max_non_test_loc": 200,
             "design_auto_promote": True,
             "auto_promote_roadmap": True,
@@ -440,6 +458,10 @@ def starter_host_defaults() -> dict[str, Any]:
             "enable_design_fast_path": True,
             "enable_scout_filter": True,
             "scout_min_score": 3.0,
+            "enable_tier1_safety_check": True,
+            "tier1_min_confidence": 0.9,
+            "tier1_min_safety_score": 4.5,
+            "tier1_max_hazard_prob": 0.15,
         },
         "sync": {
             "enabled": True,
@@ -617,6 +639,9 @@ def load_project_config(
     high_risk_paths = _as_str_tuple(
         raw.get("high_risk_paths", ["AGENTS.md", CONFIG_FILENAME, "configs/"]), "high_risk_paths"
     ) or ()
+    never_auto_ship_paths = _as_str_tuple(
+        raw.get("never_auto_ship_paths", list(DEFAULT_NEVER_AUTO_SHIP_PATHS)), "never_auto_ship_paths"
+    ) or ()
 
     # Roadmap
     raw_rm = raw.get("roadmap") or {}
@@ -714,6 +739,10 @@ def load_project_config(
         ),
         tier2_auto_ship=bool(raw_af.get("tier2_auto_ship", False)),
         tier3_auto_ship=bool(raw_af.get("tier3_auto_ship", False)),
+        tier1_safe_auto_ship=bool(raw_af.get("tier1_safe_auto_ship", False)),
+        tier1_waiver_max_non_test_loc=_as_positive_int(
+            raw_af.get("tier1_waiver_max_non_test_loc", 800), "autofix.tier1_waiver_max_non_test_loc"
+        ),
         tier3_max_non_test_loc=_as_positive_int(
             raw_af.get("tier3_max_non_test_loc", 200), "autofix.tier3_max_non_test_loc"
         ),
@@ -872,6 +901,27 @@ def load_project_config(
             low=1.0,
             high=5.0,
         ),
+        enable_tier1_safety_check=bool(
+            raw_dec.get("enable_tier1_safety_check", dec_defaults.enable_tier1_safety_check)
+        ),
+        tier1_min_confidence=_as_bounded_float(
+            raw_dec.get("tier1_min_confidence", dec_defaults.tier1_min_confidence),
+            "decisions.tier1_min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        tier1_min_safety_score=_as_bounded_float(
+            raw_dec.get("tier1_min_safety_score", dec_defaults.tier1_min_safety_score),
+            "decisions.tier1_min_safety_score",
+            low=1.0,
+            high=5.0,
+        ),
+        tier1_max_hazard_prob=_as_bounded_float(
+            raw_dec.get("tier1_max_hazard_prob", dec_defaults.tier1_max_hazard_prob),
+            "decisions.tier1_max_hazard_prob",
+            low=0.0,
+            high=1.0,
+        ),
     )
 
     # Sync (managed workflow fan-out)
@@ -906,6 +956,7 @@ def load_project_config(
         decisions=decisions,
         sync=sync_cfg,
         inherit_host_defaults=inherit_host_defaults,
+        never_auto_ship_paths=never_auto_ship_paths,
     )
 
 

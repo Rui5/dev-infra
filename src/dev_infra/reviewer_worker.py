@@ -12,11 +12,13 @@ import sys
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from dev_infra import tier1_safety
 from dev_infra.autofix_worker import (
     AUTO_NEEDS_HUMAN,
     REVIEW_CHANGES_REQUESTED,
     REVIEW_NEEDED,
     REVIEW_PASSED,
+    TIER1_SAFE_LABEL,
     TIER2_LABEL,
     TIER3_LABEL,
     TYPE_FEATURE,
@@ -369,6 +371,7 @@ def _finalize_review_pass(
     state_obj: dict[str, Any],
     summary_suffix: str = "",
     semantic_gate: Optional[dict[str, Any]] = None,
+    tier1_analysis: Optional[dict[str, Any]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Post 5-line Review Packet, apply tier label strictly before review:passed, and notify."""
@@ -378,29 +381,46 @@ def _finalize_review_pass(
         tier = 1
         reasons = ", ".join(str(r) for r in (semantic_gate.get("reasons") or []))
         checks_line = f"{checks_line}; semantic gate escalated to Tier 1 ({reasons})"
-    auto_ship = cfg.autofix.auto_ship_enabled_for_tier(tier)
-    marker = REVIEW_PASSED_MARKER_FMT.format(sha=head_sha, tier=tier, round=state_obj["round"])
-    gate_line = f"None (eligible for Tier {tier} auto-ship)" if auto_ship else "Owner /ship required"
+
+    tier1_waived = (
+        tier == 1
+        and tier1_analysis is not None
+        and tier1_analysis.get("decision") == "auto_waive_safe"
+    )
+    if tier1_waived:
+        tier_marker = "1-safe"
+        auto_ship = True
+        gate_line = "None (Tier 1 safe waiver: deterministic + adversarial audit + gemini-decision-2 cleared)"
+    else:
+        tier_marker = str(tier)
+        auto_ship = cfg.autofix.auto_ship_enabled_for_tier(tier)
+        gate_line = f"None (eligible for Tier {tier} auto-ship)" if auto_ship else "Owner /ship required"
+
+    marker = REVIEW_PASSED_MARKER_FMT.format(sha=head_sha, tier=tier_marker, round=state_obj["round"])
     if summary_suffix:
         checks_line = f"{checks_line} — {summary_suffix}"
+    brief_block = f"\n\n{tier1_safety.format_tier1_brief(tier1_analysis)}" if (tier == 1 and tier1_analysis) else ""
     packet = (
         "## 5-Line Review Packet\n\n"
         f"1. **PR #{pr_num}:** {pr_title} ({len(changed_files)} file(s), {non_test_loc} non-test LOC)\n"
-        f"2. **Risk tier:** Tier {tier}\n"
+        f"2. **Risk tier:** {'Tier 1 (tier:1-safe waived)' if tier1_waived else f'Tier {tier}'}\n"
         f"3. **Checks:** {checks_line}\n"
         f"4. **Manual gates:** {gate_line}\n"
-        "5. **Rollback:** `git revert <merge-commit>`\n\n"
+        "5. **Rollback:** `git revert <merge-commit>`"
+        f"{brief_block}\n\n"
         f"{marker}\n{render_review_state(state_obj)}"
     )
     runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", packet], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
 
     # Two-step race-free labeling: set exact tier label before review:passed triggers CI.
     if tier == 3:
-        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL, TIER1_SAFE_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
     elif tier == 2:
-        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL, TIER1_SAFE_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+    elif tier1_waived:
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER1_SAFE_LABEL], remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
     else:
-        _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER1_SAFE_LABEL, TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
 
     _edit_pr_labels(
         gh,
@@ -413,8 +433,13 @@ def _finalize_review_pass(
         runner=runner,
     )
     if auto_ship:
+        note = (
+            f"PR #{pr_num} passed Tier 1 safe waiver (tier:1-safe, auto-ship eligible)."
+            if tier1_waived
+            else f"PR #{pr_num} passed Tier {tier} review (auto-ship eligible)."
+        )
         send_ops_notification(
-            f"PR #{pr_num} passed Tier {tier} review (auto-ship eligible).",
+            note,
             project=cfg.project,
             source="reviewer",
             severity="info",
@@ -425,8 +450,11 @@ def _finalize_review_pass(
             runner=runner,
         )
     else:
+        focus_suffix = ""
+        if tier == 1 and tier1_analysis:
+            focus_suffix = f" ({tier1_safety.format_tier1_notify_summary(tier1_analysis)})"
         send_ops_notification(
-            f"PR #{pr_num} passed Tier {tier} review; awaiting /ship.",
+            f"PR #{pr_num} passed Tier {tier} review; awaiting /ship.{focus_suffix}",
             project=cfg.project,
             source="reviewer",
             severity="action",
@@ -441,7 +469,11 @@ def _finalize_review_pass(
             ],
             runner=runner,
         )
-    return {"project": cfg.project, "state": "review_passed", "pr": pr_num, "tier": tier, "sha": head_sha, "ts": _now_iso()}
+    out: dict[str, Any] = {"project": cfg.project, "state": "review_passed", "pr": pr_num, "tier": tier, "sha": head_sha, "ts": _now_iso()}
+    if tier1_waived:
+        out["tier1_waived"] = True
+        out["tier_label"] = TIER1_SAFE_LABEL
+    return out
 
 
 def run_once(
@@ -453,6 +485,8 @@ def run_once(
     agy_bin: str = "agy",
     arbiter_fn: Optional[Callable[..., dict[str, Any]]] = None,
     decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
+    tier1_audit_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    tier1_decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Inspect one open PR labeled review:needed in a read-only detached worktree."""
@@ -535,6 +569,8 @@ def run_once(
                 runner(["git", "worktree", "add", "--detach", str(wt), target_ref], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
 
                 semantic_gate: Optional[dict[str, Any]] = None
+                tier1_analysis: Optional[dict[str, Any]] = None
+                eval_res: dict[str, Any] = {}
                 try:
                     if int(prev_state.get("round", 0)) == 0:
                         revise_ctx = str(prev_state.get("owner_revise_context") or "").strip()
@@ -555,27 +591,29 @@ def run_once(
                         )
                     review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
                     validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
+
+                    diff_proc = runner(
+                        ["git", "diff", f"{base_ref}...HEAD"],
+                        cwd=wt,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    pr_diff = diff_proc.stdout if (diff_proc.returncode == 0 and diff_proc.stdout) else ""
+                    if not pr_diff:
+                        fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
+                        pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
+                    prd_path = wt / "docs/PRD.md"
+                    prd_text = ""
+                    if prd_path.is_file():
+                        try:
+                            prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:3000]
+                        except OSError:
+                            prd_text = ""
+
                     if decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_pre_ship_gate):
                         from dev_infra import decisions
 
-                        diff_proc = runner(
-                            ["git", "diff", f"{base_ref}...HEAD"],
-                            cwd=wt,
-                            check=False,
-                            capture_output=True,
-                            text=True,
-                        )
-                        pr_diff = diff_proc.stdout if (diff_proc.returncode == 0 and diff_proc.stdout) else ""
-                        if not pr_diff:
-                            fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
-                            pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
-                        prd_path = wt / "docs/PRD.md"
-                        prd_text = ""
-                        if prd_path.is_file():
-                            try:
-                                prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:3000]
-                            except OSError:
-                                prd_text = ""
                         gate_fn = decisions_fn or decisions.evaluate_pr_safety_gate
                         semantic_gate = gate_fn(
                             cfg,
@@ -584,20 +622,89 @@ def run_once(
                             changed_files=changed_files,
                             prd_text=prd_text,
                         )
+
+                    eval_res = evaluate_review_round(
+                        prev_state,
+                        review_out,
+                        head_sha=head_sha,
+                        max_rounds=cfg.autofix.max_review_rounds,
+                        max_stall_rounds=cfg.autofix.max_stall_rounds,
+                    )
+                    if eval_res["action"] == "pass":
+                        tentative_tier = classify_pr_risk_tier(changed_files, non_test_loc, labels, cfg)
+                        if semantic_gate and semantic_gate.get("upgrade_to_tier1") and tentative_tier > 1:
+                            tentative_tier = 1
+                        if tentative_tier == 1:
+                            tier1_analysis = tier1_safety.evaluate_tier1_pr(
+                                wt,
+                                cfg,
+                                pr_num=pr_num,
+                                pr_title=str(selected.get("title", "")),
+                                changed_files=changed_files,
+                                non_test_loc=non_test_loc,
+                                labels=labels,
+                                pr_diff=pr_diff,
+                                prd_text=prd_text,
+                                semantic_gate=semantic_gate,
+                                base_ref=target_ref,
+                                agy_bin=agy_bin,
+                                audit_fn=tier1_audit_fn,
+                                decisions_fn=tier1_decisions_fn,
+                                runner=runner,
+                            )
                 finally:
                     if wt is not None and wt.exists():
                         runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
 
-                eval_res = evaluate_review_round(
-                    prev_state,
-                    review_out,
-                    head_sha=head_sha,
-                    max_rounds=cfg.autofix.max_review_rounds,
-                    max_stall_rounds=cfg.autofix.max_stall_rounds,
-                )
                 action = eval_res["action"]
 
-                if action == "pass":
+                if action == "pass" and tier1_analysis is not None and tier1_analysis.get("decision") == "block_and_fix":
+                    blocked_findings: list[dict[str, Any]] = []
+                    for idx, item in enumerate(tier1_analysis.get("blocking_findings") or [], start=1):
+                        blocked_findings.append(
+                            {
+                                "id": f"F{idx}",
+                                "category": str(item.get("category") or "security_privacy"),
+                                "summary": str(item.get("summary") or "Tier 1 safety hazard"),
+                                "file": str(item.get("file") or ""),
+                                "verify": "Remove hazard and re-run Tier 1 safety analysis",
+                                "severity": "blocking",
+                            }
+                        )
+                    blocked_state = dict(eval_res["state"])
+                    blocked_state["open_findings"] = blocked_findings
+                    blocked_state["last_open_count"] = len(blocked_findings)
+                    body = (
+                        f"### Reviewer Round {blocked_state['round']} — Blocked by Tier 1 Safety Gate\n\n"
+                        "Concrete safety hazards were detected; routed back to Coder without paging human.\n\n"
+                        + "\n".join(
+                            f"- **{item['id']}** `[{item['category']}]`: {item['summary']}"
+                            + (f" (`{item['file']}`)" if item.get("file") else "")
+                            for item in blocked_findings
+                        )
+                        + f"\n\n{tier1_safety.format_tier1_brief(tier1_analysis)}\n\n"
+                        + render_review_state(blocked_state)
+                    )
+                    runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", body], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+                    _edit_pr_labels(
+                        gh,
+                        cfg.repo,
+                        pr_num,
+                        add=[REVIEW_CHANGES_REQUESTED],
+                        remove=[REVIEW_NEEDED, TIER1_SAFE_LABEL],
+                        cwd=cfg.repo_root,
+                        strict=True,
+                        runner=runner,
+                    )
+                    status = {
+                        "project": cfg.project,
+                        "state": "tier1_blocked_for_fix",
+                        "pr": pr_num,
+                        "blocking_count": len(blocked_findings),
+                        "sha": head_sha,
+                        "ts": _now_iso(),
+                    }
+                elif action == "pass":
                     status = _finalize_review_pass(
                         cfg=cfg,
                         gh=gh,
@@ -610,6 +717,7 @@ def run_once(
                         labels=labels,
                         state_obj=eval_res["state"],
                         semantic_gate=semantic_gate,
+                        tier1_analysis=tier1_analysis,
                         runner=runner,
                     )
                 elif action == "request_changes":

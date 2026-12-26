@@ -530,6 +530,146 @@ def evaluate_scout_proposal(
     }
 
 
+def evaluate_tier1_safety_check(
+    cfg: ProjectConfig,
+    *,
+    pr_title: str,
+    pr_diff: str,
+    changed_files: Sequence[str],
+    det_triggers: Sequence[str] = (),
+    det_hard_blocks: Sequence[str] = (),
+    prd_text: str = "",
+    api_key: Optional[str] = None,
+    config_path: Optional[Path] = None,
+    transport: Optional[TransportFn] = None,
+) -> Optional[dict[str, Any]]:
+    """Stage 5: Calibrated Tier 1 safety check deciding auto_waive_safe vs require_human vs block_and_fix."""
+    if not (cfg.decisions.enabled and cfg.decisions.enable_tier1_safety_check):
+        return None
+    input_text = (
+        f"Project: {cfg.project}\n"
+        f"PR Title: {pr_title}\n"
+        f"Changed files: {', '.join(changed_files)}\n"
+        f"Deterministic triggers: {', '.join(det_triggers) or 'none'}\n"
+        f"Deterministic hard blocks: {', '.join(det_hard_blocks) or 'none'}\n"
+        f"PRD:\n{prd_text[:3000]}\n\n"
+        f"Diff:\n{pr_diff}"
+    )
+    score_criteria = {
+        "1": "Dangerous / exploitable / irreversible data or security risk",
+        "2": "High risk with significant blast radius or missing safety guarantees",
+        "3": "Moderate risk requiring careful human inspection",
+        "4": "Low risk and reversible, minor ambiguity worth noting",
+        "5": "Trivially reversible, zero security/privilege/data risk, strictly bounded",
+    }
+    questions = {
+        "is_trivially_reversible": {
+            "type": "noul",
+            "instructions": "Can this change be completely and cleanly undone with a single git revert without lasting side effects?",
+        },
+        "introduces_security_or_privilege_regression": {
+            "type": "noul",
+            "instructions": "Does this diff weaken guards, access checks, permissions, input validation, or secret handling?",
+        },
+        "touches_auth_secrets_or_financial_data": {
+            "type": "noul",
+            "instructions": "Does this diff touch authentication, authorization, credentials, secrets, billing, tax, or financial ledger logic?",
+        },
+        "has_irreversible_data_or_external_effect": {
+            "type": "noul",
+            "instructions": "Does this diff perform irreversible data loss, destructive migration, or external state mutation?",
+        },
+        "workflow_or_ci_privilege_escalation": {
+            "type": "noul",
+            "instructions": "Does this diff expand CI/GitHub Actions privileges, triggers (e.g. pull_request_target), or secret access?",
+        },
+        "safety_score": {
+            "type": "score",
+            "instructions": "Rate overall safety and reversibility of auto-merging this Tier 1 PR without human review.",
+            "criteria": score_criteria,
+        },
+        "tier1_decision": {
+            "type": "choice",
+            "instructions": "Should this Tier 1 PR be auto-waived, held for human review, or blocked for fixes?",
+            "criteria": {
+                "auto_waive_safe": "Trivially reversible, zero security/privilege/auth/data risk, safe to auto-ship.",
+                "require_human": "Needs targeted human judgment or touches sensitive areas without clear violation.",
+                "block_and_fix": "Contains a concrete security, privilege, guard-weakening, or destructive hazard that must be fixed.",
+            },
+        },
+    }
+    res = create_decisions(
+        input_text,
+        questions,
+        cfg=cfg,
+        api_key=api_key,
+        config_path=config_path,
+        transport=transport,
+    )
+    if not res.get("ok"):
+        return None
+
+    answers = res["answers"]
+    min_conf = cfg.decisions.tier1_min_confidence
+    min_score = cfg.decisions.tier1_min_safety_score
+    max_hazard = cfg.decisions.tier1_max_hazard_prob
+    risk_thr = cfg.decisions.risk_threshold
+    base_conf = cfg.decisions.min_confidence
+
+    hazard_keys = (
+        "introduces_security_or_privilege_regression",
+        "touches_auth_secrets_or_financial_data",
+        "has_irreversible_data_or_external_effect",
+        "workflow_or_ci_privilege_escalation",
+    )
+    hazard_probs = {k: _answer_float(answers.get(k), "noul", default=1.0) for k in hazard_keys}
+    block_reasons: list[str] = []
+    for k in hazard_keys:
+        ans = answers.get(k)
+        if hazard_probs[k] >= risk_thr and _answer_float(ans, "confidence") >= base_conf:
+            block_reasons.append(f"{k}={hazard_probs[k]:.2f}")
+
+    dec_ans = answers.get("tier1_decision")
+    dec_choice = _answer_str(dec_ans, "choice")
+    dec_conf = _answer_float(dec_ans, "confidence")
+    if dec_choice == "block_and_fix" and dec_conf >= base_conf:
+        block_reasons.append(f"tier1_decision=block_and_fix ({dec_conf:.2f})")
+
+    rev_ans = answers.get("is_trivially_reversible")
+    rev_prob = _answer_float(rev_ans, "noul", default=0.0)
+    rev_conf = _answer_float(rev_ans, "confidence")
+    safety_score = _answer_float(answers.get("safety_score"), "score", default=0.0)
+
+    fail_reasons: list[str] = []
+    if dec_choice != "auto_waive_safe":
+        fail_reasons.append(f"decision_choice:{dec_choice or 'missing'}")
+    if dec_conf < min_conf:
+        fail_reasons.append(f"decision_confidence:{dec_conf:.2f}<{min_conf:.2f}")
+    if safety_score < min_score:
+        fail_reasons.append(f"safety_score:{safety_score:.2f}<{min_score:.2f}")
+    if rev_prob < (1.0 - max_hazard) or rev_conf < min_conf:
+        fail_reasons.append(f"reversibility:{rev_prob:.2f}@{rev_conf:.2f}")
+    for k in hazard_keys:
+        h_conf = _answer_float(answers.get(k), "confidence")
+        if hazard_probs[k] > max_hazard or h_conf < base_conf:
+            fail_reasons.append(f"hazard_{k}:{hazard_probs[k]:.2f}@{h_conf:.2f}")
+
+    block_and_fix = bool(block_reasons)
+    safe_to_waive = (not block_and_fix) and (not fail_reasons)
+    return {
+        "safe_to_waive": safe_to_waive,
+        "block_and_fix": block_and_fix,
+        "safety_score": safety_score,
+        "decision_choice": dec_choice,
+        "decision_confidence": dec_conf,
+        "reversible_prob": rev_prob,
+        "hazard_probs": hazard_probs,
+        "block_reasons": block_reasons,
+        "fail_reasons": fail_reasons,
+        "answers": answers,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Gemini Decisions API (gemini-decision-2) integration CLI.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -544,6 +684,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_check.add_argument("--questions-json", default=None)
     p_check.add_argument("--config", default=None)
     p_check.add_argument("--dry-run", action="store_true")
+
+    p_t1 = sub.add_parser("tier1-check", help="Analyze a local diff or PR against Tier 1 safety gates")
+    p_t1.add_argument("--repo", default=".")
+    p_t1.add_argument("--base", default=None)
+    p_t1.add_argument("--pr", type=int, default=None)
+    p_t1.add_argument("--config", default=None)
+    p_t1.add_argument("--dry-run", action="store_true")
+    p_t1.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     cfg = load_project_config(Path(args.repo).resolve())
@@ -560,6 +708,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "endpoint": cfg.decisions.endpoint,
                     "min_confidence": cfg.decisions.min_confidence,
                     "risk_threshold": cfg.decisions.risk_threshold,
+                    "tier1_min_confidence": cfg.decisions.tier1_min_confidence,
+                    "tier1_min_safety_score": cfg.decisions.tier1_min_safety_score,
+                    "tier1_max_hazard_prob": cfg.decisions.tier1_max_hazard_prob,
                     "key_configured": bool(key),
                     "key_source": source,
                     "stages": {
@@ -567,12 +718,122 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "pre_ship_gate": cfg.decisions.enable_pre_ship_gate,
                         "design_fast_path": cfg.decisions.enable_design_fast_path,
                         "scout_filter": cfg.decisions.enable_scout_filter,
+                        "tier1_safety_check": cfg.decisions.enable_tier1_safety_check,
                     },
                 },
                 indent=2,
             )
         )
         return 0
+
+    if args.cmd == "tier1-check":
+        import subprocess
+
+        from dev_infra import tier1_safety
+        from dev_infra.config import matches_any_path
+        from dev_infra.ship_pr import resolve_gh_bin
+
+        base_ref = args.base or cfg.default_branch
+        pr_title = f"diff against {base_ref}"
+        labels: list[str] = []
+        changed_files: list[str] = []
+        non_test_loc = 0
+        pr_diff = ""
+
+        if args.pr is not None:
+            if not cfg.repo:
+                print(json.dumps({"error": "missing_repo_slug"}))
+                return 1
+            gh = resolve_gh_bin()
+            view_proc = subprocess.run(
+                [gh, "pr", "view", str(args.pr), "--repo", cfg.repo, "--json", "title,labels,files"],
+                cwd=cfg.repo_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            pr_meta = json.loads(view_proc.stdout or "{}")
+            pr_title = str(pr_meta.get("title") or pr_title)
+            labels = [lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (pr_meta.get("labels") or [])]
+            files = pr_meta.get("files") or []
+            changed_files = [str(f.get("path") or "") for f in files if isinstance(f, dict) and f.get("path")]
+            non_test_loc = sum(
+                (int(f.get("additions") or 0) + int(f.get("deletions") or 0))
+                for f in files
+                if isinstance(f, dict) and not matches_any_path(str(f.get("path") or ""), cfg.autofix.test_path_prefixes)
+            )
+            diff_proc = subprocess.run(
+                [gh, "pr", "diff", str(args.pr), "--repo", cfg.repo],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            pr_diff = diff_proc.stdout if diff_proc.returncode == 0 else ""
+        else:
+            names_proc = subprocess.run(
+                ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            changed_files = [ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+            numstat_proc = subprocess.run(
+                ["git", "diff", "--numstat", f"{base_ref}...HEAD"],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            for ln in (numstat_proc.stdout or "").splitlines():
+                parts = ln.split("\t")
+                if len(parts) < 3 or matches_any_path(parts[2], cfg.autofix.test_path_prefixes):
+                    continue
+                if parts[0].isdigit():
+                    non_test_loc += int(parts[0])
+                if parts[1].isdigit():
+                    non_test_loc += int(parts[1])
+            diff_proc = subprocess.run(
+                ["git", "diff", f"{base_ref}...HEAD"],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            pr_diff = diff_proc.stdout if diff_proc.returncode == 0 else ""
+
+        det = tier1_safety.scan_tier1_hazards(changed_files, pr_diff, labels, non_test_loc, cfg)
+        dec = None
+        if not args.dry_run:
+            dec = evaluate_tier1_safety_check(
+                cfg,
+                pr_title=pr_title,
+                pr_diff=pr_diff,
+                changed_files=changed_files,
+                det_triggers=det["triggers"],
+                det_hard_blocks=det["hard_blocks"],
+                config_path=cfg_path,
+            )
+        decision = (
+            "block_and_fix"
+            if (det["block_and_fix_hazards"] or (dec is not None and dec.get("block_and_fix")))
+            else "require_human"
+        )
+        payload = {
+            "dry_run": args.dry_run,
+            "decision": decision,
+            "changed_files": changed_files,
+            "non_test_loc": non_test_loc,
+            "deterministic": det,
+            "decisions": dec,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            audit_stub = {"safety_verdict": "skipped_cli", "reversibility": "unknown", "risk_summary": "CLI tier1-check (no agy audit run)"}
+            print(tier1_safety.format_tier1_brief({"decision": decision, "deterministic": det, "audit": audit_stub, "decisions": dec}))
+        return 1 if decision == "block_and_fix" else 0
 
     questions = (
         json.loads(args.questions_json)

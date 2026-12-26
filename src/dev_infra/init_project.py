@@ -12,7 +12,7 @@ import sys
 from typing import Any, Callable, Optional, Sequence
 
 from dev_infra import ports
-from dev_infra.config import CONFIG_FILENAME
+from dev_infra.config import CONFIG_FILENAME, DEFAULT_NEVER_AUTO_SHIP_PATHS
 from dev_infra.fs import private_directory
 from dev_infra.ship_pr import resolve_gh_bin
 
@@ -30,6 +30,7 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("review:needed", "1d76db", "Draft PR awaiting read-only reviewer"),
     ("review:changes-requested", "e99695", "Blocking review checklist remains open"),
     ("review:passed", "0e8a16", "Read-only reviewer passed with 0 blocking items"),
+    ("tier:1-safe", "5319e7", "Tier 1 PR cleared by multi-layer safety analysis & decision gate"),
     ("tier:2", "fbca04", "Standard feature PR eligible for Tier 2 auto-ship"),
     ("tier:3", "0e8a16", "Low-risk PR eligible for Tier 3 auto-ship"),
     ("auto:scout", "006b75", "Filed proactively by idle-time devkit scout"),
@@ -121,6 +122,7 @@ def _render_dev_infra_json(
             "smoke": smoke_cmd,
         },
         "high_risk_paths": ["AGENTS.md", CONFIG_FILENAME, "configs/"],
+        "never_auto_ship_paths": list(DEFAULT_NEVER_AUTO_SHIP_PATHS),
         "roadmap": {
             "path": "docs/ROADMAP.md",
             "marker_prefix": project,
@@ -138,6 +140,8 @@ def _render_dev_infra_json(
             "dispatch_interval_seconds": 45,
             "tier2_auto_ship": True,
             "tier3_auto_ship": True,
+            "tier1_safe_auto_ship": True,
+            "tier1_waiver_max_non_test_loc": 800,
             "tier3_max_non_test_loc": 200,
             "design_auto_promote": True,
             "auto_promote_roadmap": True,
@@ -176,6 +180,10 @@ def _render_dev_infra_json(
             "enable_design_fast_path": True,
             "enable_scout_filter": True,
             "scout_min_score": 3.0,
+            "enable_tier1_safety_check": True,
+            "tier1_min_confidence": 0.9,
+            "tier1_min_safety_score": 4.5,
+            "tier1_max_hazard_prob": 0.15,
         },
     }
     return json.dumps(payload, indent=2) + "\n"
@@ -507,10 +515,13 @@ def render_managed_workflows(
     verify_command: str = "python3 -m unittest discover -s tests",
     high_risk_paths: Sequence[str] = ("AGENTS.md", CONFIG_FILENAME, "configs/"),
     test_path_prefixes: Sequence[str] = ("tests/",),
+    enable_tier1_safe_auto_ship: bool = False,
     enable_tier2_auto_ship: bool = True,
     enable_tier3_auto_ship: bool = True,
+    tier1_waiver_max_non_test_loc: int = 800,
     tier2_max_non_test_loc: int = 400,
     tier3_max_non_test_loc: int = 200,
+    never_auto_ship_paths: Sequence[str] = DEFAULT_NEVER_AUTO_SHIP_PATHS,
     with_roadmap_sync: bool = True,
     roadmap_path: str = "docs/ROADMAP.md",
     auto_create_issues: bool = True,
@@ -519,10 +530,12 @@ def render_managed_workflows(
     """Render canonical managed GitHub Actions caller workflows for a project."""
     infra_repo, _, ref = infra_ref.partition("@")
     ref = ref or "main"
+    t1_safe_flag = "true" if enable_tier1_safe_auto_ship else "false"
     t2_flag = "true" if enable_tier2_auto_ship else "false"
     t3_flag = "true" if enable_tier3_auto_ship else "false"
     auto_create_flag = "true" if auto_create_issues else "false"
     high_risk_json = json.dumps(list(high_risk_paths), separators=(",", ":"))
+    never_auto_ship_json = json.dumps(list(never_auto_ship_paths), separators=(",", ":"))
     test_prefixes_json = json.dumps(list(test_path_prefixes), separators=(",", ":"))
 
     if self_infra_repo:
@@ -544,11 +557,14 @@ def render_managed_workflows(
         merge_with_lines.append("      roadmap_workflow: sync-roadmap-issues.yml")
     merge_with_lines.extend(
         [
+            f"      enable_tier1_safe_auto_ship: {t1_safe_flag}",
             f"      enable_tier2_auto_ship: {t2_flag}",
             f"      enable_tier3_auto_ship: {t3_flag}",
+            f"      tier1_waiver_max_non_test_loc: {int(tier1_waiver_max_non_test_loc)}",
             f"      tier2_max_non_test_loc: {int(tier2_max_non_test_loc)}",
             f"      tier3_max_non_test_loc: {int(tier3_max_non_test_loc)}",
             f"      high_risk_paths_json: {_yaml_single_quote(high_risk_json)}",
+            f"      never_auto_ship_paths_json: {_yaml_single_quote(never_auto_ship_json)}",
             f"      test_path_prefixes_json: {_yaml_single_quote(test_prefixes_json)}",
         ]
     )
@@ -684,6 +700,7 @@ def scaffold_project(
         render_managed_workflows(
             owner=owner,
             infra_ref=infra_ref,
+            enable_tier1_safe_auto_ship=True,
             with_roadmap_sync=with_roadmap_sync,
         )
     )

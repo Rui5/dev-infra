@@ -142,6 +142,8 @@ class HooksTests(unittest.TestCase):
             self.assertTrue(command_guard.is_low_risk_command("devkit decisions status", cfg=wt_cfg)[0])
             self.assertTrue(command_guard.is_low_risk_command("devkit decisions check --dry-run --text hi", cfg=wt_cfg)[0])
             self.assertFalse(command_guard.is_low_risk_command("devkit decisions check --text hi", cfg=wt_cfg)[0])
+            self.assertTrue(command_guard.is_low_risk_command("devkit decisions tier1-check --dry-run", cfg=wt_cfg)[0])
+            self.assertFalse(command_guard.is_low_risk_command("devkit decisions tier1-check", cfg=wt_cfg)[0])
 
             # devkit fleet read-only allowed; mutating flags/subcommands ask
             self.assertTrue(command_guard.is_low_risk_command("devkit fleet sync", cfg=wt_cfg)[0])

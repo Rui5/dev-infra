@@ -31,6 +31,7 @@
     "eval": null
   },
   "high_risk_paths": ["AGENTS.md", ".dev-infra.json", "plugins/devkit-infra/hooks.json", "src/dev_infra/fs.py"],
+  "never_auto_ship_paths": ["plugins/devkit-infra/hooks.json", "src/dev_infra/fs.py", "src/dev_infra/commit_safety.py", "src/dev_infra/hooks/", "src/dev_infra/tier1_safety.py"],
   "roadmap": {
     "path": "docs/ROADMAP.md",
     "marker_prefix": "dev-infra"
@@ -38,6 +39,8 @@
   "autofix": {
     "tier2_auto_ship": true,
     "tier3_auto_ship": true,
+    "tier1_safe_auto_ship": true,
+    "tier1_waiver_max_non_test_loc": 800,
     "tier3_max_non_test_loc": 200,
     "max_non_test_loc": 400,
     "design_auto_promote": true,
@@ -61,6 +64,10 @@
     "enable_pre_ship_gate": true,
     "enable_design_fast_path": true,
     "enable_scout_filter": true,
-    "scout_min_score": 3.0
+    "scout_min_score": 3.0,
+    "enable_tier1_safety_check": true,
+    "tier1_min_confidence": 0.9,
+    "tier1_min_safety_score": 4.5,
+    "tier1_max_hazard_prob": 0.15
   }
 }

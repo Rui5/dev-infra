@@ -42,6 +42,7 @@ TYPE_FEATURE = "type:feature"
 REVIEW_NEEDED = "review:needed"
 REVIEW_CHANGES_REQUESTED = "review:changes-requested"
 REVIEW_PASSED = "review:passed"
+TIER1_SAFE_LABEL = "tier:1-safe"
 TIER2_LABEL = "tier:2"
 TIER3_LABEL = "tier:3"
 AUTO_SCOUT = "auto:scout"
@@ -304,7 +305,7 @@ def build_agy_command(
     elif phase == "scout":
         model = cfg.autofix.scout_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.scout_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
-    elif phase == "arbiter":
+    elif phase in ("arbiter", "tier1_safe_audit"):
         model = cfg.autofix.arbiter_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.arbiter_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
     else:
