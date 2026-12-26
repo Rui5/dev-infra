@@ -22,6 +22,7 @@ from dev_infra.autofix_worker import (
     TYPE_FEATURE,
     _edit_pr_labels,
     _invoke_phase,
+    _sanitize_error_comment,
     validate_diff_guardrails,
 )
 from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
@@ -235,10 +236,15 @@ def evaluate_review_round(
             remaining.append(item)
 
     new_reg_blocking, non_blocking = classify_findings(round_output.get("new_regressions") or [])
+    all_seen_ids = (
+        set(prev_open_by_id.keys())
+        | {str(fid) for fid in resolved_history}
+        | {str(fid) for fid in reopened_counts.keys()}
+    )
     existing_nums = [
         int(m.group(1))
-        for item in list(prev_open_by_id.values())
-        for m in [re.fullmatch(r"F(\d+)", str(item.get("id", "")))]
+        for fid in all_seen_ids
+        for m in [re.fullmatch(r"F(\d+)", fid)]
         if m
     ]
     next_id = max(existing_nums, default=0) + 1
@@ -264,6 +270,8 @@ def evaluate_review_round(
         "stall_rounds": stall_rounds,
         "last_open_count": len(remaining),
     }
+    if prev_state.get("arbiter_extended"):
+        new_state["arbiter_extended"] = True
 
     if oscillation_hit:
         return {
@@ -388,11 +396,11 @@ def _finalize_review_pass(
 
     # Two-step race-free labeling: set exact tier label before review:passed triggers CI.
     if tier == 3:
-        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL], cwd=cfg.repo_root, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
     elif tier == 2:
-        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL], cwd=cfg.repo_root, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
     else:
-        _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, runner=runner)
+        _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
 
     _edit_pr_labels(
         gh,
@@ -401,6 +409,7 @@ def _finalize_review_pass(
         add=[REVIEW_PASSED],
         remove=[REVIEW_NEEDED, REVIEW_CHANGES_REQUESTED],
         cwd=cfg.repo_root,
+        strict=True,
         runner=runner,
     )
     if auto_ship:
@@ -490,164 +499,105 @@ def run_once(
             if dry_run:
                 return {"project": cfg.project, "state": "dry_run", "pr": pr_num, "head_sha": head_sha}
 
-            view_proc = runner(
-                [gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments,files"],
-                cwd=cfg.repo_root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            view_data = json.loads(view_proc.stdout or "{}")
-            prev_state = parse_review_state(view_data.get("comments") or [])
-            files = view_data.get("files") or []
-            changed_files = [str(f.get("path") or "") for f in files if isinstance(f, dict) and f.get("path")]
-            non_test_loc = sum(
-                (int(f.get("additions") or 0) + int(f.get("deletions") or 0))
-                for f in files
-                if isinstance(f, dict) and not matches_any_path(str(f.get("path") or ""), cfg.autofix.test_path_prefixes)
-            )
-
-            if prev_state.get("last_reviewed_sha") == head_sha:
-                status = {"project": cfg.project, "state": "skipped_unchanged_sha", "pr": pr_num, "sha": head_sha, "ts": _now_iso()}
-                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-                return status
-
-            # Check out head SHA in detached ephemeral worktree and enforce read-only execution.
-            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
-            wt = cfg.paths.worktree_root / f"review-pr-{pr_num}"
-            if wt.exists():
-                runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
-            runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            runner(["git", "fetch", cfg.ops.remote, head_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            target_ref = head_sha if head_sha else f"{cfg.ops.remote}/{head_branch}"
-            runner(["git", "worktree", "add", "--detach", str(wt), target_ref], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-
-            semantic_gate: Optional[dict[str, Any]] = None
+            wt: Optional[Path] = None
             try:
-                if int(prev_state.get("round", 0)) == 0:
-                    prompt = (
-                        f"[PR #{pr_num} | review | round 1]\n"
-                        f"Read-only adversarial audit against {base_ref}. Do NOT edit any files. "
-                        f"Return JSON {{findings:[{{category,summary,verify,file}}],summary}}. "
-                        f"Allowed blocking categories: {sorted(BLOCKING_CATEGORIES)}."
-                    )
-                else:
-                    prompt = (
-                        f"[PR #{pr_num} | review | round {int(prev_state.get('round', 0)) + 1}]\n"
-                        f"Checklist-locked verification-only review against previous SHA {prev_state.get('last_reviewed_sha')}. "
-                        f"Do NOT edit files or raise new style critiques. "
-                        f"Existing open findings: {json.dumps(prev_state.get('open_findings') or [])}. "
-                        f"Return JSON {{checklist_updates:{{Fid:'resolved'|'still_open'}},new_regressions:[...],summary}}."
-                    )
-                review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
-                validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
-                if decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_pre_ship_gate):
-                    from dev_infra import decisions
+                view_proc = runner(
+                    [gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments,files"],
+                    cwd=cfg.repo_root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                view_data = json.loads(view_proc.stdout or "{}")
+                prev_state = parse_review_state(view_data.get("comments") or [])
+                files = view_data.get("files") or []
+                changed_files = [str(f.get("path") or "") for f in files if isinstance(f, dict) and f.get("path")]
+                non_test_loc = sum(
+                    (int(f.get("additions") or 0) + int(f.get("deletions") or 0))
+                    for f in files
+                    if isinstance(f, dict) and not matches_any_path(str(f.get("path") or ""), cfg.autofix.test_path_prefixes)
+                )
 
-                    diff_proc = runner(
-                        ["git", "diff", f"{base_ref}...HEAD"],
-                        cwd=wt,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                    )
-                    pr_diff = diff_proc.stdout if (diff_proc.returncode == 0 and diff_proc.stdout) else ""
-                    if not pr_diff:
-                        fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
-                        pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
-                    prd_path = wt / "docs/PRD.md"
-                    prd_text = ""
-                    if prd_path.is_file():
-                        try:
-                            prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:3000]
-                        except OSError:
-                            prd_text = ""
-                    gate_fn = decisions_fn or decisions.evaluate_pr_safety_gate
-                    semantic_gate = gate_fn(
-                        cfg,
-                        pr_title=str(selected.get("title", "")),
-                        pr_diff=pr_diff,
-                        changed_files=changed_files,
-                        prd_text=prd_text,
-                    )
-            finally:
+                if prev_state.get("last_reviewed_sha") == head_sha:
+                    status = {"project": cfg.project, "state": "skipped_unchanged_sha", "pr": pr_num, "sha": head_sha, "ts": _now_iso()}
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
+
+                # Check out head SHA in detached ephemeral worktree and enforce read-only execution.
+                cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+                wt = cfg.paths.worktree_root / f"review-pr-{pr_num}"
                 if wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+                runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                runner(["git", "fetch", cfg.ops.remote, head_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                target_ref = head_sha if head_sha else f"{cfg.ops.remote}/{head_branch}"
+                runner(["git", "worktree", "add", "--detach", str(wt), target_ref], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
 
-            eval_res = evaluate_review_round(
-                prev_state,
-                review_out,
-                head_sha=head_sha,
-                max_rounds=cfg.autofix.max_review_rounds,
-                max_stall_rounds=cfg.autofix.max_stall_rounds,
-            )
-            action = eval_res["action"]
-            state = _read_state(state_path)
-            reviewed = dict(state.get("reviewed_shas") or {})
-            reviewed[str(pr_num)] = head_sha
-            state["reviewed_shas"] = reviewed
-            atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                semantic_gate: Optional[dict[str, Any]] = None
+                try:
+                    if int(prev_state.get("round", 0)) == 0:
+                        revise_ctx = str(prev_state.get("owner_revise_context") or "").strip()
+                        extra_ctx = f" Owner /revise context to verify thoroughly: {revise_ctx}" if revise_ctx else ""
+                        prompt = (
+                            f"[PR #{pr_num} | review | round 1]\n"
+                            f"Read-only adversarial audit against {base_ref}. Do NOT edit any files.{extra_ctx} "
+                            f"Return JSON {{findings:[{{category,summary,verify,file}}],summary}}. "
+                            f"Allowed blocking categories: {sorted(BLOCKING_CATEGORIES)}."
+                        )
+                    else:
+                        prompt = (
+                            f"[PR #{pr_num} | review | round {int(prev_state.get('round', 0)) + 1}]\n"
+                            f"Checklist-locked verification-only review against previous SHA {prev_state.get('last_reviewed_sha')}. "
+                            f"Do NOT edit files or raise new style critiques. "
+                            f"Existing open findings: {json.dumps(prev_state.get('open_findings') or [])}. "
+                            f"Return JSON {{checklist_updates:{{Fid:'resolved'|'still_open'}},new_regressions:[...],summary}}."
+                        )
+                    review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
+                    validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
+                    if decisions_fn is not None or (cfg.decisions.enabled and cfg.decisions.enable_pre_ship_gate):
+                        from dev_infra import decisions
 
-            if action == "pass":
-                status = _finalize_review_pass(
-                    cfg=cfg,
-                    gh=gh,
-                    pr_num=pr_num,
-                    pr_title=str(selected.get("title", "")),
-                    pr_url=pr_url,
+                        diff_proc = runner(
+                            ["git", "diff", f"{base_ref}...HEAD"],
+                            cwd=wt,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                        )
+                        pr_diff = diff_proc.stdout if (diff_proc.returncode == 0 and diff_proc.stdout) else ""
+                        if not pr_diff:
+                            fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
+                            pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
+                        prd_path = wt / "docs/PRD.md"
+                        prd_text = ""
+                        if prd_path.is_file():
+                            try:
+                                prd_text = prd_path.read_text(encoding="utf-8", errors="replace")[:3000]
+                            except OSError:
+                                prd_text = ""
+                        gate_fn = decisions_fn or decisions.evaluate_pr_safety_gate
+                        semantic_gate = gate_fn(
+                            cfg,
+                            pr_title=str(selected.get("title", "")),
+                            pr_diff=pr_diff,
+                            changed_files=changed_files,
+                            prd_text=prd_text,
+                        )
+                finally:
+                    if wt is not None and wt.exists():
+                        runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+
+                eval_res = evaluate_review_round(
+                    prev_state,
+                    review_out,
                     head_sha=head_sha,
-                    changed_files=changed_files,
-                    non_test_loc=non_test_loc,
-                    labels=labels,
-                    state_obj=eval_res["state"],
-                    semantic_gate=semantic_gate,
-                    runner=runner,
+                    max_rounds=cfg.autofix.max_review_rounds,
+                    max_stall_rounds=cfg.autofix.max_stall_rounds,
                 )
-            elif action == "request_changes":
-                body = _format_checklist_comment(eval_res, eval_res["non_blocking"], str(review_out.get("summary") or ""))
-                runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", body], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-                _edit_pr_labels(
-                    gh,
-                    cfg.repo,
-                    pr_num,
-                    add=[REVIEW_CHANGES_REQUESTED],
-                    remove=[REVIEW_NEEDED],
-                    cwd=cfg.repo_root,
-                    runner=runner,
-                )
-                status = {
-                    "project": cfg.project,
-                    "state": "changes_requested",
-                    "pr": pr_num,
-                    "round": eval_res["state"]["round"],
-                    "open_blocking": len(eval_res["blocking"]),
-                    "ts": _now_iso(),
-                }
-            else:
-                arbiter_res: Optional[dict[str, Any]] = None
-                if arbiter_fn is not None:
-                    arbiter_res = arbiter_fn(
-                        cfg.repo_root,
-                        pr_number=pr_num,
-                        finding=eval_res["blocking"][0] if eval_res["blocking"] else {},
-                        coder_dispute=eval_res["reason"],
-                        agy_bin=agy_bin,
-                        runner=runner,
-                    )
-                arb_resolution = str((arbiter_res or {}).get("resolution") or "").strip().lower()
-                if arbiter_res and arb_resolution == "reviewer_waive":
-                    waived_state = dict(eval_res["state"])
-                    resolved_hist = list(waived_state.get("resolved_history") or [])
-                    for item in eval_res["blocking"]:
-                        fid = str(item.get("id") or "")
-                        if fid and fid not in resolved_hist:
-                            resolved_hist.append(fid)
-                    waived_state["open_findings"] = []
-                    waived_state["resolved_history"] = resolved_hist
-                    waived_state["last_open_count"] = 0
-                    waived_state["waived_by_arbiter"] = True
-                    waive_note = str(arbiter_res.get("directive") or "waived by arbiter")
+                action = eval_res["action"]
+
+                if action == "pass":
                     status = _finalize_review_pass(
                         cfg=cfg,
                         gh=gh,
@@ -658,51 +608,206 @@ def run_once(
                         changed_files=changed_files,
                         non_test_loc=non_test_loc,
                         labels=labels,
-                        state_obj=waived_state,
-                        summary_suffix=f"arbiter waived ({waive_note})",
+                        state_obj=eval_res["state"],
                         semantic_gate=semantic_gate,
                         runner=runner,
                     )
-                elif arbiter_res and arb_resolution == "coder_fix":
-                    directive = str(arbiter_res.get("directive") or "Apply arbiter directive")
-                    runner(
-                        [gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"**Arbiter Directive:** {directive}\n\n{render_review_state(eval_res['state'])}"],
-                        cwd=cfg.repo_root,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    _edit_pr_labels(gh, cfg.repo, pr_num, add=[REVIEW_CHANGES_REQUESTED], remove=[REVIEW_NEEDED], cwd=cfg.repo_root, runner=runner)
-                    status = {"project": cfg.project, "state": "arbiter_directed", "pr": pr_num, "ts": _now_iso()}
-                else:
-                    owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
-                    mention = f"@{owner} " if owner else ""
-                    q = str((arbiter_res or {}).get("owner_question") or f"Review loop halted ({eval_res['reason']}).")
-                    body = f"{mention}{q}\n\n{render_review_state(eval_res['state'])}"
+                elif action == "request_changes":
+                    body = _format_checklist_comment(eval_res, eval_res["non_blocking"], str(review_out.get("summary") or ""))
                     runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", body], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-                    _edit_pr_labels(gh, cfg.repo, pr_num, add=[AUTO_NEEDS_HUMAN], remove=[REVIEW_NEEDED], cwd=cfg.repo_root, runner=runner)
-                    opts = list((arbiter_res or {}).get("options") or [])
-                    actions = [
-                        {"label": opt[:24], "kind": "pr_comment", "body": opt, "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [AUTO_NEEDS_HUMAN]}
-                        for opt in opts[:2]
-                    ]
-                    actions.append({"label": "Reply", "kind": "prompt_reply", "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [AUTO_NEEDS_HUMAN]})
-                    send_ops_notification(
-                        f"PR #{pr_num} needs human ({eval_res['reason']}): {q}",
-                        project=cfg.project,
-                        source="reviewer",
-                        severity="action",
-                        url=pr_url,
-                        repo=cfg.repo,
-                        target_kind="pr",
-                        target_number=pr_num,
-                        actions=actions,
+                    _edit_pr_labels(
+                        gh,
+                        cfg.repo,
+                        pr_num,
+                        add=[REVIEW_CHANGES_REQUESTED],
+                        remove=[REVIEW_NEEDED],
+                        cwd=cfg.repo_root,
+                        strict=True,
                         runner=runner,
                     )
-                    status = {"project": cfg.project, "state": "needs_human", "pr": pr_num, "reason": eval_res["reason"], "ts": _now_iso()}
+                    status = {
+                        "project": cfg.project,
+                        "state": "changes_requested",
+                        "pr": pr_num,
+                        "round": eval_res["state"]["round"],
+                        "open_blocking": len(eval_res["blocking"]),
+                        "ts": _now_iso(),
+                    }
+                else:
+                    arbiter_res: Optional[dict[str, Any]] = None
+                    if arbiter_fn is not None:
+                        arbiter_res = arbiter_fn(
+                            cfg.repo_root,
+                            pr_number=pr_num,
+                            finding=eval_res["blocking"][0] if eval_res["blocking"] else {},
+                            coder_dispute=eval_res["reason"],
+                            agy_bin=agy_bin,
+                            runner=runner,
+                        )
+                    arb_resolution = str((arbiter_res or {}).get("resolution") or "").strip().lower()
+                    if arbiter_res and arb_resolution == "reviewer_waive":
+                        waived_state = dict(eval_res["state"])
+                        resolved_hist = list(waived_state.get("resolved_history") or [])
+                        for item in eval_res["blocking"]:
+                            fid = str(item.get("id") or "")
+                            if fid and fid not in resolved_hist:
+                                resolved_hist.append(fid)
+                        waived_state["open_findings"] = []
+                        waived_state["resolved_history"] = resolved_hist
+                        waived_state["last_open_count"] = 0
+                        waived_state["waived_by_arbiter"] = True
+                        waive_note = str(arbiter_res.get("directive") or "waived by arbiter")
+                        status = _finalize_review_pass(
+                            cfg=cfg,
+                            gh=gh,
+                            pr_num=pr_num,
+                            pr_title=str(selected.get("title", "")),
+                            pr_url=pr_url,
+                            head_sha=head_sha,
+                            changed_files=changed_files,
+                            non_test_loc=non_test_loc,
+                            labels=labels,
+                            state_obj=waived_state,
+                            summary_suffix=f"arbiter waived ({waive_note})",
+                            semantic_gate=semantic_gate,
+                            runner=runner,
+                        )
+                    elif arbiter_res and arb_resolution == "coder_fix" and not prev_state.get("arbiter_extended"):
+                        directive = str(arbiter_res.get("directive") or "Apply arbiter directive")
+                        directed_state = dict(eval_res["state"])
+                        directed_state["stall_rounds"] = 0
+                        directed_state["arbiter_extended"] = True
+                        directed_state["round"] = min(
+                            int(directed_state["round"]),
+                            max(1, cfg.autofix.max_review_rounds - 1),
+                        )
+                        runner(
+                            [
+                                gh,
+                                "pr",
+                                "comment",
+                                str(pr_num),
+                                "--repo",
+                                cfg.repo,
+                                "--body",
+                                f"**Arbiter Directive:** {directive}\n\n{render_review_state(directed_state)}",
+                            ],
+                            cwd=cfg.repo_root,
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[REVIEW_CHANGES_REQUESTED],
+                            remove=[REVIEW_NEEDED],
+                            cwd=cfg.repo_root,
+                            strict=True,
+                            runner=runner,
+                        )
+                        status = {"project": cfg.project, "state": "arbiter_directed", "pr": pr_num, "ts": _now_iso()}
+                    else:
+                        owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
+                        mention = f"@{owner} " if owner else ""
+                        ext_exhausted = bool(arbiter_res and arb_resolution == "coder_fix" and prev_state.get("arbiter_extended"))
+                        reason = "arbiter_extension_exhausted" if ext_exhausted else eval_res["reason"]
+                        default_q = (
+                            f"Review loop halted (arbiter already extended once; {eval_res['reason']})."
+                            if ext_exhausted
+                            else f"Review loop halted ({eval_res['reason']})."
+                        )
+                        q = str((arbiter_res or {}).get("owner_question") or default_q)
+                        body = f"{mention}{q}\n\n{render_review_state(eval_res['state'])}"
+                        runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", body], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[AUTO_NEEDS_HUMAN],
+                            remove=[REVIEW_NEEDED],
+                            cwd=cfg.repo_root,
+                            strict=True,
+                            runner=runner,
+                        )
+                        opts = list((arbiter_res or {}).get("options") or [])
+                        actions = [
+                            {"label": opt[:24], "kind": "pr_comment", "body": opt, "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [AUTO_NEEDS_HUMAN]}
+                            for opt in opts[:2]
+                        ]
+                        actions.append({"label": "Reply", "kind": "prompt_reply", "add_labels": [REVIEW_CHANGES_REQUESTED], "remove_labels": [AUTO_NEEDS_HUMAN]})
+                        send_ops_notification(
+                            f"PR #{pr_num} needs human ({reason}): {q}",
+                            project=cfg.project,
+                            source="reviewer",
+                            severity="action",
+                            url=pr_url,
+                            repo=cfg.repo,
+                            target_kind="pr",
+                            target_number=pr_num,
+                            actions=actions,
+                            runner=runner,
+                        )
+                        status = {"project": cfg.project, "state": "needs_human", "pr": pr_num, "reason": reason, "ts": _now_iso()}
 
-            atomic_private_json(status_path, status, repo_root=cfg.repo_root)
-            return status
+                state = _read_state(state_path)
+                reviewed = dict(state.get("reviewed_shas") or {})
+                reviewed[str(pr_num)] = head_sha
+                state["reviewed_shas"] = reviewed
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+            except Exception as exc:
+                safe_err = _sanitize_error_comment(str(exc), cfg)
+                owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
+                mention = f"@{owner} " if owner else ""
+                runner(
+                    [
+                        gh,
+                        "pr",
+                        "comment",
+                        str(pr_num),
+                        "--repo",
+                        cfg.repo,
+                        "--body",
+                        f"{mention}Reviewer failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
+                    ],
+                    cwd=cfg.repo_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                _edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_num,
+                    add=[AUTO_NEEDS_HUMAN],
+                    remove=[REVIEW_NEEDED],
+                    cwd=cfg.repo_root,
+                    strict=False,
+                    runner=runner,
+                )
+                send_ops_notification(
+                    f"PR #{pr_num} review failed: {safe_err}",
+                    project=cfg.project,
+                    source="reviewer",
+                    severity="action",
+                    url=pr_url,
+                    repo=cfg.repo,
+                    target_kind="pr",
+                    target_number=pr_num,
+                    runner=runner,
+                )
+                status = {
+                    "project": cfg.project,
+                    "state": "failed",
+                    "pr": pr_num,
+                    "error": safe_err,
+                    "ts": _now_iso(),
+                }
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
     except LockBusy:
         return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
 
