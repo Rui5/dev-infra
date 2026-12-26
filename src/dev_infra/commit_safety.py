@@ -20,6 +20,7 @@ SYNTHETIC_EMAIL_SUFFIXES = (".invalid", ".example", ".local")
 SYNTHETIC_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
 ALLOWED_LOCAL_USERS = frozenset({"example", "synthetic", "testuser", "user"})
 ALLOWED_GITHUB_BOT_EMAILS = frozenset({"41898282+github-actions[bot]@users.noreply.github.com"})
+ALLOWED_ENV_FILENAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 CLOUD_TOKEN_RE = re.compile(
@@ -32,6 +33,9 @@ CLOUD_TOKEN_RE = re.compile(
             r"AIza[0-9A-Za-z_-]{20,256}",
             r"ya29\.[0-9A-Za-z_-]{20,256}",
             r"xox[baprs]-[0-9A-Za-z-]{10,256}",
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            r"\b\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])",
+            r"\bsk-(?:live|test)-[A-Za-z0-9]{16,}\b",
         )
     )
 )
@@ -114,6 +118,8 @@ def _private_path_regexes(cfg: ProjectConfig) -> list[re.Pattern[str]]:
         escaped = re.escape(marker)
         patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Projects/{escaped}(?:/|\b)"))
         patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Data/{escaped}(?:/|\b)"))
+        patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Worktrees/{escaped}(?:/|\b)"))
+        patterns.append(re.compile(rf"/Users/([A-Za-z0-9._-]{{1,64}})/Services/{escaped}(?:/|\b)"))
 
     # Derive an explicit regex directly from paths.data_root (supports custom split layouts).
     data_root_parts = cfg.paths.data_root.parts
@@ -140,6 +146,12 @@ def scan_content(
     if check_path_allowlist and cfg is not None and relpath != "<content>":
         if not _path_allowed(relpath, cfg):
             findings.append(Finding(relpath, "path_allowlist", "Path is outside configured top-level allowlist"))
+
+    if relpath != "<content>":
+        filename = PurePosixPath(relpath).name
+        filename_low = filename.lower()
+        if (filename_low == ".env" or filename_low.startswith(".env.")) and filename_low not in ALLOWED_ENV_FILENAMES:
+            findings.append(Finding(relpath, "env_file", f"Detected environment file ({filename})"))
 
     if len(data) > max_bytes and relpath not in allowed_binaries:
         findings.append(

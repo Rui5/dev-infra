@@ -51,6 +51,30 @@ class CommitSafetyTests(unittest.TestCase):
             tok = ("gh" + "p_" + "A" * 24).encode()
             self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/t.txt", tok, cfg=cfg)))
 
+            aws_akia = ("AK" + "IA" + "0123456789ABCDEF").encode()
+            self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/aws1.txt", aws_akia, cfg=cfg)))
+            aws_asia = ("AS" + "IA" + "ABCDEF0123456789").encode()
+            self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/aws2.txt", aws_asia, cfg=cfg)))
+
+            tg_tok = ("123456789" + ":" + "aB0_-" * 7).encode()
+            self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/tg.txt", tg_tok, cfg=cfg)))
+
+            stripe_live = ("sk-" + "live" + "-" + "A" * 24).encode()
+            self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/st1.txt", stripe_live, cfg=cfg)))
+            stripe_test = ("sk-" + "test" + "-" + "B" * 16).encode()
+            self.assertTrue(any(f.rule == "cloud_token" for f in scan_content("src/st2.txt", stripe_test, cfg=cfg)))
+
+            for env_path in (".env", "src/.env.local", "src/.env.production", "src/.ENV"):
+                self.assertTrue(
+                    any(f.rule == "env_file" for f in scan_content(env_path, b"FOO=bar\n", cfg=cfg, check_path_allowlist=False)),
+                    f"expected env_file finding for {env_path}",
+                )
+            for allowed_env in (".env.example", "src/.env.sample", "src/.env.template", "<content>"):
+                self.assertFalse(
+                    any(f.rule == "env_file" for f in scan_content(allowed_env, b"FOO=bar\n", cfg=cfg, check_path_allowlist=False)),
+                    f"unexpected env_file finding for {allowed_env}",
+                )
+
             real_mail = ("contact: realperson" + "@" + "gmail.com\n").encode()
             self.assertTrue(any(f.rule == "real_email" for f in scan_content("src/e.txt", real_mail, cfg=cfg)))
 
@@ -59,6 +83,18 @@ class CommitSafetyTests(unittest.TestCase):
 
             split_data_path = b"path = '/Users/alice/Data/sample/ledger.sqlite3'\n"
             self.assertTrue(any(f.rule == "private_data_path" for f in scan_content("src/p2.py", split_data_path, cfg=cfg)))
+
+            split_wt_path = b"path = '/Users/alice/Worktrees/sample/feat'\n"
+            self.assertTrue(any(f.rule == "private_data_path" for f in scan_content("src/wt.py", split_wt_path, cfg=cfg)))
+
+            split_svc_path = b"path = '/Users/alice/Services/sample/run'\n"
+            self.assertTrue(any(f.rule == "private_data_path" for f in scan_content("src/svc.py", split_svc_path, cfg=cfg)))
+
+            tilde_wt_path = b"path = '~/Worktrees/sample/feat'\n"
+            self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("src/twt.py", tilde_wt_path, cfg=cfg)))
+
+            tilde_svc_path = b"path = '~/Services/sample/run'\n"
+            self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("src/tsvc.py", tilde_svc_path, cfg=cfg)))
 
             synthetic_data_path = b"path = '/Users/example/Data/sample/ledger.sqlite3'\n"
             self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("src/p3.py", synthetic_data_path, cfg=cfg)))
@@ -78,6 +114,10 @@ class CommitSafetyTests(unittest.TestCase):
             optout_cfg = load_project_config(optout_repo)
             optout_path = b"path = '/Users/alice/.local/share/optout/state.json'\n"
             self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("README.md", optout_path, cfg=optout_cfg)))
+            optout_wt = b"path = '/Users/alice/Worktrees/optout/feat'\n"
+            self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("README.md", optout_wt, cfg=optout_cfg)))
+            optout_svc = b"path = '/Users/alice/Services/optout/run'\n"
+            self.assertFalse(any(f.rule == "private_data_path" for f in scan_content("README.md", optout_svc, cfg=optout_cfg)))
 
             self.assertTrue(any(f.rule == "binary_file" for f in scan_content("src/b.bin", b"\x00\x01\x02", cfg=cfg)))
             self.assertTrue(any(f.rule == "path_allowlist" for f in scan_content("extra/x.py", b"x=1\n", cfg=cfg)))
