@@ -39,7 +39,7 @@
       }
     ]
   },
-  "devkit-auto-eval": {
+  "devkit-proceed": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ../../bin/devkit hook auto-eval-question",
+            "command": "python3 ../../bin/devkit hook proceed-question",
             "timeout": 90
           }
         ]
@@ -56,7 +56,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ../../bin/devkit hook auto-eval-stop",
+        "command": "python3 ../../bin/devkit hook proceed-stop",
         "timeout": 90
       }
     ]

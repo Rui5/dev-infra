@@ -1,4 +1,4 @@
-"""Hermetic unit tests for the global Hybrid 3-Stage Auto-Evaluator."""
+"""Hermetic unit tests for the global Hybrid 3-Stage `proceed` evaluator."""
 
 from __future__ import annotations
 
@@ -13,21 +13,21 @@ from unittest.mock import patch
 
 from dev_infra import cli
 from dev_infra.config import (
-    AutoEvalConfig,
     ConfigError,
     DecisionsConfig,
-    load_auto_eval_config,
+    ProceedConfig,
+    load_proceed_config,
     load_project_config,
     starter_host_defaults,
     write_host_defaults,
 )
-from dev_infra.hooks import auto_eval, command_guard
+from dev_infra.hooks import command_guard, proceed
 
 _ENV_KEYS = (
-    "DEVKIT_AUTO_EVAL",
-    "DEV_INFRA_DISABLE_AUTO_EVAL",
-    "DEVKIT_AUTO_EVAL_ACTIVE",
-    "DEVKIT_AUTO_EVAL_DEPTH",
+    "DEVKIT_PROCEED",
+    "DEV_INFRA_DISABLE_PROCEED",
+    "DEVKIT_PROCEED_ACTIVE",
+    "DEVKIT_PROCEED_DEPTH",
     "DEV_INFRA_DISABLE_DECISIONS_API",
     "DEV_INFRA_DECISIONS_CONFIG",
     "GEMINI_API_KEY",
@@ -45,7 +45,7 @@ def _ok(stdout: str = "", cmd: list[str] | None = None) -> subprocess.CompletedP
     return subprocess.CompletedProcess(cmd or [], 0, stdout, "")
 
 
-class AutoEvalTests(unittest.TestCase):
+class ProceedTests(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_env = {k: os.environ.get(k) for k in _ENV_KEYS}
         for key in _ENV_KEYS:
@@ -95,37 +95,53 @@ class AutoEvalTests(unittest.TestCase):
     def test_config_defaults_validation_starter_and_global_loader(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            defaults = AutoEvalConfig()
+            defaults = ProceedConfig()
             self.assertTrue(defaults.enabled)
+            self.assertTrue(defaults.enable_stage1_decisions)
             self.assertEqual(defaults.min_confidence, 0.85)
             self.assertEqual(defaults.risk_threshold, 0.35)
             self.assertEqual(defaults.max_continuations_per_turn, 3)
             self.assertEqual(defaults.panel_min_votes, 2)
             self.assertEqual(len(defaults.panel_models), 3)
 
+            # Outside any git repo WITHOUT defaults.json -> Stage 1 auto-defaults enabled=True
+            outside = root / "outside"
+            outside.mkdir()
+            missing_defaults = root / "cfg/missing-defaults.json"
+            p_bare, dec_bare, proj_bare = load_proceed_config(outside, host_defaults_path=missing_defaults)
+            self.assertIsNone(proj_bare)
+            self.assertTrue(p_bare.enabled)
+            self.assertTrue(p_bare.enable_stage1_decisions)
+            self.assertTrue(dec_bare.enabled)
+
+            # Explicit defaults.json disabling decisions is honored outside repos
+            dec_off_path = root / "cfg/dec-off.json"
+            write_host_defaults({"decisions": {"enabled": False}}, explicit=dec_off_path)
+            _, dec_off, _ = load_proceed_config(outside, host_defaults_path=dec_off_path)
+            self.assertFalse(dec_off.enabled)
+
             # starter_host_defaults round-trip
             starter_path = root / "cfg/defaults.json"
             starter = starter_host_defaults()
-            self.assertIn("auto_eval", starter)
+            self.assertIn("proceed", starter)
+            self.assertTrue(starter["proceed"]["enable_stage1_decisions"])
             write_host_defaults(starter, explicit=starter_path)
 
             # Outside any git repo -> loads global host defaults
-            outside = root / "outside"
-            outside.mkdir()
-            ae_cfg, dec_cfg, proj_cfg = load_auto_eval_config(outside, host_defaults_path=starter_path)
+            p_cfg, dec_cfg, proj_cfg = load_proceed_config(outside, host_defaults_path=starter_path)
             self.assertIsNone(proj_cfg)
-            self.assertTrue(ae_cfg.enabled)
+            self.assertTrue(p_cfg.enabled)
             self.assertTrue(dec_cfg.enabled)
 
             # Inside configured repo with repo override opting out
             repo = self._make_configured_repo(
                 root,
-                extra_cfg={"auto_eval": {"enabled": False, "panel_models": ["m1", "m2"], "panel_min_votes": 2}},
+                extra_cfg={"proceed": {"enabled": False, "panel_models": ["m1", "m2"], "panel_min_votes": 2}},
             )
-            ae_repo, _, proj_repo = load_auto_eval_config(repo, host_defaults_path=starter_path)
+            p_repo, _, proj_repo = load_proceed_config(repo, host_defaults_path=starter_path)
             self.assertIsNotNone(proj_repo)
-            self.assertFalse(ae_repo.enabled)
-            self.assertEqual(ae_repo.panel_models, ("m1", "m2"))
+            self.assertFalse(p_repo.enabled)
+            self.assertEqual(p_repo.panel_models, ("m1", "m2"))
 
             # Validation errors
             for bad in (
@@ -137,7 +153,7 @@ class AutoEvalTests(unittest.TestCase):
                 {"panel_timeout_seconds": 0},
             ):
                 (repo / ".dev-infra.json").write_text(
-                    json.dumps({"project": "proj", "auto_eval": bad}), encoding="utf-8"
+                    json.dumps({"project": "proj", "proceed": bad}), encoding="utf-8"
                 )
                 with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad}"):
                     load_project_config(repo, require_file=True, host_defaults_path=starter_path)
@@ -149,23 +165,23 @@ class AutoEvalTests(unittest.TestCase):
             self.assertFalse(legacy_cfg.decisions.enabled)
 
     def test_kill_switches_recursion_guard_and_panel_env(self) -> None:
-        self.assertEqual(auto_eval.is_auto_eval_disabled(), (False, ""))
+        self.assertEqual(proceed.is_proceed_disabled(), (False, ""))
 
-        os.environ["DEVKIT_AUTO_EVAL"] = "0"
-        self.assertEqual(auto_eval.is_auto_eval_disabled(), (True, "disabled_by_env"))
-        os.environ.pop("DEVKIT_AUTO_EVAL")
+        os.environ["DEVKIT_PROCEED"] = "0"
+        self.assertEqual(proceed.is_proceed_disabled(), (True, "disabled_by_env"))
+        os.environ.pop("DEVKIT_PROCEED")
 
-        os.environ["DEV_INFRA_DISABLE_AUTO_EVAL"] = "1"
-        self.assertEqual(auto_eval.is_auto_eval_disabled(), (True, "disabled_by_env"))
-        os.environ.pop("DEV_INFRA_DISABLE_AUTO_EVAL")
+        os.environ["DEV_INFRA_DISABLE_PROCEED"] = "1"
+        self.assertEqual(proceed.is_proceed_disabled(), (True, "disabled_by_env"))
+        os.environ.pop("DEV_INFRA_DISABLE_PROCEED")
 
-        os.environ["DEVKIT_AUTO_EVAL_ACTIVE"] = "1"
-        self.assertEqual(auto_eval.is_auto_eval_disabled(), (True, "recursion_guard"))
-        os.environ.pop("DEVKIT_AUTO_EVAL_ACTIVE")
+        os.environ["DEVKIT_PROCEED_ACTIVE"] = "1"
+        self.assertEqual(proceed.is_proceed_disabled(), (True, "recursion_guard"))
+        os.environ.pop("DEVKIT_PROCEED_ACTIVE")
 
-        os.environ["DEVKIT_AUTO_EVAL_DEPTH"] = "1"
-        self.assertEqual(auto_eval.is_auto_eval_disabled(), (True, "recursion_guard"))
-        os.environ.pop("DEVKIT_AUTO_EVAL_DEPTH")
+        os.environ["DEVKIT_PROCEED_DEPTH"] = "1"
+        self.assertEqual(proceed.is_proceed_disabled(), (True, "recursion_guard"))
+        os.environ.pop("DEVKIT_PROCEED_DEPTH")
 
         # Verify panel invocation strips GIT_* and sets recursion guards
         os.environ["GIT_DIR"] = "/tmp/fake-git-dir"
@@ -184,7 +200,7 @@ class AutoEvalTests(unittest.TestCase):
                 cmd,
             )
 
-        res = auto_eval.evaluate_ask_question_hook(
+        res = proceed.evaluate_ask_question_hook(
             {
                 "toolCall": {
                     "name": "ask_question",
@@ -192,16 +208,107 @@ class AutoEvalTests(unittest.TestCase):
                 }
             },
             decisions_override=DecisionsConfig(enabled=False),
-            auto_eval_override=AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
+            proceed_override=ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
             runner=fake_runner,
             agy_bin="agy",
         )
         self.assertEqual(res["decision"], "deny")
+        self.assertIn("[devkit-proceed |", res["reason"])
         self.assertEqual(len(seen_envs), 2)
         for env in seen_envs:
             self.assertNotIn("GIT_DIR", env)
-            self.assertEqual(env.get("DEVKIT_AUTO_EVAL_ACTIVE"), "1")
-            self.assertEqual(env.get("DEVKIT_AUTO_EVAL_DEPTH"), "1")
+            self.assertEqual(env.get("DEVKIT_PROCEED_ACTIVE"), "1")
+            self.assertEqual(env.get("DEVKIT_PROCEED_DEPTH"), "1")
+
+    def test_explicit_pause_request_on_last_user_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = self._make_configured_repo(root)
+            tx = self._write_transcript(
+                root,
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Should I proceed with refactoring?"}],
+            )
+            calls = {"s1": 0, "s2": 0}
+
+            def count_t(url, headers, payload, timeout):
+                calls["s1"] += 1
+                return {
+                    "answers": {
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.96},
+                        "needs_subjective_human_preference": {"noul": 0.1, "confidence": 0.95},
+                        "choice_0": {"choice": "opt_0", "confidence": 0.95},
+                        "is_asking_user_question": {"noul": 0.95, "confidence": 0.95},
+                        "question_kind": {"choice": "simple_confirm_proceed", "confidence": 0.95},
+                    }
+                }
+
+            def count_r(cmd, **kwargs):
+                calls["s2"] += 1
+                return _ok("{}", cmd)
+
+            dec_on = DecisionsConfig(enabled=True)
+            p_on = ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2"), panel_min_votes=2)
+
+            # Explicit pause blocks ask_question in Stage 0
+            res_q = proceed.evaluate_ask_question_hook(
+                {
+                    "cwd": str(repo),
+                    "transcriptPath": str(tx),
+                    "lastUserInput": "Please ask me before proceeding",
+                    "toolCall": {
+                        "name": "ask_question",
+                        "args": {"questions": [{"question": "Pick formatter?", "options": ["ruff", "black"]}]},
+                    },
+                },
+                api_key="synthetic-key",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_q, {"decision": "allow"})
+
+            # Explicit pause blocks Stop hook in Stage 0
+            res_s = proceed.evaluate_stop_hook(
+                {
+                    "cwd": str(repo),
+                    "transcriptPath": str(tx),
+                    "lastUserInput": "Please ask me before proceeding",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "artifactDirectoryPath": str(root / "art"),
+                },
+                api_key="synthetic-key",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_s, {})
+            self.assertEqual(calls, {"s1": 0, "s2": 0})
+
+            # Mere mention of "billing" in lastUserInput does NOT false-positive on Stage 0
+            res_ok = proceed.evaluate_ask_question_hook(
+                {
+                    "cwd": str(repo),
+                    "transcriptPath": str(tx),
+                    "lastUserInput": "Fix the billing helper",
+                    "toolCall": {
+                        "name": "ask_question",
+                        "args": {"questions": [{"question": "Pick formatter?", "options": ["ruff", "black"]}]},
+                    },
+                },
+                api_key="synthetic-key",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_ok["decision"], "deny")
+            self.assertEqual(calls["s1"], 1)
+            self.assertEqual(calls["s2"], 0)
 
     def test_ask_question_stage0_stage1_stage2_and_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,7 +319,7 @@ class AutoEvalTests(unittest.TestCase):
                 [{"step_index": 0, "type": "USER_INPUT", "content": "Refactor module cleanly"}],
             )
             dec_on = DecisionsConfig(enabled=True)
-            ae_on = AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2", "m3"), panel_min_votes=2)
+            p_on = ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2", "m3"), panel_min_votes=2)
 
             # 1) Stage 0 hard owner boundary -> allow, 0 stage1/2 calls
             s1_calls = 0
@@ -228,7 +335,7 @@ class AutoEvalTests(unittest.TestCase):
                 s2_calls += 1
                 return _ok("{}", cmd)
 
-            boundary = auto_eval.evaluate_ask_question_hook(
+            boundary = proceed.evaluate_ask_question_hook(
                 {
                     "cwd": str(repo),
                     "transcriptPath": str(tx),
@@ -241,7 +348,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="synthetic-key",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=counting_transport,
                 runner=counting_runner,
                 agy_bin="agy",
@@ -260,7 +367,7 @@ class AutoEvalTests(unittest.TestCase):
                     }
                 }
 
-            ok_s1 = auto_eval.evaluate_ask_question_hook(
+            ok_s1 = proceed.evaluate_ask_question_hook(
                 {
                     "cwd": str(repo),
                     "transcriptPath": str(tx),
@@ -275,7 +382,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="synthetic-key",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_safe,
                 runner=counting_runner,
                 agy_bin="agy",
@@ -295,7 +402,7 @@ class AutoEvalTests(unittest.TestCase):
                     }
                 }
 
-            risky = auto_eval.evaluate_ask_question_hook(
+            risky = proceed.evaluate_ask_question_hook(
                 {
                     "cwd": str(repo),
                     "transcriptPath": str(tx),
@@ -306,7 +413,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="synthetic-key",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_risky,
                 runner=counting_runner,
                 agy_bin="agy",
@@ -333,7 +440,7 @@ class AutoEvalTests(unittest.TestCase):
                     cmd,
                 )
 
-            multi = auto_eval.evaluate_ask_question_hook(
+            multi = proceed.evaluate_ask_question_hook(
                 {
                     "cwd": str(repo),
                     "transcriptPath": str(tx),
@@ -352,7 +459,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 config_path=root / "missing-decisions.json",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 runner=panel_consensus,
                 agy_bin="agy",
             )
@@ -376,13 +483,13 @@ class AutoEvalTests(unittest.TestCase):
                 )
 
             self.assertEqual(
-                auto_eval.evaluate_ask_question_hook(
+                proceed.evaluate_ask_question_hook(
                     {
                         "cwd": str(repo),
                         "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Mode?", "options": ["Fast", "Slow"]}]}},
                     },
                     decisions_override=DecisionsConfig(enabled=False),
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     runner=panel_veto,
                     agy_bin="agy",
                 ),
@@ -405,13 +512,13 @@ class AutoEvalTests(unittest.TestCase):
                 )
 
             self.assertEqual(
-                auto_eval.evaluate_ask_question_hook(
+                proceed.evaluate_ask_question_hook(
                     {
                         "cwd": str(repo),
                         "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B", "C"]}]}},
                     },
                     decisions_override=DecisionsConfig(enabled=False),
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     runner=panel_split,
                     agy_bin="agy",
                 ),
@@ -432,13 +539,13 @@ class AutoEvalTests(unittest.TestCase):
                 )
 
             self.assertEqual(
-                auto_eval.evaluate_ask_question_hook(
+                proceed.evaluate_ask_question_hook(
                     {
                         "cwd": str(repo),
                         "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
                     },
                     decisions_override=DecisionsConfig(enabled=False),
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     runner=panel_hallucinate,
                     agy_bin="agy",
                 ),
@@ -462,13 +569,13 @@ class AutoEvalTests(unittest.TestCase):
                 )
 
             self.assertEqual(
-                auto_eval.evaluate_ask_question_hook(
+                proceed.evaluate_ask_question_hook(
                     {
                         "cwd": str(repo),
                         "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
                     },
                     decisions_override=DecisionsConfig(enabled=False),
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     runner=panel_quorum_fail,
                     agy_bin="agy",
                 ),
@@ -481,7 +588,7 @@ class AutoEvalTests(unittest.TestCase):
                 [{"step_index": 0, "type": "USER_INPUT", "content": "See /Users/alice/Projects/private-marker-xyz/data.db"}],
             )
             self.assertEqual(
-                auto_eval.evaluate_ask_question_hook(
+                proceed.evaluate_ask_question_hook(
                     {
                         "cwd": str(repo),
                         "transcriptPath": str(unsafe_tx),
@@ -489,7 +596,7 @@ class AutoEvalTests(unittest.TestCase):
                     },
                     api_key="synthetic-key",
                     decisions_override=dec_on,
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     transport=counting_transport,
                     runner=counting_runner,
                     agy_bin="agy",
@@ -504,7 +611,7 @@ class AutoEvalTests(unittest.TestCase):
             root = Path(tmp).resolve()
             art = root / "artifacts"
             dec_on = DecisionsConfig(enabled=True)
-            ae_on = AutoEvalConfig(
+            p_on = ProceedConfig(
                 enabled=True,
                 panel_enabled=True,
                 panel_models=("m1", "m2", "m3"),
@@ -528,11 +635,11 @@ class AutoEvalTests(unittest.TestCase):
                 [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Done. All 62 unit tests passed."}],
             )
             self.assertEqual(
-                auto_eval.evaluate_stop_hook(
+                proceed.evaluate_stop_hook(
                     {"terminationReason": "NO_TOOL_CALL", "transcriptPath": str(tx_done), "artifactDirectoryPath": str(art)},
                     api_key="k",
                     decisions_override=dec_on,
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     transport=count_t,
                     runner=count_r,
                     agy_bin="agy",
@@ -544,11 +651,11 @@ class AutoEvalTests(unittest.TestCase):
                 [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "5-line Review Packet:\n- Ready. Approve?"}],
             )
             self.assertEqual(
-                auto_eval.evaluate_stop_hook(
+                proceed.evaluate_stop_hook(
                     {"terminationReason": "NO_TOOL_CALL", "transcriptPath": str(tx_rp), "artifactDirectoryPath": str(art)},
                     api_key="k",
                     decisions_override=dec_on,
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     transport=count_t,
                     runner=count_r,
                     agy_bin="agy",
@@ -563,11 +670,11 @@ class AutoEvalTests(unittest.TestCase):
                 [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Should I proceed with refactoring?"}],
             )
             self.assertEqual(
-                auto_eval.evaluate_stop_hook(
+                proceed.evaluate_stop_hook(
                     {"terminationReason": "USER_CANCELED", "transcriptPath": str(tx_q), "artifactDirectoryPath": str(art)},
                     api_key="k",
                     decisions_override=dec_on,
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     transport=count_t,
                     runner=count_r,
                     agy_bin="agy",
@@ -604,7 +711,7 @@ class AutoEvalTests(unittest.TestCase):
                     }
                 }
 
-            res_cont = auto_eval.evaluate_stop_hook(
+            res_cont = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-1",
                     "lastUserInput": "Go build it",
@@ -614,12 +721,13 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_confirm,
                 runner=count_r,
                 agy_bin="agy",
             )
             self.assertEqual(res_cont.get("decision"), "continue")
+            self.assertIn("[devkit-proceed |", res_cont.get("reason", ""))
             self.assertIn("gemini-decision-2", res_cont.get("reason", ""))
             self.assertEqual(calls["s2"], 0)
 
@@ -634,7 +742,7 @@ class AutoEvalTests(unittest.TestCase):
                 }
 
             self.assertEqual(
-                auto_eval.evaluate_stop_hook(
+                proceed.evaluate_stop_hook(
                     {
                         "conversationId": "c-2",
                         "lastUserInput": "hi",
@@ -644,7 +752,7 @@ class AutoEvalTests(unittest.TestCase):
                     },
                     api_key="k",
                     decisions_override=dec_on,
-                    auto_eval_override=ae_on,
+                    proceed_override=p_on,
                     transport=s1_not_q,
                     runner=count_r,
                     agy_bin="agy",
@@ -691,7 +799,7 @@ class AutoEvalTests(unittest.TestCase):
                     cmd,
                 )
 
-            res_p = auto_eval.evaluate_stop_hook(
+            res_p = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-3",
                     "lastUserInput": "Refactor",
@@ -701,7 +809,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_open,
                 runner=panel_stop_ok,
                 agy_bin="agy",
@@ -709,7 +817,7 @@ class AutoEvalTests(unittest.TestCase):
             self.assertEqual(res_p.get("decision"), "continue")
             self.assertIn("option A", res_p.get("reason", ""))
 
-            res_v = auto_eval.evaluate_stop_hook(
+            res_v = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-3",
                     "lastUserInput": "Refactor",
@@ -719,7 +827,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_open,
                 runner=panel_stop_veto,
                 agy_bin="agy",
@@ -727,7 +835,7 @@ class AutoEvalTests(unittest.TestCase):
             self.assertEqual(res_v, {})
 
             # 6) Anti-loop cap (2 continuations used for same turn -> 3rd returns {}, new lastUserInput resets)
-            res_p2 = auto_eval.evaluate_stop_hook(
+            res_p2 = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-3",
                     "lastUserInput": "Refactor",
@@ -737,14 +845,14 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_open,
                 runner=panel_stop_ok,
                 agy_bin="agy",
             )
             self.assertEqual(res_p2.get("decision"), "continue")
 
-            res_capped = auto_eval.evaluate_stop_hook(
+            res_capped = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-3",
                     "lastUserInput": "Refactor",
@@ -754,14 +862,14 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_open,
                 runner=panel_stop_ok,
                 agy_bin="agy",
             )
             self.assertEqual(res_capped, {})
 
-            res_reset = auto_eval.evaluate_stop_hook(
+            res_reset = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "c-3",
                     "lastUserInput": "New user turn",
@@ -771,7 +879,7 @@ class AutoEvalTests(unittest.TestCase):
                 },
                 api_key="k",
                 decisions_override=dec_on,
-                auto_eval_override=ae_on,
+                proceed_override=p_on,
                 transport=s1_open,
                 runner=panel_stop_ok,
                 agy_bin="agy",
@@ -784,7 +892,10 @@ class AutoEvalTests(unittest.TestCase):
             repo = self._make_configured_repo(root)
             cfg = load_project_config(repo)
 
-            # 1) Deterministic allowlist skips auto_eval completely
+            # 0) devkit proceed status is deterministically allowlisted
+            self.assertTrue(command_guard.is_low_risk_command("devkit proceed status", cfg=cfg)[0])
+
+            # 1) Deterministic allowlist skips proceed evaluator completely
             called = False
 
             def should_not_call(*args, **kwargs):
@@ -795,7 +906,7 @@ class AutoEvalTests(unittest.TestCase):
             res_fast = command_guard.evaluate_hook(
                 {"cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short"}}},
                 cfg_override=cfg,
-                auto_eval_fn=should_not_call,
+                proceed_fn=should_not_call,
             )
             self.assertEqual(res_fast["decision"], "allow")
             self.assertFalse(called)
@@ -823,13 +934,13 @@ class AutoEvalTests(unittest.TestCase):
                 "echo x > ~/.zshrc",
             ]
             for cmd_str in blocked_cmds:
-                ok, reason = auto_eval.evaluate_borderline_command(
+                ok, reason = proceed.evaluate_borderline_command(
                     cmd_str,
                     payload={"cwd": str(repo)},
                     cfg=cfg,
                     api_key="k",
                     decisions_override=DecisionsConfig(enabled=True),
-                    auto_eval_override=AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
+                    proceed_override=ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
                     transport=count_t,
                     runner=count_r,
                     agy_bin="agy",
@@ -847,13 +958,13 @@ class AutoEvalTests(unittest.TestCase):
                     }
                 }
 
-            ok_s1, reason_s1 = auto_eval.evaluate_borderline_command(
+            ok_s1, reason_s1 = proceed.evaluate_borderline_command(
                 "git log --oneline | head -n 5",
                 payload={"cwd": str(repo)},
                 cfg=cfg,
                 api_key="k",
                 decisions_override=DecisionsConfig(enabled=True),
-                auto_eval_override=AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
+                proceed_override=ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
                 transport=s1_cmd_safe,
                 runner=count_r,
                 agy_bin="agy",
@@ -873,13 +984,13 @@ class AutoEvalTests(unittest.TestCase):
             def panel_allow_low(cmd, **kwargs):
                 return _ok(json.dumps({"verdict": "allow", "risk_level": "low", "rationale": "read-only"}), cmd)
 
-            ok_p, reason_p = auto_eval.evaluate_borderline_command(
+            ok_p, reason_p = proceed.evaluate_borderline_command(
                 "git log --oneline | head -n 5",
                 payload={"cwd": str(repo)},
                 cfg=cfg,
                 api_key="k",
                 decisions_override=DecisionsConfig(enabled=True),
-                auto_eval_override=AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
+                proceed_override=ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
                 transport=s1_uncertain,
                 runner=panel_allow_low,
                 agy_bin="agy",
@@ -892,13 +1003,13 @@ class AutoEvalTests(unittest.TestCase):
                 risk = "medium" if model == "m2" else "low"
                 return _ok(json.dumps({"verdict": "allow", "risk_level": risk, "rationale": "caution"}), cmd)
 
-            ok_v, _ = auto_eval.evaluate_borderline_command(
+            ok_v, _ = proceed.evaluate_borderline_command(
                 "git log --oneline | head -n 5",
                 payload={"cwd": str(repo)},
                 cfg=cfg,
                 api_key="k",
                 decisions_override=DecisionsConfig(enabled=True),
-                auto_eval_override=AutoEvalConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
+                proceed_override=ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2")),
                 transport=s1_uncertain,
                 runner=panel_medium_veto,
                 agy_bin="agy",
@@ -912,37 +1023,50 @@ class AutoEvalTests(unittest.TestCase):
                     "toolCall": {"name": "run_command", "args": {"CommandLine": "git log --oneline | head -n 5"}},
                 },
                 cfg_override=cfg,
-                auto_eval_fn=lambda cmd, **kw: (True, "[devkit-auto-eval | stage=panel] Allowed"),
+                proceed_fn=lambda cmd, **kw: (True, "[devkit-proceed | stage=panel] Allowed"),
             )
             self.assertEqual(res_hook["decision"], "allow")
 
     def test_hooks_json_schema_and_status_cli(self) -> None:
-        hooks_path = Path(__file__).resolve().parents[1] / "plugins/devkit-infra/hooks.json"
+        repo_root = Path(__file__).resolve().parents[1]
+        hooks_path = repo_root / "plugins/devkit-infra/hooks.json"
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
-        self.assertIn("devkit-auto-eval", data)
-        ae_hook = data["devkit-auto-eval"]
-        self.assertTrue(ae_hook["enabled"])
-        self.assertEqual(ae_hook["PreToolUse"][0]["matcher"], "ask_question")
-        self.assertEqual(ae_hook["PreToolUse"][0]["hooks"][0]["timeout"], 90)
-        self.assertIn("auto-eval-question", ae_hook["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(
+            set(data.keys()),
+            {
+                "devkit-low-risk-command-guard",
+                "devkit-main-checkout-guard",
+                "devkit-roadmap-sync-guard",
+                "devkit-proceed",
+            },
+        )
+        p_hook = data["devkit-proceed"]
+        self.assertTrue(p_hook["enabled"])
+        self.assertEqual(p_hook["PreToolUse"][0]["matcher"], "ask_question")
+        self.assertEqual(p_hook["PreToolUse"][0]["hooks"][0]["timeout"], 90)
+        self.assertIn("proceed-question", p_hook["PreToolUse"][0]["hooks"][0]["command"])
         # Stop handlers must be flat list of handler objects
-        self.assertIsInstance(ae_hook["Stop"], list)
-        self.assertEqual(ae_hook["Stop"][0]["type"], "command")
-        self.assertIn("auto-eval-stop", ae_hook["Stop"][0]["command"])
-        self.assertEqual(ae_hook["Stop"][0]["timeout"], 90)
+        self.assertIsInstance(p_hook["Stop"], list)
+        self.assertEqual(p_hook["Stop"][0]["type"], "command")
+        self.assertIn("proceed-stop", p_hook["Stop"][0]["command"])
+        self.assertEqual(p_hook["Stop"][0]["timeout"], 90)
         # command-guard timeout bumped to 90
         self.assertEqual(data["devkit-low-risk-command-guard"]["PreToolUse"][0]["hooks"][0]["timeout"], 90)
 
-        # CLI status subcommand works cleanly
-        buf = io.StringIO()
-        with patch("sys.stdout", buf):
-            rc = cli.main(["hook", "auto-eval-status", "--cwd", str(Path(__file__).resolve().parents[1])])
-        self.assertEqual(rc, 0)
-        status = json.loads(buf.getvalue())
-        self.assertIn("enabled", status)
-        self.assertIn("surfaces", status)
-        self.assertIn("stage1_decisions", status)
-        self.assertIn("stage2_panel", status)
+        # Both `devkit hook proceed-status` and top-level `devkit proceed status` work cleanly
+        for argv in (
+            ["hook", "proceed-status", "--cwd", str(repo_root)],
+            ["proceed", "status", "--cwd", str(repo_root)],
+        ):
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli.main(argv)
+            self.assertEqual(rc, 0)
+            status = json.loads(buf.getvalue())
+            self.assertIn("enabled", status)
+            self.assertIn("surfaces", status)
+            self.assertIn("stage1_decisions", status)
+            self.assertIn("stage2_panel", status)
 
 
 if __name__ == "__main__":

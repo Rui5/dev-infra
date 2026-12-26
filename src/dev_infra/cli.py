@@ -25,7 +25,7 @@ from dev_infra import (
     smoke,
     watchdog,
 )
-from dev_infra.hooks import auto_eval, command_guard, main_checkout_guard, roadmap_sync_hook
+from dev_infra.hooks import command_guard, main_checkout_guard, proceed, roadmap_sync_hook
 
 _USAGE = """Usage: devkit <command> [args...]
 
@@ -42,6 +42,7 @@ Commands:
   scout           Idle-time read-only Proactive Scout proposing bounded tasks
   autopilot       Host-wide fleet autopilot (discover, run, status, install)
   decisions       Gemini Decisions API (gemini-decision-2) client & checks
+  proceed         Global Hybrid 3-Stage proceed evaluator for agy prompts (status)
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
   backup          Online SQLite backups, retention pruning, and log rotation
@@ -49,7 +50,7 @@ Commands:
   watchdog        Bounded local service health watchdog
   fleet           Host-level project registry and status dashboard
   live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
-  hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync, auto-eval-*)
+  hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync, proceed-*)
 """
 
 
@@ -73,6 +74,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "scout": scout.main,
         "autopilot": autopilot.main,
         "decisions": decisions.main,
+        "proceed": proceed.main,
         "ops-notify": ops_notify.main,
         "deploy-watcher": deploy_watcher.main,
         "backup": backup.main,
@@ -88,7 +90,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not rest or rest[0] in ("-h", "--help"):
             print(
                 "Usage: devkit hook "
-                "{main-checkout-guard|command-guard|roadmap-sync|auto-eval-question|auto-eval-stop|auto-eval-status}"
+                "{main-checkout-guard|command-guard|roadmap-sync|proceed-question|proceed-stop|proceed-status}"
             )
             return 0
         hook_name = rest[0]
@@ -98,12 +100,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return command_guard.main()
         if hook_name == "roadmap-sync":
             return roadmap_sync_hook.main()
-        if hook_name == "auto-eval-question":
-            return auto_eval.main_ask_question()
-        if hook_name == "auto-eval-stop":
-            return auto_eval.main_stop()
-        if hook_name == "auto-eval-status":
-            return auto_eval.main_status(rest[1:])
+        if hook_name == "proceed-question":
+            return proceed.main_ask_question()
+        if hook_name == "proceed-stop":
+            return proceed.main_stop()
+        if hook_name == "proceed-status":
+            return proceed.main_status(rest[1:])
         print(f"Unknown hook: {hook_name}", file=sys.stderr)
         return 2
 

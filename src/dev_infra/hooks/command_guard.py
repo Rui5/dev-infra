@@ -263,6 +263,7 @@ def _validate_single_command(
             "fleet",
             "live-checkout",
             "ops-notify",
+            "proceed",
         ):
             if tokens[2] == "status" or "--dry-run" in tokens or (tokens[1] == "autopilot" and tokens[2] == "discover"):
                 return True, f"Read-only/dry-run devkit {tokens[1]}"
@@ -324,7 +325,7 @@ def evaluate_hook(
     payload: dict[str, Any],
     *,
     cfg_override: Optional[ProjectConfig] = None,
-    auto_eval_fn: Optional[Callable[..., tuple[bool, str]]] = None,
+    proceed_fn: Optional[Callable[..., tuple[bool, str]]] = None,
 ) -> dict[str, Any]:
     """Evaluate PreToolUse for run_command: allow vetted low-risk commands, otherwise ask."""
     tool_call = payload.get("toolCall")
@@ -357,11 +358,11 @@ def evaluate_hook(
     ok, reason = is_low_risk_command(command, cfg=cfg, in_worktree=in_worktree, cwd=cwd_path)
     if ok:
         return {"decision": "allow", "reason": reason}
-    evaluator = auto_eval_fn
+    evaluator = proceed_fn
     if evaluator is None:
-        from dev_infra.hooks import auto_eval
+        from dev_infra.hooks import proceed
 
-        evaluator = auto_eval.evaluate_borderline_command
+        evaluator = proceed.evaluate_borderline_command
     try:
         auto_ok, auto_reason = evaluator(
             command,

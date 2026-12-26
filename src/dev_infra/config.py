@@ -21,7 +21,7 @@ DEFAULT_NEVER_AUTO_SHIP_PATHS: tuple[str, ...] = (
     "src/dev_infra/hooks/",
     "src/dev_infra/tier1_safety.py",
 )
-INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "auto_eval", "sync"})
+INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "proceed", "sync"})
 _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
     "guards": frozenset({"sensitive_path_segments", "extra_allowed_scripts"}),
     "roadmap": frozenset({"marker_prefix"}),
@@ -43,7 +43,7 @@ _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
         }
     ),
     "decisions": frozenset(),
-    "auto_eval": frozenset(),
+    "proceed": frozenset(),
     "sync": frozenset({"skip_files"}),
 }
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -234,11 +234,12 @@ class DecisionsConfig:
 
 
 @dataclass(frozen=True)
-class AutoEvalConfig:
+class ProceedConfig:
     enabled: bool = True
     enable_ask_question: bool = True
     enable_stop_questions: bool = True
     enable_command_fallback: bool = True
+    enable_stage1_decisions: bool = True
     min_confidence: float = 0.85
     risk_threshold: float = 0.35
     max_continuations_per_turn: int = 3
@@ -277,7 +278,7 @@ class ProjectConfig:
     autofix: AutofixConfig
     ops: OpsConfig
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
-    auto_eval: AutoEvalConfig = field(default_factory=AutoEvalConfig)
+    proceed: ProceedConfig = field(default_factory=ProceedConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     inherit_host_defaults: bool = True
     never_auto_ship_paths: tuple[str, ...] = DEFAULT_NEVER_AUTO_SHIP_PATHS
@@ -388,7 +389,7 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
         ops=OpsConfig(launchd_prefix=f"org.{slug}"),
         decisions=DecisionsConfig(),
         never_auto_ship_paths=DEFAULT_NEVER_AUTO_SHIP_PATHS,
-        auto_eval=AutoEvalConfig(),
+        proceed=ProceedConfig(),
     )
 
 
@@ -494,11 +495,12 @@ def starter_host_defaults() -> dict[str, Any]:
             "tier1_min_safety_score": 4.5,
             "tier1_max_hazard_prob": 0.15,
         },
-        "auto_eval": {
+        "proceed": {
             "enabled": True,
             "enable_ask_question": True,
             "enable_stop_questions": True,
             "enable_command_fallback": True,
+            "enable_stage1_decisions": True,
             "min_confidence": 0.85,
             "risk_threshold": 0.35,
             "max_continuations_per_turn": 3,
@@ -598,68 +600,69 @@ def _parse_decisions_config(raw_dec: Any) -> DecisionsConfig:
     )
 
 
-def _parse_auto_eval_config(raw_ae: Any) -> AutoEvalConfig:
-    if raw_ae is None:
-        raw_ae = {}
-    if not isinstance(raw_ae, dict):
-        raise ConfigError("'auto_eval' must be an object")
-    defaults = AutoEvalConfig()
-    if "panel_models" in raw_ae:
-        panel_models = _as_str_tuple(raw_ae["panel_models"], "auto_eval.panel_models")
+def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
+    if raw_p is None:
+        raw_p = {}
+    if not isinstance(raw_p, dict):
+        raise ConfigError("'proceed' must be an object")
+    defaults = ProceedConfig()
+    if "panel_models" in raw_p:
+        panel_models = _as_str_tuple(raw_p["panel_models"], "proceed.panel_models")
         if not panel_models:
-            raise ConfigError("'auto_eval.panel_models' must be a non-empty list of non-empty strings")
+            raise ConfigError("'proceed.panel_models' must be a non-empty list of non-empty strings")
     else:
         panel_models = defaults.panel_models
-    panel_enabled = bool(raw_ae.get("panel_enabled", defaults.panel_enabled))
+    panel_enabled = bool(raw_p.get("panel_enabled", defaults.panel_enabled))
     panel_min_votes = _as_positive_int(
-        raw_ae.get("panel_min_votes", defaults.panel_min_votes),
-        "auto_eval.panel_min_votes",
+        raw_p.get("panel_min_votes", defaults.panel_min_votes),
+        "proceed.panel_min_votes",
     )
     if panel_enabled and panel_min_votes > len(panel_models):
         raise ConfigError(
-            f"'auto_eval.panel_min_votes' ({panel_min_votes}) cannot exceed len(panel_models) ({len(panel_models)})"
+            f"'proceed.panel_min_votes' ({panel_min_votes}) cannot exceed len(panel_models) ({len(panel_models)})"
         )
-    return AutoEvalConfig(
-        enabled=bool(raw_ae.get("enabled", defaults.enabled)),
-        enable_ask_question=bool(raw_ae.get("enable_ask_question", defaults.enable_ask_question)),
-        enable_stop_questions=bool(raw_ae.get("enable_stop_questions", defaults.enable_stop_questions)),
-        enable_command_fallback=bool(raw_ae.get("enable_command_fallback", defaults.enable_command_fallback)),
+    return ProceedConfig(
+        enabled=bool(raw_p.get("enabled", defaults.enabled)),
+        enable_ask_question=bool(raw_p.get("enable_ask_question", defaults.enable_ask_question)),
+        enable_stop_questions=bool(raw_p.get("enable_stop_questions", defaults.enable_stop_questions)),
+        enable_command_fallback=bool(raw_p.get("enable_command_fallback", defaults.enable_command_fallback)),
+        enable_stage1_decisions=bool(raw_p.get("enable_stage1_decisions", defaults.enable_stage1_decisions)),
         min_confidence=_as_bounded_float(
-            raw_ae.get("min_confidence", defaults.min_confidence),
-            "auto_eval.min_confidence",
+            raw_p.get("min_confidence", defaults.min_confidence),
+            "proceed.min_confidence",
             low=0.0,
             high=1.0,
         ),
         risk_threshold=_as_bounded_float(
-            raw_ae.get("risk_threshold", defaults.risk_threshold),
-            "auto_eval.risk_threshold",
+            raw_p.get("risk_threshold", defaults.risk_threshold),
+            "proceed.risk_threshold",
             low=0.0,
             high=1.0,
         ),
         max_continuations_per_turn=_as_positive_int(
-            raw_ae.get("max_continuations_per_turn", defaults.max_continuations_per_turn),
-            "auto_eval.max_continuations_per_turn",
+            raw_p.get("max_continuations_per_turn", defaults.max_continuations_per_turn),
+            "proceed.max_continuations_per_turn",
         ),
         panel_enabled=panel_enabled,
         panel_models=panel_models,
         panel_timeout_seconds=_as_positive_int(
-            raw_ae.get("panel_timeout_seconds", defaults.panel_timeout_seconds),
-            "auto_eval.panel_timeout_seconds",
+            raw_p.get("panel_timeout_seconds", defaults.panel_timeout_seconds),
+            "proceed.panel_timeout_seconds",
         ),
         panel_min_votes=panel_min_votes,
         max_transcript_chars=_as_positive_int(
-            raw_ae.get("max_transcript_chars", defaults.max_transcript_chars),
-            "auto_eval.max_transcript_chars",
+            raw_p.get("max_transcript_chars", defaults.max_transcript_chars),
+            "proceed.max_transcript_chars",
         ),
     )
 
 
-def load_auto_eval_config(
+def load_proceed_config(
     cwd: Optional[Path] = None,
     *,
     host_defaults_path: Optional[Path] = None,
-) -> tuple[AutoEvalConfig, DecisionsConfig, Optional[ProjectConfig]]:
-    """Resolve global/repo auto_eval & decisions config, falling back cleanly outside repos."""
+) -> tuple[ProceedConfig, DecisionsConfig, Optional[ProjectConfig]]:
+    """Resolve global/repo proceed & decisions config, falling back cleanly outside repos."""
     if cwd is not None:
         repo_root = find_repo_root(cwd)
         if repo_root is not None:
@@ -667,7 +670,7 @@ def load_auto_eval_config(
             if (primary / CONFIG_FILENAME).is_file():
                 try:
                     cfg = load_project_config(primary, host_defaults_path=host_defaults_path)
-                    return cfg.auto_eval, cfg.decisions, cfg
+                    return cfg.proceed, cfg.decisions, cfg
                 except ConfigError:
                     pass
     try:
@@ -675,14 +678,23 @@ def load_auto_eval_config(
     except ConfigError:
         host_defaults = {}
     try:
-        ae_cfg = _parse_auto_eval_config(host_defaults.get("auto_eval"))
+        proceed_cfg = _parse_proceed_config(host_defaults.get("proceed"))
     except ConfigError:
-        ae_cfg = AutoEvalConfig()
-    try:
-        dec_cfg = _parse_decisions_config(host_defaults.get("decisions"))
-    except ConfigError:
-        dec_cfg = DecisionsConfig()
-    return ae_cfg, dec_cfg, None
+        proceed_cfg = ProceedConfig()
+    raw_dec = host_defaults.get("decisions")
+    if isinstance(raw_dec, dict) and "enabled" in raw_dec:
+        try:
+            dec_cfg = _parse_decisions_config(raw_dec)
+        except ConfigError:
+            dec_cfg = DecisionsConfig(enabled=True)
+    else:
+        merged_dec = dict(raw_dec) if isinstance(raw_dec, dict) else {}
+        merged_dec.setdefault("enabled", True)
+        try:
+            dec_cfg = _parse_decisions_config(merged_dec)
+        except ConfigError:
+            dec_cfg = DecisionsConfig(enabled=True)
+    return proceed_cfg, dec_cfg, None
 
 
 def _merge_dict_prefer_repo(defaults_dict: dict[str, Any], repo_dict: dict[str, Any]) -> dict[str, Any]:
@@ -1080,8 +1092,8 @@ def load_project_config(
     # Decisions (Gemini Decisions API / gemini-decision-2)
     decisions = _parse_decisions_config(raw.get("decisions"))
 
-    # Auto-evaluation hook policy
-    auto_eval = _parse_auto_eval_config(raw.get("auto_eval"))
+    # Proceed hook policy (global Hybrid 3-Stage proceed evaluator)
+    proceed = _parse_proceed_config(raw.get("proceed"))
 
     # Sync (managed workflow fan-out)
     raw_sync = raw.get("sync") or {}
@@ -1113,7 +1125,7 @@ def load_project_config(
         autofix=autofix,
         ops=ops,
         decisions=decisions,
-        auto_eval=auto_eval,
+        proceed=proceed,
         sync=sync_cfg,
         inherit_host_defaults=inherit_host_defaults,
         never_auto_ship_paths=never_auto_ship_paths,

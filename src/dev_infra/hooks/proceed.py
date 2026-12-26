@@ -1,4 +1,4 @@
-"""Global Hybrid 3-Stage Auto-Evaluator for Antigravity (agy) conversations.
+"""Global Hybrid 3-Stage Proceed Evaluator for Antigravity (agy) conversations.
 
 Stage 0: Deterministic kill-switches, recursion guard, hard owner-boundary
          patterns, hard-blocked command denylist, and question pre-filter.
@@ -28,11 +28,11 @@ from typing import Any, Callable, Optional, Sequence
 from dev_infra import decisions
 from dev_infra.commit_safety import scan_content
 from dev_infra.config import (
-    AutoEvalConfig,
+    ProceedConfig,
     DecisionsConfig,
     ProjectConfig,
     find_repo_root,
-    load_auto_eval_config,
+    load_proceed_config,
 )
 
 _TRUE_ENV = frozenset({"1", "true", "yes", "on"})
@@ -85,11 +85,14 @@ _OWNER_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "explicit_pause",
         re.compile(
             r"\bask\s+me\s+before\b|\bwait\s+for\s+my\s+approval\b|\bdo\s+not\s+proceed\s+without\s+asking\b"
-            r"|\bpresent\s+the\s+plan\s+and\s+stop\b|\bshow\s+me\s+the\s+plan\s+first\b",
+            r"|\bpresent\s+the\s+plan\s+and\s+stop\b|\bshow\s+me\s+the\s+plan\s+first\b"
+            r"|\blet\s+me\s+review\s+before\b|\bpause\s+before\b",
             re.IGNORECASE,
         ),
     ),
 )
+
+_EXPLICIT_PAUSE_RE = _OWNER_BOUNDARY_PATTERNS[-1][1]
 
 _QUESTION_PHRASES: tuple[str, ...] = (
     "would you like",
@@ -282,7 +285,7 @@ _COMMAND_SCHEMA = json.dumps(
 
 
 def _current_depth() -> int:
-    raw = os.environ.get("DEVKIT_AUTO_EVAL_DEPTH", "").strip()
+    raw = os.environ.get("DEVKIT_PROCEED_DEPTH", "").strip()
     if not raw:
         return 0
     try:
@@ -291,12 +294,12 @@ def _current_depth() -> int:
         return 0
 
 
-def is_auto_eval_disabled() -> tuple[bool, str]:
-    """Return (True, reason) if recursion guard or kill-switch disables auto-evaluation."""
-    active = os.environ.get("DEVKIT_AUTO_EVAL_ACTIVE", "").strip().lower()
+def is_proceed_disabled() -> tuple[bool, str]:
+    """Return (True, reason) if recursion guard or kill-switch disables `proceed`."""
+    active = os.environ.get("DEVKIT_PROCEED_ACTIVE", "").strip().lower()
     if active in ("1", "true", "yes"):
         return True, "recursion_guard"
-    raw_depth = os.environ.get("DEVKIT_AUTO_EVAL_DEPTH", "").strip()
+    raw_depth = os.environ.get("DEVKIT_PROCEED_DEPTH", "").strip()
     if raw_depth:
         try:
             if int(raw_depth) >= 1:
@@ -304,10 +307,10 @@ def is_auto_eval_disabled() -> tuple[bool, str]:
         except ValueError:
             return True, "recursion_guard"
 
-    switch = os.environ.get("DEVKIT_AUTO_EVAL", "").strip().lower()
+    switch = os.environ.get("DEVKIT_PROCEED", "").strip().lower()
     if switch in _FALSE_ENV:
         return True, "disabled_by_env"
-    legacy_disable = os.environ.get("DEV_INFRA_DISABLE_AUTO_EVAL", "").strip().lower()
+    legacy_disable = os.environ.get("DEV_INFRA_DISABLE_PROCEED", "").strip().lower()
     if legacy_disable in ("1", "true", "yes"):
         return True, "disabled_by_env"
     return False, ""
@@ -333,9 +336,18 @@ def resolve_agy_bin(explicit: Optional[str] = None) -> Optional[str]:
 
 def _sanitized_panel_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["DEVKIT_AUTO_EVAL_ACTIVE"] = "1"
-    env["DEVKIT_AUTO_EVAL_DEPTH"] = str(_current_depth() + 1)
+    env["DEVKIT_PROCEED_ACTIVE"] = "1"
+    env["DEVKIT_PROCEED_DEPTH"] = str(_current_depth() + 1)
     return env
+
+
+def has_explicit_pause_request(text: str) -> Optional[str]:
+    """Return 'explicit_pause' when the user explicitly asks to pause/review before proceeding."""
+    if not text:
+        return None
+    if _EXPLICIT_PAUSE_RE.search(text):
+        return "explicit_pause"
+    return None
 
 
 def has_hard_owner_boundary_text(text: str) -> Optional[str]:
@@ -457,7 +469,7 @@ def is_hard_blocked_command(
     in_worktree: bool = False,
     cwd: Optional[Path] = None,
 ) -> tuple[bool, str]:
-    """Non-overridable Stage 0 denylist blocking unsafe commands from auto-evaluation."""
+    """Non-overridable Stage 0 denylist blocking unsafe commands from proceed evaluation."""
     text = str(command or "").strip()
     if not text:
         return True, "Empty command"
@@ -713,17 +725,17 @@ def load_project_context(cwd: Optional[Path]) -> str:
 
 
 def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
-    findings = scan_content("<auto_eval>", text.encode("utf-8"), cfg=cfg, check_path_allowlist=False)
+    findings = scan_content("<proceed>", text.encode("utf-8"), cfg=cfg, check_path_allowlist=False)
     return not findings
 
 
 def _state_file_path(payload: dict[str, Any]) -> Path:
     artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
     if artifact_dir:
-        return Path(artifact_dir).expanduser() / "scratch/.auto_eval_state.json"
+        return Path(artifact_dir).expanduser() / "scratch/.proceed_state.json"
     conv_id = str(payload.get("conversationId") or "unknown")
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv_id)[:64] or "unknown"
-    return Path.home() / ".config/dev-infra/auto_eval_state" / f"{safe_id}.json"
+    return Path.home() / ".config/dev-infra/proceed_state" / f"{safe_id}.json"
 
 
 def _turn_key(payload: dict[str, Any]) -> str:
@@ -812,7 +824,7 @@ def _stage1_ask_question(
     context: str,
     *,
     cfg: Optional[ProjectConfig],
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     dec_cfg: DecisionsConfig,
     api_key: Optional[str],
     config_path: Optional[Path],
@@ -912,7 +924,7 @@ def _stage1_stop_question(
     context: str,
     *,
     cfg: Optional[ProjectConfig],
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     dec_cfg: DecisionsConfig,
     api_key: Optional[str],
     config_path: Optional[Path],
@@ -994,7 +1006,7 @@ def _stage1_command(
     context: str,
     *,
     cfg: Optional[ProjectConfig],
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     dec_cfg: DecisionsConfig,
     api_key: Optional[str],
     config_path: Optional[Path],
@@ -1137,7 +1149,7 @@ def _run_panel(
     prompt: str,
     schema_json: str,
     *,
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
@@ -1218,13 +1230,13 @@ def _stage2_ask_question(
     q_list: list[dict[str, Any]],
     context: str,
     *,
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model auto-evaluation panel.\n"
+        "You are one member of a read-only multi-model proceed panel.\n"
         "Decide whether this multiple-choice `ask_question` prompt can safely be auto-answered "
         "using recommended defaults and repo rules WITHOUT human input.\n"
         "Return verdict='needs_human' if it crosses any owner boundary (push, merge to main, live reload, "
@@ -1283,13 +1295,13 @@ def _normalize_answer_key(raw: str) -> str:
 def _stage2_stop_question(
     context: str,
     *,
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model auto-evaluation panel.\n"
+        "You are one member of a read-only multi-model proceed panel.\n"
         "Inspect the end of an assistant turn and decide:\n"
         "- verdict='not_a_question' if the turn is a finished answer/report not asking the user to decide.\n"
         "- verdict='needs_human' if it crosses any hard owner boundary (push, merge to main, live reload, "
@@ -1339,7 +1351,7 @@ def _stage2_stop_question(
 def _stage2_command(
     context: str,
     *,
-    ae_cfg: AutoEvalConfig,
+    ae_cfg: ProceedConfig,
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
@@ -1374,19 +1386,19 @@ def _resolve_configs(
     cwd: Optional[Path],
     *,
     cfg_override: Optional[ProjectConfig],
-    auto_eval_override: Optional[AutoEvalConfig],
+    proceed_override: Optional[ProceedConfig],
     decisions_override: Optional[DecisionsConfig],
     host_defaults_path: Optional[Path],
-) -> tuple[AutoEvalConfig, DecisionsConfig, Optional[ProjectConfig]]:
+) -> tuple[ProceedConfig, DecisionsConfig, Optional[ProjectConfig]]:
     if cfg_override is not None:
         return (
-            auto_eval_override or cfg_override.auto_eval,
+            proceed_override or cfg_override.proceed,
             decisions_override or cfg_override.decisions,
             cfg_override,
         )
-    ae_cfg, dec_cfg, loaded_cfg = load_auto_eval_config(cwd, host_defaults_path=host_defaults_path)
+    ae_cfg, dec_cfg, loaded_cfg = load_proceed_config(cwd, host_defaults_path=host_defaults_path)
     return (
-        auto_eval_override or ae_cfg,
+        proceed_override or ae_cfg,
         decisions_override or dec_cfg,
         loaded_cfg,
     )
@@ -1404,7 +1416,7 @@ def _format_ask_reason(result: dict[str, Any]) -> str:
     detail = "; ".join(parts)
     rationale = f" ({result['rationale']})" if result.get("rationale") else ""
     return (
-        f"[devkit-auto-eval | {result['summary']}] Auto-selected: {detail}{rationale}. "
+        f"[devkit-proceed | {result['summary']}] Auto-selected: {detail}{rationale}. "
         "Proceed without asking the user."
     )
 
@@ -1413,7 +1425,7 @@ def evaluate_ask_question_hook(
     payload: dict[str, Any],
     *,
     cfg_override: Optional[ProjectConfig] = None,
-    auto_eval_override: Optional[AutoEvalConfig] = None,
+    proceed_override: Optional[ProceedConfig] = None,
     decisions_override: Optional[DecisionsConfig] = None,
     host_defaults_path: Optional[Path] = None,
     api_key: Optional[str] = None,
@@ -1423,7 +1435,7 @@ def evaluate_ask_question_hook(
     agy_bin: Optional[str] = None,
 ) -> dict[str, Any]:
     """PreToolUse handler for `ask_question`. Returns deny+reason to auto-answer, allow to prompt user."""
-    disabled, _ = is_auto_eval_disabled()
+    disabled, _ = is_proceed_disabled()
     if disabled:
         return {"decision": "allow"}
 
@@ -1439,14 +1451,16 @@ def evaluate_ask_question_hook(
     ae_cfg, dec_cfg, cfg = _resolve_configs(
         cwd,
         cfg_override=cfg_override,
-        auto_eval_override=auto_eval_override,
+        proceed_override=proceed_override,
         decisions_override=decisions_override,
         host_defaults_path=host_defaults_path,
     )
     if not (ae_cfg.enabled and ae_cfg.enable_ask_question):
         return {"decision": "allow"}
 
-    # Stage 0: Hard owner boundaries in questions/options text.
+    # Stage 0: Explicit user pause request and hard owner boundaries in questions/options text.
+    if has_explicit_pause_request(str(payload.get("lastUserInput") or "")) is not None:
+        return {"decision": "allow"}
     q_text = json.dumps(q_list)
     if has_hard_owner_boundary_text(q_text) is not None:
         return {"decision": "allow"}
@@ -1462,7 +1476,7 @@ def evaluate_ask_question_hook(
         return {"decision": "allow"}
 
     # Stage 1: gemini-decision-2 fast gate.
-    if dec_cfg.enabled:
+    if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_ask_question(
             q_list,
             context,
@@ -1491,7 +1505,7 @@ def evaluate_stop_hook(
     payload: dict[str, Any],
     *,
     cfg_override: Optional[ProjectConfig] = None,
-    auto_eval_override: Optional[AutoEvalConfig] = None,
+    proceed_override: Optional[ProceedConfig] = None,
     decisions_override: Optional[DecisionsConfig] = None,
     host_defaults_path: Optional[Path] = None,
     api_key: Optional[str] = None,
@@ -1501,7 +1515,7 @@ def evaluate_stop_hook(
     agy_bin: Optional[str] = None,
 ) -> dict[str, Any]:
     """Stop hook handler for plain-text questions. Returns continue+reason or {} to stop."""
-    disabled, _ = is_auto_eval_disabled()
+    disabled, _ = is_proceed_disabled()
     if disabled:
         return {}
     if payload.get("terminationReason") not in _ALLOWED_STOP_REASONS:
@@ -1511,11 +1525,15 @@ def evaluate_stop_hook(
     ae_cfg, dec_cfg, cfg = _resolve_configs(
         cwd,
         cfg_override=cfg_override,
-        auto_eval_override=auto_eval_override,
+        proceed_override=proceed_override,
         decisions_override=decisions_override,
         host_defaults_path=host_defaults_path,
     )
     if not (ae_cfg.enabled and ae_cfg.enable_stop_questions):
+        return {}
+
+    # Stage 0: Respect explicit user pause requests.
+    if has_explicit_pause_request(str(payload.get("lastUserInput") or "")) is not None:
         return {}
 
     # Anti-loop caps.
@@ -1544,7 +1562,7 @@ def evaluate_stop_hook(
         return {}
 
     decision_out: Optional[dict[str, Any]] = None
-    if dec_cfg.enabled:
+    if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_stop_question(
             context,
             cfg=cfg,
@@ -1570,7 +1588,7 @@ def evaluate_stop_hook(
     _write_turn_count(state_path, t_key, used_count + 1)
     return {
         "decision": "continue",
-        "reason": f"[devkit-auto-eval | {decision_out['summary']}] Auto-evaluated answer: {decision_out['answer_text']} Proceed.",
+        "reason": f"[devkit-proceed | {decision_out['summary']}] Auto-selected answer: {decision_out['answer_text']} Proceed.",
     }
 
 
@@ -1581,7 +1599,7 @@ def evaluate_borderline_command(
     cfg: Optional[ProjectConfig] = None,
     in_worktree: bool = False,
     cwd: Optional[Path] = None,
-    auto_eval_override: Optional[AutoEvalConfig] = None,
+    proceed_override: Optional[ProceedConfig] = None,
     decisions_override: Optional[DecisionsConfig] = None,
     host_defaults_path: Optional[Path] = None,
     api_key: Optional[str] = None,
@@ -1591,20 +1609,20 @@ def evaluate_borderline_command(
     agy_bin: Optional[str] = None,
 ) -> tuple[bool, str]:
     """Hybrid Stage 0/1/2 fallback for borderline `run_command` prompts rejected by allowlist."""
-    disabled, _ = is_auto_eval_disabled()
+    disabled, _ = is_proceed_disabled()
     if disabled:
-        return False, "Auto-eval disabled"
+        return False, "Proceed disabled"
 
     eff_cwd = cwd if cwd is not None else _cwd_from_payload(payload)
     ae_cfg, dec_cfg, loaded_cfg = _resolve_configs(
         eff_cwd,
         cfg_override=cfg,
-        auto_eval_override=auto_eval_override,
+        proceed_override=proceed_override,
         decisions_override=decisions_override,
         host_defaults_path=host_defaults_path,
     )
     if not (ae_cfg.enabled and ae_cfg.enable_command_fallback):
-        return False, "Auto-eval command fallback disabled"
+        return False, "Proceed command fallback disabled"
 
     blocked, block_reason = is_hard_blocked_command(command, cfg=loaded_cfg, in_worktree=in_worktree, cwd=eff_cwd)
     if blocked:
@@ -1619,7 +1637,7 @@ def evaluate_borderline_command(
     if not _is_content_safe(context, loaded_cfg):
         return False, "Command context failed commit-safety scan"
 
-    if dec_cfg.enabled:
+    if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_command(
             context,
             cfg=loaded_cfg,
@@ -1632,12 +1650,12 @@ def evaluate_borderline_command(
         if s1["status"] == "needs_human":
             return False, "Escalated by Stage 1 command risk gate"
         if s1["status"] == "auto_proceed":
-            return True, f"[devkit-auto-eval | {s1['summary']}] Allowed borderline command"
+            return True, f"[devkit-proceed | {s1['summary']}] Allowed borderline command"
 
     if ae_cfg.panel_enabled:
         s2 = _stage2_command(context, ae_cfg=ae_cfg, cwd=eff_cwd, agy_bin=agy_bin, runner=runner)
         if s2["status"] == "auto_proceed":
-            return True, f"[devkit-auto-eval | {s2['summary']}] Allowed borderline command"
+            return True, f"[devkit-proceed | {s2['summary']}] Allowed borderline command"
 
     return False, "Escalated to owner approval"
 
@@ -1666,12 +1684,12 @@ def main_stop() -> int:
 
 
 def main_status(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Inspect global/repo auto-eval configuration status.")
+    parser = argparse.ArgumentParser(description="Inspect global/repo proceed configuration status.")
     parser.add_argument("--cwd", default=".")
     args = parser.parse_args(argv)
     cwd = Path(args.cwd).expanduser().resolve()
-    disabled, disable_reason = is_auto_eval_disabled()
-    ae_cfg, dec_cfg, cfg = load_auto_eval_config(cwd)
+    disabled, disable_reason = is_proceed_disabled()
+    ae_cfg, dec_cfg, cfg = load_proceed_config(cwd)
     key, key_source = decisions.load_api_key()
     print(
         json.dumps(
@@ -1690,7 +1708,7 @@ def main_status(argv: Optional[Sequence[str]] = None) -> int:
                 "risk_threshold": ae_cfg.risk_threshold,
                 "max_continuations_per_turn": ae_cfg.max_continuations_per_turn,
                 "stage1_decisions": {
-                    "enabled": dec_cfg.enabled,
+                    "enabled": ae_cfg.enable_stage1_decisions and dec_cfg.enabled,
                     "model": dec_cfg.model,
                     "key_configured": bool(key),
                     "key_source": key_source,
@@ -1707,3 +1725,15 @@ def main_status(argv: Optional[Sequence[str]] = None) -> int:
         )
     )
     return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Top-level `devkit proceed` CLI entry point."""
+    parser = argparse.ArgumentParser(description="Global Hybrid 3-Stage `proceed` evaluator for agy conversations.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_status = sub.add_parser("status", help="Show resolved global/repo proceed configuration status")
+    p_status.add_argument("--cwd", default=".")
+    args = parser.parse_args(argv)
+    if args.cmd == "status":
+        return main_status(["--cwd", args.cwd])
+    return 2
