@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from dev_infra.config import CONFIG_FILENAME, ProjectConfig, find_repo_root, load_project_config, resolve_primary_checkout
 
@@ -320,7 +320,12 @@ def is_low_risk_command(
     return _validate_single_command(text, cfg=cfg, in_worktree=False, cwd=cwd)
 
 
-def evaluate_hook(payload: dict[str, Any], *, cfg_override: Optional[ProjectConfig] = None) -> dict[str, Any]:
+def evaluate_hook(
+    payload: dict[str, Any],
+    *,
+    cfg_override: Optional[ProjectConfig] = None,
+    auto_eval_fn: Optional[Callable[..., tuple[bool, str]]] = None,
+) -> dict[str, Any]:
     """Evaluate PreToolUse for run_command: allow vetted low-risk commands, otherwise ask."""
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict) or tool_call.get("name") != "run_command":
@@ -352,6 +357,23 @@ def evaluate_hook(payload: dict[str, Any], *, cfg_override: Optional[ProjectConf
     ok, reason = is_low_risk_command(command, cfg=cfg, in_worktree=in_worktree, cwd=cwd_path)
     if ok:
         return {"decision": "allow", "reason": reason}
+    evaluator = auto_eval_fn
+    if evaluator is None:
+        from dev_infra.hooks import auto_eval
+
+        evaluator = auto_eval.evaluate_borderline_command
+    try:
+        auto_ok, auto_reason = evaluator(
+            command,
+            payload=payload,
+            cfg=cfg,
+            in_worktree=in_worktree,
+            cwd=cwd_path,
+        )
+    except Exception:
+        auto_ok, auto_reason = False, reason
+    if auto_ok:
+        return {"decision": "allow", "reason": auto_reason}
     return {"decision": "ask", "reason": reason}
 
 

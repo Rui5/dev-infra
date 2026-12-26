@@ -25,7 +25,7 @@ from dev_infra import (
     smoke,
     watchdog,
 )
-from dev_infra.hooks import command_guard, main_checkout_guard, roadmap_sync_hook
+from dev_infra.hooks import auto_eval, command_guard, main_checkout_guard, roadmap_sync_hook
 
 _USAGE = """Usage: devkit <command> [args...]
 
@@ -49,7 +49,7 @@ Commands:
   watchdog        Bounded local service health watchdog
   fleet           Host-level project registry and status dashboard
   live-checkout   Provision independent <project>-live clone and migrate LaunchAgents
-  hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync)
+  hook            Antigravity hook handlers (main-checkout-guard, command-guard, roadmap-sync, auto-eval-*)
 """
 
 
@@ -86,7 +86,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if cmd == "hook":
         if not rest or rest[0] in ("-h", "--help"):
-            print("Usage: devkit hook {main-checkout-guard|command-guard|roadmap-sync}")
+            print(
+                "Usage: devkit hook "
+                "{main-checkout-guard|command-guard|roadmap-sync|auto-eval-question|auto-eval-stop|auto-eval-status}"
+            )
             return 0
         hook_name = rest[0]
         if hook_name == "main-checkout-guard":
@@ -95,6 +98,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return command_guard.main()
         if hook_name == "roadmap-sync":
             return roadmap_sync_hook.main()
+        if hook_name == "auto-eval-question":
+            return auto_eval.main_ask_question()
+        if hook_name == "auto-eval-stop":
+            return auto_eval.main_stop()
+        if hook_name == "auto-eval-status":
+            return auto_eval.main_status(rest[1:])
         print(f"Unknown hook: {hook_name}", file=sys.stderr)
         return 2
 

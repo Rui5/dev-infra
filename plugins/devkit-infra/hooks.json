@@ -8,7 +8,7 @@
           {
             "type": "command",
             "command": "python3 ../../bin/devkit hook command-guard",
-            "timeout": 5
+            "timeout": 90
           }
         ]
       }
@@ -36,6 +36,28 @@
         "type": "command",
         "command": "python3 ../../bin/devkit hook roadmap-sync",
         "timeout": 10
+      }
+    ]
+  },
+  "devkit-auto-eval": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../../bin/devkit hook auto-eval-question",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../../bin/devkit hook auto-eval-stop",
+        "timeout": 90
       }
     ]
   }
