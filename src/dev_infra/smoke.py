@@ -19,6 +19,7 @@ def run_smoke(
     repo: Path,
     *,
     timeout: int = 30,
+    command_only: bool = False,
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -52,6 +53,9 @@ def run_smoke(
             detail = "smoke passed" if ok else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-400:]
             return {"ok": ok, "mode": "command", "duration_ms": duration_ms, "detail": detail}
 
+    if command_only:
+        return {"ok": True, "mode": "unconfigured", "duration_ms": 0, "detail": "no verify.smoke configured (command-only)"}
+
     if cfg.ops.health_url:
         ok, detail = prober(cfg.ops.health_url, float(min(timeout, cfg.ops.health_timeout_seconds)))
         duration_ms = int((time.monotonic() - start) * 1000)
@@ -64,10 +68,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run lightweight smoke verification against synthetic fixtures.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--command-only", action="store_true", help="Skip ops.health_url probing when verify.smoke is unset")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    result = run_smoke(Path(args.repo).resolve(), timeout=args.timeout)
+    result = run_smoke(Path(args.repo).resolve(), timeout=args.timeout, command_only=args.command_only)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

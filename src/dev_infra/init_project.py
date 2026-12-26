@@ -74,18 +74,21 @@ def _render_dev_infra_json(
     smoke_cmd: Optional[list[str]] = None
     health_url: Optional[str] = None
     start_cmd: Optional[list[str]] = None
+    stop_cmd: Optional[list[str]] = None
     if template == "python-cli":
         smoke_cmd = ["python3", f"bin/{project}", "--help"]
     elif template == "telegram-bot":
         smoke_cmd = ["python3", "-m", "unittest", "discover", "-s", "tests"]
         if port is not None:
             health_url = f"http://127.0.0.1:{port}/health"
-        start_cmd = ["python3", "scripts/start.py"]
+        start_cmd = ["python3", "scripts/start.py", "--daemon"]
+        stop_cmd = ["python3", "scripts/start.py", "--stop"]
     elif template == "mcp-daemon":
         smoke_cmd = ["python3", "-m", "unittest", "discover", "-s", "tests"]
         if port is not None:
             health_url = f"http://127.0.0.1:{port}/health"
-        start_cmd = ["python3", "scripts/start.py"]
+        start_cmd = ["python3", "scripts/start.py", "--daemon"]
+        stop_cmd = ["python3", "scripts/start.py", "--stop"]
 
     data_marker = project if layout == "split" else f"{project}-data"
     payload = {
@@ -152,7 +155,7 @@ def _render_dev_infra_json(
             "watchdog_interval_seconds": 300,
             "health_url": health_url,
             "start_command": start_cmd,
-            "stop_command": None,
+            "stop_command": stop_cmd,
             "build_command": None,
             "migrate_command": None,
             "pre_deploy_snapshot_dbs": [],
@@ -176,6 +179,132 @@ def _render_dev_infra_json(
         },
     }
     return json.dumps(payload, indent=2) + "\n"
+
+
+def _render_start_script(project: str, pkg: str, module: str) -> str:
+    proj_lit = json.dumps(project)
+    desc_lit = json.dumps(f"Start or stop {project}.")
+    return (
+        "from __future__ import annotations\n\n"
+        "import argparse\n"
+        "import http.client\n"
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import signal\n"
+        "import subprocess\n"
+        "import sys\n"
+        "import tempfile\n"
+        "import time\n\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        'sys.path.insert(0, str(ROOT / "src"))\n'
+        f"from {pkg}.{module} import DEFAULT_PORT, make_health_server\n\n"
+        f"PROJECT = {proj_lit}\n\n"
+        "def _resolve_pid_file() -> Path:\n"
+        '    env_dir = os.environ.get("DEV_INFRA_DATA_DIR", "").strip()\n'
+        "    if env_dir:\n"
+        '        return Path(env_dir).expanduser() / f"{PROJECT}.pid"\n'
+        '    cfg_path = ROOT / ".dev-infra.json"\n'
+        "    if cfg_path.is_file():\n"
+        "        try:\n"
+        '            raw = json.loads(cfg_path.read_text(encoding="utf-8")).get("paths", {}).get("data_root")\n'
+        "            if isinstance(raw, str) and raw.strip():\n"
+        '                return Path(raw).expanduser() / f"{PROJECT}.pid"\n'
+        "        except (OSError, json.JSONDecodeError):\n"
+        "            pass\n"
+        '    return Path(tempfile.gettempdir()) / f"{PROJECT}.pid"\n\n'
+        "def _resolve_port(cli_port: int | None) -> int:\n"
+        "    if cli_port is not None:\n"
+        "        return cli_port\n"
+        '    raw = os.environ.get("DEV_INFRA_PORT") or os.environ.get("PORT")\n'
+        "    return int(raw) if raw else DEFAULT_PORT\n\n"
+        "def _start_daemon(port: int) -> int:\n"
+        "    pid_file = _resolve_pid_file()\n"
+        "    try:\n"
+        "        pid_file.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    except OSError:\n"
+        '        pid_file = Path(tempfile.gettempdir()) / f"{PROJECT}.pid"\n'
+        "    proc = subprocess.Popen(\n"
+        '        [sys.executable, str(Path(__file__).resolve()), "--port", str(port)],\n'
+        "        cwd=str(ROOT),\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=subprocess.DEVNULL,\n"
+        "        stderr=subprocess.DEVNULL,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        '    pid_file.write_text(f"{proc.pid}\\n", encoding="utf-8")\n'
+        "    deadline = time.monotonic() + 3.0\n"
+        "    while time.monotonic() < deadline:\n"
+        "        if proc.poll() is not None:\n"
+        "            pid_file.unlink(missing_ok=True)\n"
+        '            print(f"{PROJECT} exited early with code {proc.returncode}", file=sys.stderr)\n'
+        "            return 1\n"
+        "        try:\n"
+        '            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)\n'
+        "            try:\n"
+        '                conn.request("GET", "/health")\n'
+        "                resp = conn.getresponse()\n"
+        "                resp.read()\n"
+        "                if resp.status == 200:\n"
+        "                    return 0\n"
+        "            finally:\n"
+        "                conn.close()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        time.sleep(0.1)\n"
+        "    if proc.poll() is not None:\n"
+        "        pid_file.unlink(missing_ok=True)\n"
+        '        print(f"{PROJECT} exited early with code {proc.returncode}", file=sys.stderr)\n'
+        "        return 1\n"
+        "    return 0\n\n"
+        "def _stop_daemon() -> int:\n"
+        "    pid_file = _resolve_pid_file()\n"
+        '    if not pid_file.is_file() and not os.environ.get("DEV_INFRA_DATA_DIR", "").strip():\n'
+        '        fallback = Path(tempfile.gettempdir()) / f"{PROJECT}.pid"\n'
+        "        if fallback.is_file():\n"
+        "            pid_file = fallback\n"
+        "    if not pid_file.is_file():\n"
+        "        return 0\n"
+        "    try:\n"
+        '        pid = int(pid_file.read_text(encoding="utf-8").strip())\n'
+        "    except (OSError, ValueError):\n"
+        "        pid_file.unlink(missing_ok=True)\n"
+        "        return 0\n"
+        "    try:\n"
+        "        os.kill(pid, signal.SIGTERM)\n"
+        "    except ProcessLookupError:\n"
+        "        pid_file.unlink(missing_ok=True)\n"
+        "        return 0\n"
+        "    deadline = time.monotonic() + 2.0\n"
+        "    while time.monotonic() < deadline:\n"
+        "        try:\n"
+        "            os.kill(pid, 0)\n"
+        "        except ProcessLookupError:\n"
+        "            break\n"
+        "        time.sleep(0.05)\n"
+        "    pid_file.unlink(missing_ok=True)\n"
+        "    return 0\n\n"
+        "def main() -> int:\n"
+        f"    parser = argparse.ArgumentParser(description={desc_lit})\n"
+        "    mode = parser.add_mutually_exclusive_group()\n"
+        '    mode.add_argument("--daemon", action="store_true")\n'
+        '    mode.add_argument("--stop", action="store_true")\n'
+        '    parser.add_argument("--port", type=int, default=None)\n'
+        "    args = parser.parse_args()\n"
+        "    if args.stop:\n"
+        "        return _stop_daemon()\n"
+        "    port = _resolve_port(args.port)\n"
+        "    if args.daemon:\n"
+        "        return _start_daemon(port)\n"
+        "    server = make_health_server(port=port)\n"
+        "    try:\n"
+        "        server.serve_forever()\n"
+        "    finally:\n"
+        "        server.server_close()\n"
+        "    return 0\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
 
 
 def _template_files(project: str, template: str, port: Optional[int]) -> dict[str, str]:
@@ -260,14 +389,7 @@ def _template_files(project: str, template: str, port: Optional[int]) -> dict[st
             "def make_health_server(port: int = DEFAULT_PORT) -> HTTPServer:\n"
             '    return HTTPServer(("127.0.0.1", port), HealthHandler)\n'
         )
-        common["scripts/start.py"] = (
-            "from pathlib import Path\n"
-            "import sys\n"
-            'sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))\n'
-            f"from {pkg}.bot import make_health_server\n\n"
-            "server = make_health_server()\n"
-            "server.serve_forever()\n"
-        )
+        common["scripts/start.py"] = _render_start_script(project, pkg, "bot")
         common["tests/test_bot.py"] = (
             "import unittest\n"
             f"from {pkg} import bot\n\n"
@@ -318,14 +440,7 @@ def _template_files(project: str, template: str, port: Optional[int]) -> dict[st
             "def make_health_server(port: int = DEFAULT_PORT) -> HTTPServer:\n"
             '    return HTTPServer(("127.0.0.1", port), HealthHandler)\n'
         )
-        common["scripts/start.py"] = (
-            "from pathlib import Path\n"
-            "import sys\n"
-            'sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))\n'
-            f"from {pkg}.server import make_health_server\n\n"
-            "server = make_health_server()\n"
-            "server.serve_forever()\n"
-        )
+        common["scripts/start.py"] = _render_start_script(project, pkg, "server")
         common["tests/test_server.py"] = (
             "from pathlib import Path\n"
             "import tempfile\n"
@@ -660,14 +775,28 @@ def bootstrap_project(
 
     gh = resolve_gh_bin(gh_bin) if (create_github_repo or seed_labels or protect_main) else ""
     if create_github_repo:
-        runner(
-            [gh, "repo", "create", repo_slug, "--private", "--source", str(root), "--remote", "origin"],
+        repo_cmd = [gh, "repo", "create", repo_slug, "--private", "--source", str(root), "--remote", "origin"]
+        if (root / ".git").exists():
+            head_proc = runner(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                cwd=root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if head_proc.returncode == 0:
+                repo_cmd.append("--push")
+        repo_proc = runner(
+            repo_cmd,
             cwd=root,
             check=False,
             capture_output=True,
             text=True,
         )
-        summary["github_repo_created"] = True
+        summary["github_repo_created"] = repo_proc.returncode == 0
+        if repo_proc.returncode != 0:
+            detail = (repo_proc.stderr or repo_proc.stdout or f"exit {repo_proc.returncode}").strip()
+            summary["github_repo_error"] = detail[-400:]
 
     if seed_labels:
         for name, color, desc in STANDARD_LABELS:
@@ -681,7 +810,7 @@ def bootstrap_project(
         summary["labels_seeded"] = len(STANDARD_LABELS)
 
     if protect_main:
-        runner(
+        prot_proc = runner(
             [
                 gh,
                 "api",
@@ -700,7 +829,10 @@ def bootstrap_project(
             capture_output=True,
             text=True,
         )
-        summary["branch_protected"] = True
+        summary["branch_protected"] = prot_proc.returncode == 0
+        if prot_proc.returncode != 0:
+            detail = (prot_proc.stderr or prot_proc.stdout or f"exit {prot_proc.returncode}").strip()
+            summary["branch_protection_error"] = detail[-400:]
 
     return summary
 

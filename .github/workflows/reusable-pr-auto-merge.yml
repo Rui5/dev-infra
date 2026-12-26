@@ -36,6 +36,9 @@ on:
       test_path_prefixes_json:
         type: string
         default: '["tests/"]'
+    secrets:
+      automation_token:
+        required: false
 
 permissions:
   contents: write
@@ -60,7 +63,8 @@ jobs:
         github.event.label.name == 'review:passed'
       )
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.automation_token || secrets.GITHUB_TOKEN }}
+      HAS_AUTOMATION_TOKEN: ${{ secrets.automation_token != '' }}
       EVENT_NAME: ${{ github.event_name }}
       PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       COMMENT_BODY: ${{ github.event.comment.body || '' }}
@@ -217,6 +221,38 @@ jobs:
             fi
 
             if [[ "$merge_state" == "BEHIND" ]]; then
+              if [[ "${HAS_AUTOMATION_TOKEN:-false}" != "true" ]]; then
+                behind_checks_json="$(gh api "repos/$REPO_FULL/commits/$head_sha/check-runs?per_page=100")"
+                behind_check_state="$(
+                  CHECKS_JSON="$behind_checks_json" REQUIRED="$REQUIRED_CHECK" python3 -c 'import json, os; d = json.loads(os.environ["CHECKS_JSON"]); req = os.environ["REQUIRED"]; runs = [r for r in d.get("check_runs", []) if r.get("name") == req or str(r.get("name") or "").endswith(f" / {req}")]; latest = sorted(runs, key=lambda r: r.get("id", 0))[-1] if runs else None; print("PENDING" if (not latest or latest.get("status") != "completed") else (latest.get("conclusion") or "FAILURE").upper())'
+                )"
+                if [[ "$behind_check_state" == "SUCCESS" ]]; then
+                  if gh pr merge "$PR_NUMBER" --repo "$REPO_FULL" --squash --delete-branch --match-head-commit "$head_sha"; then
+                    merged=true
+                    break
+                  fi
+                fi
+                gh api -X PUT "repos/$REPO_FULL/pulls/$PR_NUMBER/update-branch" -f "expected_head_sha=$head_sha" >/dev/null
+                spawned=false
+                new_head_sha="$head_sha"
+                for _poll in 1 2 3 4 5; do
+                  sleep 5
+                  new_head_sha="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json headRefOid --jq '.headRefOid // ""')"
+                  if [[ -n "$new_head_sha" && "$new_head_sha" != "$head_sha" ]]; then
+                    new_checks_json="$(gh api "repos/$REPO_FULL/commits/$new_head_sha/check-runs?per_page=100")"
+                    run_count="$(NEW_CHECKS_JSON="$new_checks_json" python3 -c 'import json, os; print(len(json.loads(os.environ["NEW_CHECKS_JSON"]).get("check_runs") or []))')"
+                    if (( run_count > 0 )); then
+                      spawned=true
+                      break
+                    fi
+                  fi
+                done
+                if [[ "$spawned" != "true" ]]; then
+                  gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused: branch was updated to \`${new_head_sha:-unknown}\` using \`GITHUB_TOKEN\`, which suppressed CI re-trigger for \`$REQUIRED_CHECK\`. Run \`devkit dispatch\`, push a commit, or configure the \`automation_token\` secret so CI can re-run."
+                  exit 1
+                fi
+                continue
+              fi
               gh api -X PUT "repos/$REPO_FULL/pulls/$PR_NUMBER/update-branch" -f "expected_head_sha=$head_sha" >/dev/null
               sleep 5
               continue

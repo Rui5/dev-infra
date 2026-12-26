@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
-from dev_infra import init_project, ports
+from dev_infra import init_project, land_branch, ports
 from dev_infra.commit_safety import scan_repository
+from dev_infra.config import load_project_config
 
 
 def _ok(stdout: str = "", cmd: list[str] | None = None) -> subprocess.CompletedProcess:
@@ -57,17 +62,59 @@ class InitAndPortsTests(unittest.TestCase):
                 findings = scan_repository(proj, mode="worktree")
                 self.assertEqual(findings, [], msg=f"{tpl}: {findings}")
 
-                env = dict(os.environ)
-                env["PYTHONPATH"] = str(proj / "src")
-                test_proc = subprocess.run(
-                    ["python3", "-m", "unittest", "discover", "-s", "tests"],
-                    cwd=proj,
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(test_proc.returncode, 0, msg=f"{tpl} failed:\n{test_proc.stdout}\n{test_proc.stderr}")
+                with patch.dict(os.environ):
+                    os.environ.pop("PYTHONPATH", None)
+                    ok, detail = land_branch.run_verify(proj, load_project_config(proj), tier="0")
+                self.assertTrue(ok, msg=f"{tpl} run_verify failed: {detail}")
+
+                if tpl in ("telegram-bot", "mcp-daemon"):
+                    self.assertEqual(cfg["ops"]["start_command"], ["python3", "scripts/start.py", "--daemon"])
+                    self.assertEqual(cfg["ops"]["stop_command"], ["python3", "scripts/start.py", "--stop"])
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1", 0))
+                        free_port = sock.getsockname()[1]
+                    data_dir = root / f"data-{tpl}"
+                    env = dict(os.environ)
+                    env.pop("PYTHONPATH", None)
+                    env["DEV_INFRA_DATA_DIR"] = str(data_dir)
+                    env["DEV_INFRA_PORT"] = str(free_port)
+                    pid_file = data_dir / f"demo-{tpl}.pid"
+                    try:
+                        t0 = time.monotonic()
+                        start_proc = subprocess.run(
+                            cfg["ops"]["start_command"],
+                            cwd=proj,
+                            env=env,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        elapsed = time.monotonic() - t0
+                        self.assertEqual(start_proc.returncode, 0, msg=f"{tpl} start: {start_proc.stderr}")
+                        self.assertLess(elapsed, 5.0, msg=f"{tpl} --daemon took too long: {elapsed:.2f}s")
+                        self.assertTrue(pid_file.is_file(), msg=f"{tpl} missing pid file")
+                        conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2.0)
+                        try:
+                            conn.request("GET", "/health")
+                            resp = conn.getresponse()
+                            body = resp.read()
+                            self.assertEqual(resp.status, 200)
+                            self.assertTrue(json.loads(body.decode("utf-8"))["ok"])
+                        finally:
+                            conn.close()
+                    finally:
+                        stop_proc = subprocess.run(
+                            cfg["ops"]["stop_command"],
+                            cwd=proj,
+                            env=env,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(stop_proc.returncode, 0, msg=f"{tpl} stop: {stop_proc.stderr}")
+                        self.assertFalse(pid_file.exists(), msg=f"{tpl} pid file not removed on --stop")
 
     def test_parse_prd_metadata_and_bootstrap_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,8 +161,12 @@ class InitAndPortsTests(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertEqual(res["port"], 8100)
+            self.assertTrue(res["github_repo_created"])
+            self.assertTrue(res["branch_protected"])
             gh_calls = [c for c in calls if Path(c[0]).name == "gh"]
-            self.assertTrue(any(c[1:3] == ["repo", "create"] for c in gh_calls))
+            repo_create_calls = [c for c in gh_calls if c[1:3] == ["repo", "create"]]
+            self.assertEqual(len(repo_create_calls), 1)
+            self.assertIn("--push", repo_create_calls[0])
             label_calls = [c for c in gh_calls if c[1:3] == ["label", "create"]]
             self.assertEqual(len(label_calls), len(init_project.STANDARD_LABELS))
             self.assertIn("tier:2", [lbl[0] for lbl in init_project.STANDARD_LABELS])
@@ -128,6 +179,48 @@ class InitAndPortsTests(unittest.TestCase):
             scaffold_cfg = json.loads((proj / ".dev-infra.json").read_text(encoding="utf-8"))
             self.assertEqual(scaffold_cfg["decisions"]["model"], "gemini-decision-2")
             self.assertTrue(any(c[1] == "api" and "protection" in " ".join(c) for c in gh_calls))
+
+    def test_bootstrap_project_reports_gh_failures_and_skips_push_without_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "fail-app"
+            proj.mkdir()
+            calls: list[list[str]] = []
+            real_run = subprocess.run
+
+            def failing_gh_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                cmd_list = [str(c) for c in cmd]
+                calls.append(cmd_list)
+                if Path(cmd_list[0]).name == "gh":
+                    if cmd_list[1:3] == ["repo", "create"]:
+                        return subprocess.CompletedProcess(cmd_list, 1, "", "repo create denied")
+                    if cmd_list[1] == "api" and "protection" in " ".join(cmd_list):
+                        return subprocess.CompletedProcess(cmd_list, 1, "", "branch main not found")
+                    return _ok("", cmd_list)
+                if cmd_list[:2] == ["git", "commit"]:
+                    return subprocess.CompletedProcess(cmd_list, 128, "", "no user identity")
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=text)
+
+            res = init_project.bootstrap_project(
+                proj,
+                project="fail-app",
+                repo_slug="example-owner/fail-app",
+                owner="example-owner",
+                template="base",
+                layout="split",
+                ports_path=root / "cfg/ports.json",
+                create_dirs=False,
+                protect_main=True,
+                gh_bin="gh",
+                runner=failing_gh_runner,
+            )
+            self.assertFalse(res["github_repo_created"])
+            self.assertIn("repo create denied", res["github_repo_error"])
+            self.assertFalse(res["branch_protected"])
+            self.assertIn("branch main not found", res["branch_protection_error"])
+            repo_create_calls = [c for c in calls if Path(c[0]).name == "gh" and c[1:3] == ["repo", "create"]]
+            self.assertEqual(len(repo_create_calls), 1)
+            self.assertNotIn("--push", repo_create_calls[0])
 
 
 if __name__ == "__main__":

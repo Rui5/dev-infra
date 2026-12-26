@@ -15,6 +15,9 @@ on:
       infra_ref:
         type: string
         default: "main"
+    secrets:
+      infra_token:
+        required: false
 
 permissions:
   contents: read
@@ -35,6 +38,7 @@ jobs:
           repository: ${{ inputs.infra_repo }}
           ref: ${{ inputs.infra_ref }}
           path: .dev-infra-tools
+          token: ${{ secrets.infra_token || github.token }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -52,3 +56,12 @@ jobs:
             export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"
           fi
           eval "${{ inputs.verify_command }}"
+
+      - name: Run smoke check (command-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d src ]; then
+            export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"
+          fi
+          python3 .dev-infra-tools/bin/devkit smoke --repo . --command-only
