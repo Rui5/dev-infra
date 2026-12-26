@@ -62,3 +62,20 @@ global settings or other conversations):
   ```
 *(When `ANTIGRAVITY_CONVERSATION_ID` is not set in the shell, pass
 `--conversation-id "<id>"` or `--artifact-dir "<artifact dir>"`.)*
+
+### 4. `/proceed prefs` / `/proceed remember <rule>`
+Manage standing owner preferences injected into Stage 1 & Stage 2 context:
+- Inspect saved preferences:
+  ```sh
+  ~/Projects/dev-infra/bin/devkit proceed prefs
+  ```
+- Save a reusable preference rule (deduplicated & `commit-safety`-checked):
+  ```sh
+  ~/Projects/dev-infra/bin/devkit proceed remember "<rule>"
+  ```
+
+### Built-in v2 Automation
+- **Tiered panel + Stage 2.5 Arbiter:** Routine `ask_question`/`Stop` prompts use fast medium models (`gemini-helium-medium`, `claude-sonnet-5-5-medium`, `gemini-4-carbon-medium`), reserving the flagship High panel for borderline shell commands. Any `safety_veto`/`needs_human`/`high` risk hard-stops immediately, while `uncertain` or phrasing splits trigger a single flagship Arbiter tie-breaker.
+- **Tier 2/3 Review Packet auto-ship:** Clean linked-worktree Review Packets passing `commit-safety`, `tier1_safety.scan_tier1_hazards`, Tier 2/3 classification (`auto_ship_enabled_for_tier`), and Stage 1 pre-ship safety auto-continue to open a PR via `devkit ship-pr --cleanup-worktree` (without owner `/ship`; CI + `devkit reviewer` independently gate auto-merge).
+- **Escalation pings:** Genuine human pauses emit a throttled `ops-notify` alert (`notify_cooldown_seconds: 300`).
+- **Fast Stage 1 setup:** Run `~/Projects/dev-infra/bin/devkit proceed setup-key` (or `--from-env`) to save `0600` `~/.config/dev-infra/gemini-decisions.json`.
