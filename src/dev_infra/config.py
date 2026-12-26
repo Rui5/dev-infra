@@ -21,7 +21,7 @@ DEFAULT_NEVER_AUTO_SHIP_PATHS: tuple[str, ...] = (
     "src/dev_infra/hooks/",
     "src/dev_infra/tier1_safety.py",
 )
-INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "sync"})
+INHERITABLE_SECTIONS = frozenset({"guards", "roadmap", "autofix", "ops", "decisions", "proceed", "sync"})
 _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
     "guards": frozenset({"sensitive_path_segments", "extra_allowed_scripts"}),
     "roadmap": frozenset({"marker_prefix"}),
@@ -43,6 +43,7 @@ _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
         }
     ),
     "decisions": frozenset(),
+    "proceed": frozenset(),
     "sync": frozenset({"skip_files"}),
 }
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -233,6 +234,27 @@ class DecisionsConfig:
 
 
 @dataclass(frozen=True)
+class ProceedConfig:
+    enabled: bool = True
+    enable_ask_question: bool = True
+    enable_stop_questions: bool = True
+    enable_command_fallback: bool = True
+    enable_stage1_decisions: bool = True
+    min_confidence: float = 0.85
+    risk_threshold: float = 0.35
+    max_continuations_per_turn: int = 3
+    panel_enabled: bool = True
+    panel_models: tuple[str, ...] = (
+        "gemini-4-neon-high",
+        "claude-opus-5-5-high",
+        "gemini-4-carbon-high",
+    )
+    panel_timeout_seconds: int = 45
+    panel_min_votes: int = 2
+    max_transcript_chars: int = 12000
+
+
+@dataclass(frozen=True)
 class SyncConfig:
     enabled: bool = True
     infra_ref: str = "Rui5/dev-infra@v1"
@@ -256,6 +278,7 @@ class ProjectConfig:
     autofix: AutofixConfig
     ops: OpsConfig
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
+    proceed: ProceedConfig = field(default_factory=ProceedConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     inherit_host_defaults: bool = True
     never_auto_ship_paths: tuple[str, ...] = DEFAULT_NEVER_AUTO_SHIP_PATHS
@@ -366,6 +389,7 @@ def default_config_for_repo(repo_root: Path) -> ProjectConfig:
         ops=OpsConfig(launchd_prefix=f"org.{slug}"),
         decisions=DecisionsConfig(),
         never_auto_ship_paths=DEFAULT_NEVER_AUTO_SHIP_PATHS,
+        proceed=ProceedConfig(),
     )
 
 
@@ -471,6 +495,25 @@ def starter_host_defaults() -> dict[str, Any]:
             "tier1_min_safety_score": 4.5,
             "tier1_max_hazard_prob": 0.15,
         },
+        "proceed": {
+            "enabled": True,
+            "enable_ask_question": True,
+            "enable_stop_questions": True,
+            "enable_command_fallback": True,
+            "enable_stage1_decisions": True,
+            "min_confidence": 0.85,
+            "risk_threshold": 0.35,
+            "max_continuations_per_turn": 3,
+            "panel_enabled": True,
+            "panel_models": [
+                "gemini-4-neon-high",
+                "claude-opus-5-5-high",
+                "gemini-4-carbon-high",
+            ],
+            "panel_timeout_seconds": 45,
+            "panel_min_votes": 2,
+            "max_transcript_chars": 12000,
+        },
         "sync": {
             "enabled": True,
             "infra_ref": "Rui5/dev-infra@v1",
@@ -483,6 +526,175 @@ def write_host_defaults(payload: dict[str, Any], *, explicit: Optional[Path] = N
     validated = validate_host_defaults_payload(payload)
     target = Path(explicit).expanduser() if explicit is not None else DEFAULT_HOST_DEFAULTS_PATH
     return atomic_private_json(target, validated)
+
+
+def _parse_decisions_config(raw_dec: Any) -> DecisionsConfig:
+    if raw_dec is None:
+        raw_dec = {}
+    if not isinstance(raw_dec, dict):
+        raise ConfigError("'decisions' must be an object")
+    dec_defaults = DecisionsConfig()
+    dec_model = raw_dec.get("model", dec_defaults.model)
+    if not isinstance(dec_model, str) or not dec_model.strip():
+        raise ConfigError("'decisions.model' must be a non-empty string")
+    dec_endpoint = raw_dec.get("endpoint", dec_defaults.endpoint)
+    if not isinstance(dec_endpoint, str) or not dec_endpoint.strip().startswith("https://"):
+        raise ConfigError("'decisions.endpoint' must be an https:// URL")
+    return DecisionsConfig(
+        enabled=bool(raw_dec.get("enabled", dec_defaults.enabled)),
+        model=dec_model.strip(),
+        endpoint=dec_endpoint.strip(),
+        timeout_seconds=_as_bounded_float(
+            raw_dec.get("timeout_seconds", dec_defaults.timeout_seconds),
+            "decisions.timeout_seconds",
+            low=1.0,
+            high=60.0,
+        ),
+        min_confidence=_as_bounded_float(
+            raw_dec.get("min_confidence", dec_defaults.min_confidence),
+            "decisions.min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        risk_threshold=_as_bounded_float(
+            raw_dec.get("risk_threshold", dec_defaults.risk_threshold),
+            "decisions.risk_threshold",
+            low=0.0,
+            high=1.0,
+        ),
+        max_input_chars=_as_positive_int(
+            raw_dec.get("max_input_chars", dec_defaults.max_input_chars),
+            "decisions.max_input_chars",
+        ),
+        enable_triage=bool(raw_dec.get("enable_triage", dec_defaults.enable_triage)),
+        enable_pre_ship_gate=bool(raw_dec.get("enable_pre_ship_gate", dec_defaults.enable_pre_ship_gate)),
+        enable_design_fast_path=bool(raw_dec.get("enable_design_fast_path", dec_defaults.enable_design_fast_path)),
+        enable_scout_filter=bool(raw_dec.get("enable_scout_filter", dec_defaults.enable_scout_filter)),
+        scout_min_score=_as_bounded_float(
+            raw_dec.get("scout_min_score", dec_defaults.scout_min_score),
+            "decisions.scout_min_score",
+            low=1.0,
+            high=5.0,
+        ),
+        enable_tier1_safety_check=bool(
+            raw_dec.get("enable_tier1_safety_check", dec_defaults.enable_tier1_safety_check)
+        ),
+        tier1_min_confidence=_as_bounded_float(
+            raw_dec.get("tier1_min_confidence", dec_defaults.tier1_min_confidence),
+            "decisions.tier1_min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        tier1_min_safety_score=_as_bounded_float(
+            raw_dec.get("tier1_min_safety_score", dec_defaults.tier1_min_safety_score),
+            "decisions.tier1_min_safety_score",
+            low=1.0,
+            high=5.0,
+        ),
+        tier1_max_hazard_prob=_as_bounded_float(
+            raw_dec.get("tier1_max_hazard_prob", dec_defaults.tier1_max_hazard_prob),
+            "decisions.tier1_max_hazard_prob",
+            low=0.0,
+            high=1.0,
+        ),
+    )
+
+
+def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
+    if raw_p is None:
+        raw_p = {}
+    if not isinstance(raw_p, dict):
+        raise ConfigError("'proceed' must be an object")
+    defaults = ProceedConfig()
+    if "panel_models" in raw_p:
+        panel_models = _as_str_tuple(raw_p["panel_models"], "proceed.panel_models")
+        if not panel_models:
+            raise ConfigError("'proceed.panel_models' must be a non-empty list of non-empty strings")
+    else:
+        panel_models = defaults.panel_models
+    panel_enabled = bool(raw_p.get("panel_enabled", defaults.panel_enabled))
+    panel_min_votes = _as_positive_int(
+        raw_p.get("panel_min_votes", defaults.panel_min_votes),
+        "proceed.panel_min_votes",
+    )
+    if panel_enabled and panel_min_votes > len(panel_models):
+        raise ConfigError(
+            f"'proceed.panel_min_votes' ({panel_min_votes}) cannot exceed len(panel_models) ({len(panel_models)})"
+        )
+    return ProceedConfig(
+        enabled=bool(raw_p.get("enabled", defaults.enabled)),
+        enable_ask_question=bool(raw_p.get("enable_ask_question", defaults.enable_ask_question)),
+        enable_stop_questions=bool(raw_p.get("enable_stop_questions", defaults.enable_stop_questions)),
+        enable_command_fallback=bool(raw_p.get("enable_command_fallback", defaults.enable_command_fallback)),
+        enable_stage1_decisions=bool(raw_p.get("enable_stage1_decisions", defaults.enable_stage1_decisions)),
+        min_confidence=_as_bounded_float(
+            raw_p.get("min_confidence", defaults.min_confidence),
+            "proceed.min_confidence",
+            low=0.0,
+            high=1.0,
+        ),
+        risk_threshold=_as_bounded_float(
+            raw_p.get("risk_threshold", defaults.risk_threshold),
+            "proceed.risk_threshold",
+            low=0.0,
+            high=1.0,
+        ),
+        max_continuations_per_turn=_as_positive_int(
+            raw_p.get("max_continuations_per_turn", defaults.max_continuations_per_turn),
+            "proceed.max_continuations_per_turn",
+        ),
+        panel_enabled=panel_enabled,
+        panel_models=panel_models,
+        panel_timeout_seconds=_as_positive_int(
+            raw_p.get("panel_timeout_seconds", defaults.panel_timeout_seconds),
+            "proceed.panel_timeout_seconds",
+        ),
+        panel_min_votes=panel_min_votes,
+        max_transcript_chars=_as_positive_int(
+            raw_p.get("max_transcript_chars", defaults.max_transcript_chars),
+            "proceed.max_transcript_chars",
+        ),
+    )
+
+
+def load_proceed_config(
+    cwd: Optional[Path] = None,
+    *,
+    host_defaults_path: Optional[Path] = None,
+) -> tuple[ProceedConfig, DecisionsConfig, Optional[ProjectConfig]]:
+    """Resolve global/repo proceed & decisions config, falling back cleanly outside repos."""
+    if cwd is not None:
+        repo_root = find_repo_root(cwd)
+        if repo_root is not None:
+            primary = resolve_primary_checkout(repo_root)
+            if (primary / CONFIG_FILENAME).is_file():
+                try:
+                    cfg = load_project_config(primary, host_defaults_path=host_defaults_path)
+                    return cfg.proceed, cfg.decisions, cfg
+                except ConfigError:
+                    pass
+    try:
+        host_defaults = load_host_defaults(host_defaults_path)
+    except ConfigError:
+        host_defaults = {}
+    try:
+        proceed_cfg = _parse_proceed_config(host_defaults.get("proceed"))
+    except ConfigError:
+        proceed_cfg = ProceedConfig()
+    raw_dec = host_defaults.get("decisions")
+    if isinstance(raw_dec, dict) and "enabled" in raw_dec:
+        try:
+            dec_cfg = _parse_decisions_config(raw_dec)
+        except ConfigError:
+            dec_cfg = DecisionsConfig(enabled=True)
+    else:
+        merged_dec = dict(raw_dec) if isinstance(raw_dec, dict) else {}
+        merged_dec.setdefault("enabled", True)
+        try:
+            dec_cfg = _parse_decisions_config(merged_dec)
+        except ConfigError:
+            dec_cfg = DecisionsConfig(enabled=True)
+    return proceed_cfg, dec_cfg, None
 
 
 def _merge_dict_prefer_repo(defaults_dict: dict[str, Any], repo_dict: dict[str, Any]) -> dict[str, Any]:
@@ -878,74 +1090,10 @@ def load_project_config(
     )
 
     # Decisions (Gemini Decisions API / gemini-decision-2)
-    raw_dec = raw.get("decisions") or {}
-    if not isinstance(raw_dec, dict):
-        raise ConfigError("'decisions' must be an object")
-    dec_defaults = DecisionsConfig()
-    dec_model = raw_dec.get("model", dec_defaults.model)
-    if not isinstance(dec_model, str) or not dec_model.strip():
-        raise ConfigError("'decisions.model' must be a non-empty string")
-    dec_endpoint = raw_dec.get("endpoint", dec_defaults.endpoint)
-    if not isinstance(dec_endpoint, str) or not dec_endpoint.strip().startswith("https://"):
-        raise ConfigError("'decisions.endpoint' must be an https:// URL")
-    decisions = DecisionsConfig(
-        enabled=bool(raw_dec.get("enabled", dec_defaults.enabled)),
-        model=dec_model.strip(),
-        endpoint=dec_endpoint.strip(),
-        timeout_seconds=_as_bounded_float(
-            raw_dec.get("timeout_seconds", dec_defaults.timeout_seconds),
-            "decisions.timeout_seconds",
-            low=1.0,
-            high=60.0,
-        ),
-        min_confidence=_as_bounded_float(
-            raw_dec.get("min_confidence", dec_defaults.min_confidence),
-            "decisions.min_confidence",
-            low=0.0,
-            high=1.0,
-        ),
-        risk_threshold=_as_bounded_float(
-            raw_dec.get("risk_threshold", dec_defaults.risk_threshold),
-            "decisions.risk_threshold",
-            low=0.0,
-            high=1.0,
-        ),
-        max_input_chars=_as_positive_int(
-            raw_dec.get("max_input_chars", dec_defaults.max_input_chars),
-            "decisions.max_input_chars",
-        ),
-        enable_triage=bool(raw_dec.get("enable_triage", dec_defaults.enable_triage)),
-        enable_pre_ship_gate=bool(raw_dec.get("enable_pre_ship_gate", dec_defaults.enable_pre_ship_gate)),
-        enable_design_fast_path=bool(raw_dec.get("enable_design_fast_path", dec_defaults.enable_design_fast_path)),
-        enable_scout_filter=bool(raw_dec.get("enable_scout_filter", dec_defaults.enable_scout_filter)),
-        scout_min_score=_as_bounded_float(
-            raw_dec.get("scout_min_score", dec_defaults.scout_min_score),
-            "decisions.scout_min_score",
-            low=1.0,
-            high=5.0,
-        ),
-        enable_tier1_safety_check=bool(
-            raw_dec.get("enable_tier1_safety_check", dec_defaults.enable_tier1_safety_check)
-        ),
-        tier1_min_confidence=_as_bounded_float(
-            raw_dec.get("tier1_min_confidence", dec_defaults.tier1_min_confidence),
-            "decisions.tier1_min_confidence",
-            low=0.0,
-            high=1.0,
-        ),
-        tier1_min_safety_score=_as_bounded_float(
-            raw_dec.get("tier1_min_safety_score", dec_defaults.tier1_min_safety_score),
-            "decisions.tier1_min_safety_score",
-            low=1.0,
-            high=5.0,
-        ),
-        tier1_max_hazard_prob=_as_bounded_float(
-            raw_dec.get("tier1_max_hazard_prob", dec_defaults.tier1_max_hazard_prob),
-            "decisions.tier1_max_hazard_prob",
-            low=0.0,
-            high=1.0,
-        ),
-    )
+    decisions = _parse_decisions_config(raw.get("decisions"))
+
+    # Proceed hook policy (global Hybrid 3-Stage proceed evaluator)
+    proceed = _parse_proceed_config(raw.get("proceed"))
 
     # Sync (managed workflow fan-out)
     raw_sync = raw.get("sync") or {}
@@ -977,6 +1125,7 @@ def load_project_config(
         autofix=autofix,
         ops=ops,
         decisions=decisions,
+        proceed=proceed,
         sync=sync_cfg,
         inherit_host_defaults=inherit_host_defaults,
         never_auto_ship_paths=never_auto_ship_paths,

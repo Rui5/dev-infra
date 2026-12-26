@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from dev_infra.config import CONFIG_FILENAME, ProjectConfig, find_repo_root, load_project_config, resolve_primary_checkout
 
@@ -247,6 +247,8 @@ def _validate_single_command(
                 return True, f"Read-only devkit fleet {tokens[2]}"
             if len(tokens) >= 4 and tokens[2] == "defaults" and tokens[3] == "show":
                 return True, "Read-only devkit fleet defaults show"
+        if len(tokens) >= 3 and tokens[1] == "proceed" and tokens[2] in ("status", "on", "off", "eval"):
+            return True, f"Safe devkit proceed {tokens[2]}"
         if len(tokens) >= 3 and tokens[1] in (
             "ship-pr",
             "land-branch",
@@ -320,7 +322,12 @@ def is_low_risk_command(
     return _validate_single_command(text, cfg=cfg, in_worktree=False, cwd=cwd)
 
 
-def evaluate_hook(payload: dict[str, Any], *, cfg_override: Optional[ProjectConfig] = None) -> dict[str, Any]:
+def evaluate_hook(
+    payload: dict[str, Any],
+    *,
+    cfg_override: Optional[ProjectConfig] = None,
+    proceed_fn: Optional[Callable[..., tuple[bool, str]]] = None,
+) -> dict[str, Any]:
     """Evaluate PreToolUse for run_command: allow vetted low-risk commands, otherwise ask."""
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict) or tool_call.get("name") != "run_command":
@@ -352,6 +359,23 @@ def evaluate_hook(payload: dict[str, Any], *, cfg_override: Optional[ProjectConf
     ok, reason = is_low_risk_command(command, cfg=cfg, in_worktree=in_worktree, cwd=cwd_path)
     if ok:
         return {"decision": "allow", "reason": reason}
+    evaluator = proceed_fn
+    if evaluator is None:
+        from dev_infra.hooks import proceed
+
+        evaluator = proceed.evaluate_borderline_command
+    try:
+        auto_ok, auto_reason = evaluator(
+            command,
+            payload=payload,
+            cfg=cfg,
+            in_worktree=in_worktree,
+            cwd=cwd_path,
+        )
+    except Exception:
+        auto_ok, auto_reason = False, reason
+    if auto_ok:
+        return {"decision": "allow", "reason": auto_reason}
     return {"decision": "ask", "reason": reason}
 
 
