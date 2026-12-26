@@ -88,7 +88,7 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | `devkit watchdog` | Bounded local HTTP health watchdog with restart budget, cooldown, and optional auto-incident filing |
 | `devkit fleet` | Host-level project registry (`~/.config/dev-infra/projects.json`), shared defaults (`defaults show\|init`), discovery (`discover`), drift/PR fan-out (`sync [--apply] [--sync-labels] [--open-pr]`), and status dashboard (`status`, `register`, `unregister`) |
 | `devkit live-checkout` | Provision independent `<project>-live` clone and migrate LaunchAgent plists (`status`, `init`, `migrate`) |
-| `devkit proceed` | Global Hybrid 3-Stage `proceed` evaluator for `agy` conversations (`status`; disable with `DEVKIT_PROCEED=0`) |
+| `devkit proceed` | Global Hybrid 3-Stage `proceed` evaluator & `/proceed` slash command for `agy` conversations (`status`, `on`, `off`, `eval`; hooks stay always-on globally, disable with `DEVKIT_PROCEED=0`) |
 | `devkit hook` | Antigravity lifecycle hooks (`main-checkout-guard`, `command-guard`, `roadmap-sync`, `proceed-question`, `proceed-stop`, `proceed-status`) |
 
 ## Verify

@@ -294,18 +294,24 @@ def _current_depth() -> int:
         return 0
 
 
-def is_proceed_disabled() -> tuple[bool, str]:
-    """Return (True, reason) if recursion guard or kill-switch disables `proceed`."""
+def _is_recursion_active() -> bool:
     active = os.environ.get("DEVKIT_PROCEED_ACTIVE", "").strip().lower()
     if active in ("1", "true", "yes"):
-        return True, "recursion_guard"
+        return True
     raw_depth = os.environ.get("DEVKIT_PROCEED_DEPTH", "").strip()
     if raw_depth:
         try:
             if int(raw_depth) >= 1:
-                return True, "recursion_guard"
+                return True
         except ValueError:
-            return True, "recursion_guard"
+            return True
+    return False
+
+
+def is_proceed_disabled() -> tuple[bool, str]:
+    """Return (True, reason) if recursion guard or kill-switch disables `proceed`."""
+    if _is_recursion_active():
+        return True, "recursion_guard"
 
     switch = os.environ.get("DEVKIT_PROCEED", "").strip().lower()
     if switch in _FALSE_ENV:
@@ -729,42 +735,56 @@ def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
     return not findings
 
 
+def _state_dir() -> Path:
+    raw = os.environ.get("DEVKIT_PROCEED_STATE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config/dev-infra/proceed_state"
+
+
+def _conv_state_path(conversation_id: Optional[str]) -> Optional[Path]:
+    conv = str(conversation_id or "").strip()
+    if not conv:
+        return None
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv)[:64] or "unknown"
+    return _state_dir() / f"{safe_id}.json"
+
+
+def _artifact_state_path(artifact_dir: Optional[str]) -> Optional[Path]:
+    raw = str(artifact_dir or "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser() / "scratch/.proceed_state.json"
+
+
 def _state_file_path(payload: dict[str, Any]) -> Path:
-    artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
-    if artifact_dir:
-        return Path(artifact_dir).expanduser() / "scratch/.proceed_state.json"
-    conv_id = str(payload.get("conversationId") or "unknown")
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv_id)[:64] or "unknown"
-    return Path.home() / ".config/dev-infra/proceed_state" / f"{safe_id}.json"
+    art_path = _artifact_state_path(payload.get("artifactDirectoryPath"))
+    if art_path is not None:
+        return art_path
+    conv_path = _conv_state_path(payload.get("conversationId"))
+    if conv_path is not None:
+        return conv_path
+    return _state_dir() / "unknown.json"
 
 
-def _turn_key(payload: dict[str, Any]) -> str:
-    conv = str(payload.get("conversationId") or "")
-    last_input = str(payload.get("lastUserInput") or "")
-    return hashlib.sha256(f"{conv}\n{last_input}".encode("utf-8")).hexdigest()[:16]
-
-
-def _read_turn_count(state_path: Path, key: str) -> int:
-    if not state_path.is_file() or state_path.is_symlink():
-        return 0
+def _read_state_dict(state_path: Optional[Path]) -> dict[str, Any]:
+    if state_path is None or not state_path.is_file() or state_path.is_symlink():
+        return {}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return 0
-    if not isinstance(data, dict) or data.get("turn_key") != key:
-        return 0
-    raw = data.get("count", 0)
-    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def _write_turn_count(state_path: Path, key: str, count: int) -> None:
+def _write_state_dict(state_path: Path, data: dict[str, Any]) -> None:
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = state_path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"turn_key": key, "count": count}, fh)
+                json.dump(data, fh)
         except Exception:
             try:
                 tmp.unlink()
@@ -774,6 +794,70 @@ def _write_turn_count(state_path: Path, key: str, count: int) -> None:
         os.replace(tmp, state_path)
     except OSError:
         return
+
+
+def _is_conversation_paused(payload: dict[str, Any]) -> bool:
+    for path in (
+        _artifact_state_path(payload.get("artifactDirectoryPath")),
+        _conv_state_path(payload.get("conversationId")),
+    ):
+        if _read_state_dict(path).get("paused") is True:
+            return True
+    return False
+
+
+def set_conversation_paused(
+    paused: bool,
+    *,
+    conversation_id: Optional[str] = None,
+    artifact_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    """Persist per-conversation pause state (and reset continuation count on resume)."""
+    eff_conv = str(conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or None
+    targets: list[Path] = []
+    conv_path = _conv_state_path(eff_conv)
+    if conv_path is not None:
+        targets.append(conv_path)
+    art_path = _artifact_state_path(artifact_dir)
+    if art_path is not None and art_path not in targets:
+        targets.append(art_path)
+    if not targets:
+        return {"ok": False, "error": "missing_conversation_or_artifact_target"}
+    updated: list[str] = []
+    for path in targets:
+        state = _read_state_dict(path)
+        state["paused"] = bool(paused)
+        if not paused:
+            state["count"] = 0
+        _write_state_dict(path, state)
+        updated.append(str(path))
+    return {
+        "ok": True,
+        "paused": bool(paused),
+        "conversation_id": eff_conv,
+        "updated_paths": updated,
+    }
+
+
+def _turn_key(payload: dict[str, Any]) -> str:
+    conv = str(payload.get("conversationId") or "")
+    last_input = str(payload.get("lastUserInput") or "")
+    return hashlib.sha256(f"{conv}\n{last_input}".encode("utf-8")).hexdigest()[:16]
+
+
+def _read_turn_count(state_path: Path, key: str) -> int:
+    data = _read_state_dict(state_path)
+    if data.get("turn_key") != key:
+        return 0
+    raw = data.get("count", 0)
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+
+def _write_turn_count(state_path: Path, key: str, count: int) -> None:
+    data = _read_state_dict(state_path)
+    data["turn_key"] = key
+    data["count"] = count
+    _write_state_dict(state_path, data)
 
 
 def _answer_float(ans: Any, key: str, default: float = 0.0) -> float:
@@ -1436,7 +1520,7 @@ def evaluate_ask_question_hook(
 ) -> dict[str, Any]:
     """PreToolUse handler for `ask_question`. Returns deny+reason to auto-answer, allow to prompt user."""
     disabled, _ = is_proceed_disabled()
-    if disabled:
+    if disabled or _is_conversation_paused(payload):
         return {"decision": "allow"}
 
     tool_call = payload.get("toolCall")
@@ -1516,7 +1600,7 @@ def evaluate_stop_hook(
 ) -> dict[str, Any]:
     """Stop hook handler for plain-text questions. Returns continue+reason or {} to stop."""
     disabled, _ = is_proceed_disabled()
-    if disabled:
+    if disabled or _is_conversation_paused(payload):
         return {}
     if payload.get("terminationReason") not in _ALLOWED_STOP_REASONS:
         return {}
@@ -1612,6 +1696,8 @@ def evaluate_borderline_command(
     disabled, _ = is_proceed_disabled()
     if disabled:
         return False, "Proceed disabled"
+    if _is_conversation_paused(payload):
+        return False, "Proceed paused for this conversation"
 
     eff_cwd = cwd if cwd is not None else _cwd_from_payload(payload)
     ae_cfg, dec_cfg, loaded_cfg = _resolve_configs(
@@ -1683,14 +1769,183 @@ def main_stop() -> int:
     return 0
 
 
+def evaluate_on_demand(
+    *,
+    question: str = "",
+    options: Optional[Sequence[str]] = None,
+    is_multi_select: bool = False,
+    transcript_path: Optional[str] = None,
+    hint: str = "",
+    cwd: Optional[Path] = None,
+    cfg_override: Optional[ProjectConfig] = None,
+    proceed_override: Optional[ProceedConfig] = None,
+    decisions_override: Optional[DecisionsConfig] = None,
+    host_defaults_path: Optional[Path] = None,
+    api_key: Optional[str] = None,
+    config_path: Optional[Path] = None,
+    transport: Optional[decisions.TransportFn] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    agy_bin: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run explicit on-demand Hybrid 3-Stage evaluation (never bypasses recursion guard or Stage 0)."""
+    if _is_recursion_active():
+        return {"ok": False, "verdict": "needs_human", "stage": "stage0", "reason": "recursion_guard"}
+
+    ae_cfg, dec_cfg, cfg = _resolve_configs(
+        cwd,
+        cfg_override=cfg_override,
+        proceed_override=proceed_override,
+        decisions_override=decisions_override,
+        host_defaults_path=host_defaults_path,
+    )
+    tx = extract_transcript_context(transcript_path, max_chars=ae_cfg.max_transcript_chars)
+    eff_question = str(question or "").strip() or tx["last_assistant_text"].strip()
+    opt_list = [str(o).strip() for o in (options or ()) if str(o).strip()]
+    if not eff_question and not opt_list:
+        return {"ok": False, "verdict": "needs_human", "stage": "stage0", "reason": "empty_question"}
+
+    boundary_hit = has_hard_owner_boundary_text(f"{eff_question}\n{json.dumps(opt_list)}")
+    if boundary_hit is not None:
+        return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": f"owner_boundary:{boundary_hit}"}
+
+    proj_ctx = load_project_context(cwd)
+    hint_block = f"\n\nOwner Hint:\n{hint.strip()}" if str(hint or "").strip() else ""
+    if len(opt_list) >= 2:
+        q_list = [
+            {
+                "question": eff_question or "Select the best option.",
+                "options": opt_list,
+                "is_multi_select": bool(is_multi_select),
+            }
+        ]
+        context = (
+            f"Project Context:\n{proj_ctx}\n\n"
+            f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
+            f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}"
+        )
+        if not _is_content_safe(context, cfg):
+            return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+
+        if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
+            s1 = _stage1_ask_question(
+                q_list,
+                context,
+                cfg=cfg,
+                ae_cfg=ae_cfg,
+                dec_cfg=dec_cfg,
+                api_key=api_key,
+                config_path=config_path,
+                transport=transport,
+            )
+            if s1["status"] == "auto_proceed":
+                return {
+                    "ok": True,
+                    "verdict": "auto_proceed",
+                    "stage": s1["stage"],
+                    "summary": s1["summary"],
+                    "selections": s1["selections"],
+                    "reason": _format_ask_reason(s1),
+                }
+            if s1["status"] == "needs_human":
+                return {
+                    "ok": True,
+                    "verdict": "needs_human",
+                    "stage": s1.get("stage", "gemini-decision-2"),
+                    "reason": s1.get("reason", "needs_human"),
+                }
+
+        if ae_cfg.panel_enabled:
+            s2 = _stage2_ask_question(q_list, context, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
+            if s2["status"] == "auto_proceed":
+                return {
+                    "ok": True,
+                    "verdict": "auto_proceed",
+                    "stage": s2["stage"],
+                    "summary": s2["summary"],
+                    "selections": s2["selections"],
+                    "reason": _format_ask_reason(s2),
+                }
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "panel",
+                "reason": s2.get("reason", "needs_human"),
+            }
+        return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
+
+    # Plain-text question branch (no >=2 options).
+    context = (
+        f"Project Context:\n{proj_ctx}\n\n"
+        f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
+        f"Last Assistant Message:\n{eff_question[-4000:]}"
+    )
+    if not _is_content_safe(context, cfg):
+        return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+
+    if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
+        s1 = _stage1_stop_question(
+            context,
+            cfg=cfg,
+            ae_cfg=ae_cfg,
+            dec_cfg=dec_cfg,
+            api_key=api_key,
+            config_path=config_path,
+            transport=transport,
+        )
+        if s1["status"] == "auto_proceed":
+            return {
+                "ok": True,
+                "verdict": "auto_proceed",
+                "stage": s1["stage"],
+                "summary": s1["summary"],
+                "answer_text": s1["answer_text"],
+                "reason": f"[devkit-proceed | {s1['summary']}] Auto-selected answer: {s1['answer_text']} Proceed.",
+            }
+        if s1["status"] in ("not_a_question", "needs_human"):
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": s1.get("stage", "gemini-decision-2"),
+                "reason": s1["status"],
+            }
+
+    if ae_cfg.panel_enabled:
+        s2 = _stage2_stop_question(context, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
+        if s2["status"] == "auto_proceed":
+            return {
+                "ok": True,
+                "verdict": "auto_proceed",
+                "stage": s2["stage"],
+                "summary": s2["summary"],
+                "answer_text": s2["answer_text"],
+                "reason": f"[devkit-proceed | {s2['summary']}] Auto-selected answer: {s2['answer_text']} Proceed.",
+            }
+        return {
+            "ok": True,
+            "verdict": "needs_human",
+            "stage": "panel",
+            "reason": s2.get("reason", "needs_human"),
+        }
+    return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
+
+
 def main_status(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect global/repo proceed configuration status.")
     parser.add_argument("--cwd", default=".")
+    parser.add_argument("--conversation-id", default=None)
+    parser.add_argument("--artifact-dir", default=None)
     args = parser.parse_args(argv)
     cwd = Path(args.cwd).expanduser().resolve()
     disabled, disable_reason = is_proceed_disabled()
     ae_cfg, dec_cfg, cfg = load_proceed_config(cwd)
     key, key_source = decisions.load_api_key()
+    eff_conv = str(args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or None
+    conv_paused = _is_conversation_paused(
+        {
+            "conversationId": eff_conv or "",
+            "artifactDirectoryPath": args.artifact_dir or "",
+        }
+    )
     print(
         json.dumps(
             {
@@ -1698,6 +1953,7 @@ def main_status(argv: Optional[Sequence[str]] = None) -> int:
                 "project": cfg.project if cfg is not None else None,
                 "disabled_by_env": disabled,
                 "disable_reason": disable_reason or None,
+                "conversation_paused": conv_paused,
                 "enabled": ae_cfg.enabled,
                 "surfaces": {
                     "ask_question": ae_cfg.enable_ask_question,
@@ -1731,9 +1987,86 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """Top-level `devkit proceed` CLI entry point."""
     parser = argparse.ArgumentParser(description="Global Hybrid 3-Stage `proceed` evaluator for agy conversations.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
     p_status = sub.add_parser("status", help="Show resolved global/repo proceed configuration status")
     p_status.add_argument("--cwd", default=".")
+    p_status.add_argument("--conversation-id", default=None)
+    p_status.add_argument("--artifact-dir", default=None)
+
+    p_on = sub.add_parser("on", help="Resume devkit-proceed hooks for this conversation")
+    p_on.add_argument("--conversation-id", default=None)
+    p_on.add_argument("--artifact-dir", default=None)
+
+    p_off = sub.add_parser("off", help="Pause devkit-proceed hooks for this conversation")
+    p_off.add_argument("--conversation-id", default=None)
+    p_off.add_argument("--artifact-dir", default=None)
+
+    p_eval = sub.add_parser("eval", help="Evaluate a pending question on demand")
+    p_eval.add_argument("--cwd", default=".")
+    p_eval.add_argument("--question", default="")
+    p_eval.add_argument("--options-json", default=None)
+    p_eval.add_argument("--multi-select", action="store_true")
+    p_eval.add_argument("--transcript", default=None)
+    p_eval.add_argument("--hint", default="")
+    p_eval.add_argument("--dry-run", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "status":
-        return main_status(["--cwd", args.cwd])
+        fwd = ["--cwd", args.cwd]
+        if args.conversation_id:
+            fwd.extend(["--conversation-id", args.conversation_id])
+        if args.artifact_dir:
+            fwd.extend(["--artifact-dir", args.artifact_dir])
+        return main_status(fwd)
+    if args.cmd in ("on", "off"):
+        res = set_conversation_paused(
+            paused=(args.cmd == "off"),
+            conversation_id=args.conversation_id,
+            artifact_dir=args.artifact_dir,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "eval":
+        opts: Optional[list[str]] = None
+        if args.options_json is not None:
+            try:
+                parsed_opts = json.loads(args.options_json)
+            except ValueError:
+                print(json.dumps({"ok": False, "error": "invalid_options_json"}))
+                return 1
+            if not isinstance(parsed_opts, list) or not all(isinstance(x, str) for x in parsed_opts):
+                print(json.dumps({"ok": False, "error": "options_json_must_be_string_list"}))
+                return 1
+            opts = parsed_opts
+        cwd = Path(args.cwd).expanduser().resolve()
+        if args.dry_run:
+            _, _, cfg = load_proceed_config(cwd)
+            tx = extract_transcript_context(args.transcript) if args.transcript else {"last_assistant_text": ""}
+            eff_q = str(args.question or "").strip() or tx["last_assistant_text"].strip()
+            combined = f"{eff_q}\n{json.dumps(opts or [])}\n{args.hint}"
+            boundary = has_hard_owner_boundary_text(f"{eff_q}\n{json.dumps(opts or [])}")
+            safe = _is_content_safe(combined, cfg)
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "ok": True,
+                        "owner_boundary": boundary,
+                        "commit_safety_ok": safe,
+                        "options_count": len(opts or []),
+                    },
+                    indent=2,
+                )
+            )
+            return 0 if (boundary is None and safe) else 1
+        res = evaluate_on_demand(
+            question=args.question,
+            options=opts,
+            is_multi_select=args.multi_select,
+            transcript_path=args.transcript,
+            hint=args.hint,
+            cwd=cwd,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     return 2

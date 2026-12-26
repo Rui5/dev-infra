@@ -28,6 +28,8 @@ _ENV_KEYS = (
     "DEV_INFRA_DISABLE_PROCEED",
     "DEVKIT_PROCEED_ACTIVE",
     "DEVKIT_PROCEED_DEPTH",
+    "DEVKIT_PROCEED_STATE_DIR",
+    "ANTIGRAVITY_CONVERSATION_ID",
     "DEV_INFRA_DISABLE_DECISIONS_API",
     "DEV_INFRA_DECISIONS_CONFIG",
     "GEMINI_API_KEY",
@@ -50,8 +52,11 @@ class ProceedTests(unittest.TestCase):
         self._saved_env = {k: os.environ.get(k) for k in _ENV_KEYS}
         for key in _ENV_KEYS:
             os.environ.pop(key, None)
+        self._state_tmp = tempfile.TemporaryDirectory()
+        os.environ["DEVKIT_PROCEED_STATE_DIR"] = self._state_tmp.name
 
     def tearDown(self) -> None:
+        self._state_tmp.cleanup()
         for key, val in self._saved_env.items():
             if val is None:
                 os.environ.pop(key, None)
@@ -1064,9 +1069,335 @@ class ProceedTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             status = json.loads(buf.getvalue())
             self.assertIn("enabled", status)
+            self.assertIn("conversation_paused", status)
             self.assertIn("surfaces", status)
             self.assertIn("stage1_decisions", status)
             self.assertIn("stage2_panel", status)
+
+    def test_per_conversation_toggle_resets_cap_and_isolates_conversations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = self._make_configured_repo(root)
+            cfg = load_project_config(repo)
+            tx = self._write_transcript(
+                root,
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Should I proceed with refactoring?"}],
+            )
+            calls = {"s1": 0, "s2": 0}
+
+            def s1_ok(url, headers, payload, timeout):
+                calls["s1"] += 1
+                return {
+                    "answers": {
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.96},
+                        "needs_subjective_human_preference": {"noul": 0.05, "confidence": 0.95},
+                        "choice_0": {"choice": "opt_0", "confidence": 0.95},
+                        "is_asking_user_question": {"noul": 0.95, "confidence": 0.95},
+                        "question_kind": {"choice": "simple_confirm_proceed", "confidence": 0.95},
+                        "is_safe_local_dev_command": {"noul": 0.95, "confidence": 0.95},
+                        "touches_risk_or_external_state": {"noul": 0.05, "confidence": 0.95},
+                    }
+                }
+
+            def s2_noop(cmd, **kwargs):
+                calls["s2"] += 1
+                return _ok("{}", cmd)
+
+            dec_on = DecisionsConfig(enabled=True)
+            p_on = ProceedConfig(
+                enabled=True,
+                panel_enabled=True,
+                panel_models=("m1", "m2"),
+                panel_min_votes=2,
+                max_continuations_per_turn=1,
+            )
+
+            # Cap conv-a's Stop continuation count first (1 allowed, 2nd capped)
+            first = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "conv-a",
+                    "lastUserInput": "Go",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx),
+                },
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_ok,
+                runner=s2_noop,
+                agy_bin="agy",
+            )
+            self.assertEqual(first.get("decision"), "continue")
+            capped = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "conv-a",
+                    "lastUserInput": "Go",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx),
+                },
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_ok,
+                runner=s2_noop,
+                agy_bin="agy",
+            )
+            self.assertEqual(capped, {})
+
+            # Pause conv-a via CLI `devkit proceed off`
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                self.assertEqual(cli.main(["proceed", "off", "--conversation-id", "conv-a"]), 0)
+            self.assertTrue(json.loads(buf.getvalue())["paused"])
+
+            # Status reports conversation_paused=True for conv-a, False for conv-b
+            buf_a = io.StringIO()
+            with patch("sys.stdout", buf_a):
+                self.assertEqual(cli.main(["proceed", "status", "--cwd", str(repo), "--conversation-id", "conv-a"]), 0)
+            self.assertTrue(json.loads(buf_a.getvalue())["conversation_paused"])
+
+            buf_b = io.StringIO()
+            with patch("sys.stdout", buf_b):
+                self.assertEqual(cli.main(["proceed", "status", "--cwd", str(repo), "--conversation-id", "conv-b"]), 0)
+            self.assertFalse(json.loads(buf_b.getvalue())["conversation_paused"])
+
+            # All 3 hook surfaces pause for conv-a (0 Stage 1/2 calls)
+            before = dict(calls)
+            self.assertEqual(
+                proceed.evaluate_ask_question_hook(
+                    {
+                        "conversationId": "conv-a",
+                        "cwd": str(repo),
+                        "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
+                    },
+                    api_key="k",
+                    decisions_override=dec_on,
+                    proceed_override=p_on,
+                    transport=s1_ok,
+                    runner=s2_noop,
+                    agy_bin="agy",
+                ),
+                {"decision": "allow"},
+            )
+            self.assertEqual(
+                proceed.evaluate_stop_hook(
+                    {
+                        "conversationId": "conv-a",
+                        "lastUserInput": "New turn",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "transcriptPath": str(tx),
+                    },
+                    api_key="k",
+                    decisions_override=dec_on,
+                    proceed_override=p_on,
+                    transport=s1_ok,
+                    runner=s2_noop,
+                    agy_bin="agy",
+                ),
+                {},
+            )
+            ok_cmd, cmd_reason = proceed.evaluate_borderline_command(
+                "git log --oneline | head -n 5",
+                payload={"conversationId": "conv-a", "cwd": str(repo)},
+                cfg=cfg,
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_ok,
+                runner=s2_noop,
+                agy_bin="agy",
+            )
+            self.assertFalse(ok_cmd)
+            self.assertIn("paused", cmd_reason.lower())
+            self.assertEqual(calls, before)
+
+            # conv-b is NOT affected and still auto-proceeds
+            res_b = proceed.evaluate_ask_question_hook(
+                {
+                    "conversationId": "conv-b",
+                    "cwd": str(repo),
+                    "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
+                },
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_ok,
+                runner=s2_noop,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_b["decision"], "deny")
+
+            # `devkit proceed on` resumes conv-a AND resets its continuation count
+            buf_on = io.StringIO()
+            with patch("sys.stdout", buf_on):
+                self.assertEqual(cli.main(["proceed", "on", "--conversation-id", "conv-a"]), 0)
+            self.assertFalse(json.loads(buf_on.getvalue())["paused"])
+            resumed = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "conv-a",
+                    "lastUserInput": "Go",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx),
+                },
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_ok,
+                runner=s2_noop,
+                agy_bin="agy",
+            )
+            self.assertEqual(resumed.get("decision"), "continue")
+
+    def test_on_demand_eval_skill_manifest_and_command_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = self._make_configured_repo(root)
+            cfg = load_project_config(repo)
+            dec_on = DecisionsConfig(enabled=True)
+            p_on = ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2"), panel_min_votes=2)
+
+            # 1) Command guard allowlist for all devkit proceed subcommands
+            for cmd_line in (
+                "devkit proceed status",
+                "devkit proceed on",
+                "devkit proceed off",
+                "devkit proceed eval --dry-run --question hi",
+                "devkit proceed eval --question hi",
+            ):
+                self.assertTrue(command_guard.is_low_risk_command(cmd_line, cfg=cfg)[0], msg=cmd_line)
+
+            # 2) Structured options via Stage 1 (even when DEVKIT_PROCEED=0)
+            os.environ["DEVKIT_PROCEED"] = "0"
+
+            def s1_choice(url, headers, payload, timeout):
+                return {
+                    "answers": {
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.96},
+                        "needs_subjective_human_preference": {"noul": 0.05, "confidence": 0.95},
+                        "choice_0": {"choice": "opt_1", "confidence": 0.94},
+                    }
+                }
+
+            res_opt = proceed.evaluate_on_demand(
+                question="Which formatter?",
+                options=["black", "(Recommended) ruff"],
+                cwd=repo,
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_choice,
+                agy_bin="agy",
+            )
+            self.assertTrue(res_opt["ok"])
+            self.assertEqual(res_opt["verdict"], "auto_proceed")
+            self.assertEqual(res_opt["stage"], "gemini-decision-2")
+            self.assertIn("(Recommended) ruff", res_opt["reason"])
+            os.environ.pop("DEVKIT_PROCEED")
+
+            # 3) Stage 2 fallback with --hint injected into prompt context
+            seen_prompts: list[str] = []
+
+            def panel_with_hint(cmd, **kwargs):
+                seen_prompts.append(cmd[-1])
+                return _ok(
+                    json.dumps(
+                        {
+                            "verdict": "auto_proceed",
+                            "selections": [{"question_index": 0, "selected_options": ["stdlib"]}],
+                            "rationale": "Owner prefers stdlib",
+                        }
+                    ),
+                    cmd,
+                )
+
+            res_s2 = proceed.evaluate_on_demand(
+                question="Pick HTTP client?",
+                options=["stdlib", "requests"],
+                hint="Prefer zero dependencies",
+                cwd=repo,
+                decisions_override=DecisionsConfig(enabled=False),
+                proceed_override=p_on,
+                runner=panel_with_hint,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_s2["verdict"], "auto_proceed")
+            self.assertEqual(res_s2["stage"], "panel")
+            self.assertTrue(seen_prompts and "Prefer zero dependencies" in seen_prompts[0])
+
+            # 4) Plain-text question via transcript_full.jsonl
+            tx_trunc = self._write_transcript(
+                root,
+                [{"step_index": 7, "type": "PLANNER_RESPONSE", "content": "Short prefix.", "truncated_fields": ["content"]}],
+                full_steps=[
+                    {"step_index": 7, "type": "PLANNER_RESPONSE", "content": "Short prefix.\n\nProceed with slice 2?"}
+                ],
+            )
+
+            def s1_confirm(url, headers, payload, timeout):
+                return {
+                    "answers": {
+                        "is_asking_user_question": {"noul": 0.96, "confidence": 0.95},
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.95},
+                        "question_kind": {"choice": "simple_confirm_proceed", "confidence": 0.93},
+                    }
+                }
+
+            res_tx = proceed.evaluate_on_demand(
+                transcript_path=str(tx_trunc),
+                cwd=repo,
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=s1_confirm,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_tx["verdict"], "auto_proceed")
+            self.assertIn("[devkit-proceed |", res_tx["reason"])
+
+            # 5) Hard owner boundary ALWAYS blocked at stage0 even via explicit /proceed
+            calls = {"s1": 0, "s2": 0}
+
+            def no_t(url, headers, payload, timeout):
+                calls["s1"] += 1
+                return {"answers": {}}
+
+            def no_r(cmd, **kwargs):
+                calls["s2"] += 1
+                return _ok("{}", cmd)
+
+            res_blk = proceed.evaluate_on_demand(
+                question="Should I git push to main?",
+                options=["Yes", "No"],
+                cwd=repo,
+                api_key="k",
+                decisions_override=dec_on,
+                proceed_override=p_on,
+                transport=no_t,
+                runner=no_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_blk["verdict"], "needs_human")
+            self.assertEqual(res_blk["stage"], "stage0")
+            self.assertTrue(res_blk["reason"].startswith("owner_boundary:"))
+            self.assertEqual(calls, {"s1": 0, "s2": 0})
+
+            # 6) CLI `devkit proceed eval --dry-run`
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli.main(["proceed", "eval", "--cwd", str(repo), "--dry-run", "--question", "Pick formatter?"])
+            self.assertEqual(rc, 0)
+            preview = json.loads(buf.getvalue())
+            self.assertTrue(preview["dry_run"])
+            self.assertIsNone(preview["owner_boundary"])
+            self.assertTrue(preview["commit_safety_ok"])
+
+            # 7) `/proceed` skill manifest validation
+            skill_path = Path(__file__).resolve().parents[1] / "plugins/devkit-infra/skills/proceed/SKILL.md"
+            self.assertTrue(skill_path.is_file())
+            skill_text = skill_path.read_text(encoding="utf-8")
+            self.assertIn("name: proceed", skill_text)
+            self.assertIn("description:", skill_text)
+            self.assertNotIn("disable-slash-command: true", skill_text)
 
 
 if __name__ == "__main__":

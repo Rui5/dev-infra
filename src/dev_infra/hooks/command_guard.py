@@ -247,6 +247,8 @@ def _validate_single_command(
                 return True, f"Read-only devkit fleet {tokens[2]}"
             if len(tokens) >= 4 and tokens[2] == "defaults" and tokens[3] == "show":
                 return True, "Read-only devkit fleet defaults show"
+        if len(tokens) >= 3 and tokens[1] == "proceed" and tokens[2] in ("status", "on", "off", "eval"):
+            return True, f"Safe devkit proceed {tokens[2]}"
         if len(tokens) >= 3 and tokens[1] in (
             "ship-pr",
             "land-branch",
@@ -263,7 +265,6 @@ def _validate_single_command(
             "fleet",
             "live-checkout",
             "ops-notify",
-            "proceed",
         ):
             if tokens[2] == "status" or "--dry-run" in tokens or (tokens[1] == "autopilot" and tokens[2] == "discover"):
                 return True, f"Read-only/dry-run devkit {tokens[1]}"

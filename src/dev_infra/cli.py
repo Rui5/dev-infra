@@ -42,7 +42,7 @@ Commands:
   scout           Idle-time read-only Proactive Scout proposing bounded tasks
   autopilot       Host-wide fleet autopilot (discover, run, status, install)
   decisions       Gemini Decisions API (gemini-decision-2) client & checks
-  proceed         Global Hybrid 3-Stage proceed evaluator for agy prompts (status)
+  proceed         Global Hybrid 3-Stage proceed evaluator for agy prompts (status, on, off, eval)
   ops-notify      Host-level sanitized operational alert relay
   deploy-watcher  Pull-only GitOps deploy watcher with detached verify and rollback
   backup          Online SQLite backups, retention pruning, and log rotation
