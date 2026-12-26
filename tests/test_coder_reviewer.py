@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import namedtuple
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,15 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
         self._old_desk = os.environ.get("DEV_INFRA_DISABLE_DESKTOP_NOTIFY")
         os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
         os.environ["DEV_INFRA_DISABLE_DESKTOP_NOTIFY"] = "1"
+        usage = namedtuple("usage", ["total", "used", "free"])(100 * 1024**3, 10 * 1024**3, 90 * 1024**3)
+        for target, kwargs in (
+            ("dev_infra.autofix_worker.shutil.disk_usage", {"return_value": usage}),
+            ("dev_infra.autofix_worker._in_quiet_window", {"return_value": False}),
+            ("dev_infra.reviewer_worker._in_quiet_window", {"return_value": False}),
+        ):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         for key, old in (
