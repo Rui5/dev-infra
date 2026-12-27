@@ -622,12 +622,17 @@ def _is_scoped_worktree_branch_rename(rest: list[str], cfg: Optional[ProjectConf
     return all(n.lower() not in {p.lower() for p in protected} for n in names)
 
 
+_REVIEW_PACKET_ALLOWED_BOUNDARIES = frozenset(
+    {"review_packet_gate", "ship_or_land", "merge_main", "git_push"}
+)
+
+
 def has_only_review_packet_boundary(text: str) -> bool:
-    """Return True iff the only matched Stage 0 owner boundary is `review_packet_gate`."""
+    """Return True when text is a Review Packet with no non-PR hard boundaries."""
     if not text:
         return False
     matched = {name for name, pattern in _OWNER_BOUNDARY_PATTERNS if pattern.search(text)}
-    return matched == {"review_packet_gate"}
+    return "review_packet_gate" in matched and matched.issubset(_REVIEW_PACKET_ALLOWED_BOUNDARIES)
 
 
 def is_hard_blocked_command(
@@ -2297,6 +2302,25 @@ def evaluate_review_packet_auto_ship(
     if ahead < 1:
         return None
 
+    local_head_proc = runner(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    remote_head_proc = runner(
+        ["git", "rev-parse", "--verify", "--quiet", f"{cfg.ops.remote}/{branch}"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    local_head = (local_head_proc.stdout or "").strip() if local_head_proc.returncode == 0 else ""
+    remote_head = (remote_head_proc.stdout or "").strip() if remote_head_proc.returncode == 0 else ""
+    if local_head and remote_head and local_head == remote_head:
+        return {"status": "already_pushed", "branch": branch}
+
     names_proc = runner(
         ["git", "diff", "--name-only", f"{base_ref}..HEAD"],
         cwd=repo_root,
@@ -2343,14 +2367,16 @@ def evaluate_review_packet_auto_ship(
         return None
 
     hazards = tier1_safety.scan_tier1_hazards(changed_files, pr_diff, [], non_test_loc, cfg)
-    if hazards.get("triggers") or hazards.get("hard_blocks") or hazards.get("block_and_fix_hazards"):
-        return None
-
+    has_hazards = bool(
+        hazards.get("triggers") or hazards.get("hard_blocks") or hazards.get("block_and_fix_hazards")
+    )
     tier = reviewer_worker.classify_pr_risk_tier(changed_files, non_test_loc, [], cfg)
-    if tier not in (2, 3) or not cfg.autofix.auto_ship_enabled_for_tier(tier):
-        return None
-
-    if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
+    clean_tier23 = (
+        not has_hazards
+        and tier in (2, 3)
+        and cfg.autofix.auto_ship_enabled_for_tier(tier)
+    )
+    if clean_tier23 and ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         sem_gate = decisions.evaluate_pr_safety_gate(
             cfg,
             pr_title=branch,
@@ -2361,9 +2387,47 @@ def evaluate_review_packet_auto_ship(
             transport=transport,
         )
         if isinstance(sem_gate, dict) and sem_gate.get("upgrade_to_tier1") is True:
-            return None
+            clean_tier23 = False
+
+    if cfg.guards.allow_for_review_handoff:
+        if clean_tier23:
+            return {
+                "status": "auto_proceed",
+                "mode": "for_review",
+                "tier": tier,
+                "changed_files": changed_files,
+                "non_test_loc": non_test_loc,
+                "branch": branch,
+                "reason": (
+                    f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC, 0 hazards] "
+                    f"Review Packet cleared deterministic Tier {tier} safety gates (`allow_for_review_handoff=true`). "
+                    "Hand off the verified branch via `~/Projects/dev-infra/bin/devkit ship-pr --for-review` "
+                    "(opens/reuses Draft PR labeled `review:needed` with no `/ship`; CI + `devkit reviewer` will verify and auto-merge) "
+                    "and report the PR URL."
+                ),
+            }
+        return {
+            "status": "auto_proceed",
+            "mode": "for_review",
+            "tier": tier,
+            "changed_files": changed_files,
+            "non_test_loc": non_test_loc,
+            "branch": branch,
+            "reason": (
+                f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC] "
+                "Review Packet is commit-safety clean in a linked worktree (`allow_for_review_handoff=true`). "
+                "Hand off the verified branch via `~/Projects/dev-infra/bin/devkit ship-pr --for-review` "
+                "(opens/reuses Draft PR labeled `review:needed` with no `/ship` so CI + `devkit reviewer` + `tier1_safety` evaluate it) "
+                "and report the PR URL."
+            ),
+        }
+
+    if not clean_tier23:
+        return None
 
     return {
+        "status": "auto_proceed",
+        "mode": "cleanup_worktree",
         "tier": tier,
         "changed_files": changed_files,
         "non_test_loc": non_test_loc,
@@ -2547,6 +2611,8 @@ def evaluate_stop_hook(
             runner=runner,
         )
         if auto_ship is not None:
+            if auto_ship.get("status") == "already_pushed":
+                return {}
             _write_turn_count(state_path, t_key, used_count + 1)
             return {"decision": "continue", "reason": auto_ship["reason"]}
         _maybe_notify_escalation(
