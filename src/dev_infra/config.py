@@ -234,6 +234,18 @@ class DecisionsConfig:
     tier1_max_hazard_prob: float = 0.15
 
 
+DEFAULT_PROCEED_PANEL_MODELS: tuple[str, ...] = (
+    "gemini-4-neon-high",
+    "claude-opus-5-5-high",
+    "gemini-4-carbon-high",
+)
+DEFAULT_PROCEED_FAST_PANEL_MODELS: tuple[str, ...] = (
+    "gemini-helium-medium",
+    "claude-sonnet-5-5-medium",
+    "gemini-4-carbon-medium",
+)
+
+
 @dataclass(frozen=True)
 class ProceedConfig:
     enabled: bool = True
@@ -245,14 +257,17 @@ class ProceedConfig:
     risk_threshold: float = 0.35
     max_continuations_per_turn: int = 3
     panel_enabled: bool = True
-    panel_models: tuple[str, ...] = (
-        "gemini-4-neon-high",
-        "claude-opus-5-5-high",
-        "gemini-4-carbon-high",
-    )
+    panel_models: tuple[str, ...] = DEFAULT_PROCEED_PANEL_MODELS
+    fast_panel_models: Optional[tuple[str, ...]] = None
     panel_timeout_seconds: int = 45
     panel_min_votes: int = 2
     max_transcript_chars: int = 12000
+    arbiter_enabled: bool = True
+    arbiter_model: str = "gemini-4-neon-high"
+    auto_ship_review_packets: bool = True
+    preferences_path: Optional[str] = None
+    notify_on_escalation: bool = True
+    notify_cooldown_seconds: int = 300
 
 
 @dataclass(frozen=True)
@@ -507,14 +522,16 @@ def starter_host_defaults() -> dict[str, Any]:
             "risk_threshold": 0.35,
             "max_continuations_per_turn": 3,
             "panel_enabled": True,
-            "panel_models": [
-                "gemini-4-neon-high",
-                "claude-opus-5-5-high",
-                "gemini-4-carbon-high",
-            ],
+            "panel_models": list(DEFAULT_PROCEED_PANEL_MODELS),
+            "fast_panel_models": list(DEFAULT_PROCEED_FAST_PANEL_MODELS),
             "panel_timeout_seconds": 45,
             "panel_min_votes": 2,
             "max_transcript_chars": 12000,
+            "arbiter_enabled": True,
+            "arbiter_model": "gemini-4-neon-high",
+            "auto_ship_review_packets": True,
+            "notify_on_escalation": True,
+            "notify_cooldown_seconds": 300,
         },
         "sync": {
             "enabled": True,
@@ -614,6 +631,12 @@ def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
             raise ConfigError("'proceed.panel_models' must be a non-empty list of non-empty strings")
     else:
         panel_models = defaults.panel_models
+    fast_panel_models: Optional[tuple[str, ...]] = None
+    if "fast_panel_models" in raw_p and raw_p["fast_panel_models"] is not None:
+        parsed_fast = _as_str_tuple(raw_p["fast_panel_models"], "proceed.fast_panel_models")
+        if not parsed_fast:
+            raise ConfigError("'proceed.fast_panel_models' must be a non-empty list of non-empty strings")
+        fast_panel_models = parsed_fast
     panel_enabled = bool(raw_p.get("panel_enabled", defaults.panel_enabled))
     panel_min_votes = _as_positive_int(
         raw_p.get("panel_min_votes", defaults.panel_min_votes),
@@ -623,6 +646,22 @@ def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
         raise ConfigError(
             f"'proceed.panel_min_votes' ({panel_min_votes}) cannot exceed len(panel_models) ({len(panel_models)})"
         )
+    if panel_enabled and fast_panel_models is not None and panel_min_votes > len(fast_panel_models):
+        raise ConfigError(
+            f"'proceed.panel_min_votes' ({panel_min_votes}) cannot exceed len(fast_panel_models) ({len(fast_panel_models)})"
+        )
+    arbiter_model_raw = raw_p.get("arbiter_model", defaults.arbiter_model)
+    if not isinstance(arbiter_model_raw, str) or not arbiter_model_raw.strip():
+        raise ConfigError("'proceed.arbiter_model' must be a non-empty string")
+    prefs_raw = raw_p.get("preferences_path")
+    prefs_path: Optional[str] = None
+    if prefs_raw is not None:
+        if not isinstance(prefs_raw, str) or not prefs_raw.strip():
+            raise ConfigError("'proceed.preferences_path' must be a non-empty string or null")
+        prefs_path = prefs_raw.strip()
+    cooldown_raw = raw_p.get("notify_cooldown_seconds", defaults.notify_cooldown_seconds)
+    if isinstance(cooldown_raw, bool) or not isinstance(cooldown_raw, int) or cooldown_raw < 0:
+        raise ConfigError("'proceed.notify_cooldown_seconds' must be a non-negative integer")
     return ProceedConfig(
         enabled=bool(raw_p.get("enabled", defaults.enabled)),
         enable_ask_question=bool(raw_p.get("enable_ask_question", defaults.enable_ask_question)),
@@ -647,6 +686,7 @@ def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
         ),
         panel_enabled=panel_enabled,
         panel_models=panel_models,
+        fast_panel_models=fast_panel_models,
         panel_timeout_seconds=_as_positive_int(
             raw_p.get("panel_timeout_seconds", defaults.panel_timeout_seconds),
             "proceed.panel_timeout_seconds",
@@ -656,6 +696,12 @@ def _parse_proceed_config(raw_p: Any) -> ProceedConfig:
             raw_p.get("max_transcript_chars", defaults.max_transcript_chars),
             "proceed.max_transcript_chars",
         ),
+        arbiter_enabled=bool(raw_p.get("arbiter_enabled", defaults.arbiter_enabled)),
+        arbiter_model=arbiter_model_raw.strip(),
+        auto_ship_review_packets=bool(raw_p.get("auto_ship_review_packets", defaults.auto_ship_review_packets)),
+        preferences_path=prefs_path,
+        notify_on_escalation=bool(raw_p.get("notify_on_escalation", defaults.notify_on_escalation)),
+        notify_cooldown_seconds=cooldown_raw,
     )
 
 
