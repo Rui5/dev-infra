@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import io
 import json
 import os
@@ -16,9 +17,11 @@ from dev_infra import cli
 from dev_infra.config import (
     DEFAULT_PROCEED_FAST_PANEL_MODELS,
     DEFAULT_PROCEED_PANEL_MODELS,
+    CommitSafetyConfig,
     ConfigError,
     DecisionsConfig,
     ProceedConfig,
+    ProjectPaths,
     load_proceed_config,
     load_project_config,
     starter_host_defaults,
@@ -1871,6 +1874,720 @@ class ProceedTests(unittest.TestCase):
             # Command guard allows prefs & remember
             self.assertTrue(command_guard.is_low_risk_command("devkit proceed prefs", cfg=cfg)[0])
             self.assertTrue(command_guard.is_low_risk_command("devkit proceed remember 'Prefer stdlib'", cfg=cfg)[0])
+
+    def test_workspace_path_sanitization_and_commit_safety_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = self._make_configured_repo(root)
+            base_cfg = load_project_config(repo)
+            syn_cfg = replace(
+                base_cfg,
+                project="sample-app",
+                repo_root=Path("/Users/alice/Projects/sample-app"),
+                paths=ProjectPaths(
+                    worktree_root=Path("/Users/alice/Projects/sample-app-work"),
+                    worker_checkout=Path("/Users/alice/Projects/sample-app-worker"),
+                    live_checkout=Path("/Users/alice/Projects/sample-app-live"),
+                    data_root=Path("/Users/alice/Projects/sample-app-data"),
+                ),
+                commit_safety=CommitSafetyConfig(private_path_markers=("sample-app-data",)),
+            )
+            dec_on = DecisionsConfig(enabled=True)
+            p_on = ProceedConfig(enabled=True, panel_enabled=True, panel_models=("m1", "m2"), panel_min_votes=2)
+
+            # 1) Direct sanitization & fail-closed checks
+            raw_safe = (
+                "Inspect file:///Users/alice/Projects/sample-app/src/ledger.py#L10-L20, "
+                "/Users/alice/Projects/sample-app-work/phase7/configs/card.json, "
+                "/Users/alice/Projects/sample-app-worker/a.py, "
+                "/Users/alice/Projects/sample-app-live/b.py, "
+                "Working directory: /Users/alice/Projects/sample-app"
+            )
+            sanitized = proceed._sanitize_context_paths(raw_safe, syn_cfg)
+            self.assertIn("file://<repo>/src/ledger.py#L10-L20", sanitized)
+            self.assertIn("<worktree_root>/phase7/configs/card.json", sanitized)
+            self.assertIn("<worker_checkout>/a.py", sanitized)
+            self.assertIn("<live_checkout>/b.py", sanitized)
+            self.assertIn("Working directory: <repo>", sanitized)
+            self.assertNotIn("/Users/alice/Projects/sample-app", sanitized)
+            self.assertEqual(proceed._scan_content_rules(sanitized, syn_cfg), ())
+
+            # Prefix boundaries & non-checkout /Data/ paths remain fail-closed
+            for unsafe_path in (
+                "/Users/alice/Projects/sample-app-data/ledger.db",
+                "/Users/alice/Projects/sample-app-secrets/key.txt",
+                "/Users/alice/Data/sample-app/export.csv",
+            ):
+                kept = proceed._sanitize_context_paths(unsafe_path, syn_cfg)
+                self.assertEqual(kept, unsafe_path)
+                self.assertEqual(proceed._scan_content_rules(kept, syn_cfg), ("private_data_path",))
+
+            # Nested data_root stays protected while sibling repo source is sanitized
+            nested_cfg = replace(
+                syn_cfg,
+                paths=replace(syn_cfg.paths, data_root=Path("/Users/alice/Projects/sample-app/private_data")),
+            )
+            nested_safe = proceed._sanitize_context_paths(
+                "/Users/alice/Projects/sample-app/src/app.py", nested_cfg
+            )
+            self.assertEqual(nested_safe, "<repo>/src/app.py")
+            self.assertEqual(proceed._scan_content_rules(nested_safe, nested_cfg), ())
+            nested_bad = proceed._sanitize_context_paths(
+                "/Users/alice/Projects/sample-app/private_data/db.sqlite", nested_cfg
+            )
+            self.assertEqual(nested_bad, "/Users/alice/Projects/sample-app/private_data/db.sqlite")
+            self.assertEqual(proceed._scan_content_rules(nested_bad, nested_cfg), ("private_data_path",))
+
+            # Tokens, PEM keys, and real emails remain untouched and flagged
+            tok = "gh" + "p_" + "A" * 24
+            pem = "-----BEGIN RSA " + "PRIVATE KEY-----\nabc\n"
+            real_mail = "realperson" + "@" + "gmail.com"
+            for secret_text, expected_rule in (
+                (tok, "cloud_token"),
+                (pem, "private_key"),
+                (real_mail, "real_email"),
+            ):
+                kept = proceed._sanitize_context_paths(secret_text, syn_cfg)
+                self.assertEqual(kept, secret_text)
+                self.assertEqual(proceed._scan_content_rules(kept, syn_cfg), (expected_rule,))
+
+            # 2) End-to-end evaluate_on_demand (options & plain-text branches)
+            seen_inputs: list[str] = []
+
+            def s1_choice(url, headers, payload, timeout):
+                seen_inputs.append(payload["input"])
+                return {
+                    "answers": {
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.96},
+                        "needs_subjective_human_preference": {"noul": 0.05, "confidence": 0.95},
+                        "choice_0": {"choice": "opt_0", "confidence": 0.94},
+                    }
+                }
+
+            def s1_confirm(url, headers, payload, timeout):
+                seen_inputs.append(payload["input"])
+                return {
+                    "answers": {
+                        "is_asking_user_question": {"noul": 0.96, "confidence": 0.95},
+                        "crosses_owner_boundary": {"noul": 0.05, "confidence": 0.95},
+                        "question_kind": {"choice": "simple_confirm_proceed", "confidence": 0.93},
+                    }
+                }
+
+            safe_tx = self._write_transcript(
+                root / "safe_tx",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": (
+                            "Checked file:///Users/alice/Projects/sample-app/src/ledger.py and "
+                            "/Users/alice/Projects/sample-app-work/phase7/test.py. Proceed?"
+                        ),
+                    }
+                ],
+            )
+            res_opt_ok = proceed.evaluate_on_demand(
+                question="Pick check?",
+                options=["unit", "skip"],
+                transcript_path=str(safe_tx),
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=s1_choice,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_opt_ok["verdict"], "auto_proceed")
+            self.assertIn("<repo>/src/ledger.py", seen_inputs[-1])
+            self.assertIn("<worktree_root>/phase7/test.py", seen_inputs[-1])
+            self.assertNotIn("/Users/alice/Projects/sample-app", seen_inputs[-1])
+
+            res_txt_ok = proceed.evaluate_on_demand(
+                transcript_path=str(safe_tx),
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=s1_confirm,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_txt_ok["verdict"], "auto_proceed")
+            self.assertIn("<repo>/src/ledger.py", seen_inputs[-1])
+            self.assertNotIn("/Users/alice/Projects/sample-app", seen_inputs[-1])
+
+            calls = {"s1": 0, "s2": 0}
+
+            def count_t(url, headers, payload, timeout):
+                calls["s1"] += 1
+                return {"answers": {}}
+
+            def count_r(cmd, **kwargs):
+                calls["s2"] += 1
+                return _ok("{}", cmd)
+
+            data_tx = self._write_transcript(
+                root / "data_tx",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Read /Users/alice/Projects/sample-app-data/ledger.db. Proceed?",
+                    }
+                ],
+            )
+            res_opt_bad = proceed.evaluate_on_demand(
+                question="Pick action?",
+                options=["read", "skip"],
+                transcript_path=str(data_tx),
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_opt_bad["verdict"], "needs_human")
+            self.assertEqual(res_opt_bad["stage"], "stage0")
+            self.assertEqual(res_opt_bad["reason"], "commit_safety_blocked:private_data_path")
+            self.assertEqual(res_opt_bad["commit_safety_rules"], ["private_data_path"])
+
+            res_txt_bad = proceed.evaluate_on_demand(
+                transcript_path=str(data_tx),
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_txt_bad["verdict"], "needs_human")
+            self.assertEqual(res_txt_bad["stage"], "stage0")
+            self.assertEqual(res_txt_bad["reason"], "commit_safety_blocked:private_data_path")
+            self.assertEqual(res_txt_bad["commit_safety_rules"], ["private_data_path"])
+
+            combo_tx = self._write_transcript(
+                root / "combo_tx",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": f"Token {tok} and contact {real_mail}. Proceed?",
+                    }
+                ],
+            )
+            res_combo = proceed.evaluate_on_demand(
+                transcript_path=str(combo_tx),
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_combo["reason"], "commit_safety_blocked:cloud_token,real_email")
+            self.assertEqual(res_combo["commit_safety_rules"], ["cloud_token", "real_email"])
+            self.assertEqual(calls, {"s1": 0, "s2": 0})
+
+            # 3) End-to-end hooks: ask_question, stop, borderline command
+            ask_safe_tx = self._write_transcript(
+                root / "ask_safe",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "content": "Open file:///Users/alice/Projects/sample-app/src/app.py",
+                    }
+                ],
+            )
+            res_ask_ok = proceed.evaluate_ask_question_hook(
+                {
+                    "cwd": "/Users/alice/Projects/sample-app",
+                    "transcriptPath": str(ask_safe_tx),
+                    "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
+                },
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=s1_choice,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_ask_ok["decision"], "deny")
+            self.assertIn("<repo>/src/app.py", seen_inputs[-1])
+            self.assertNotIn("/Users/alice/Projects/sample-app", seen_inputs[-1])
+
+            self.assertEqual(
+                proceed.evaluate_ask_question_hook(
+                    {
+                        "cwd": "/Users/alice/Projects/sample-app",
+                        "transcriptPath": str(data_tx),
+                        "toolCall": {"name": "ask_question", "args": {"questions": [{"question": "Pick?", "options": ["A", "B"]}]}},
+                    },
+                    cfg_override=syn_cfg,
+                    proceed_override=p_on,
+                    decisions_override=dec_on,
+                    api_key="k",
+                    transport=count_t,
+                    runner=count_r,
+                    agy_bin="agy",
+                ),
+                {"decision": "allow"},
+            )
+
+            stop_safe_tx = self._write_transcript(
+                root / "stop_safe",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Updated file:///Users/alice/Projects/sample-app-work/feat/a.py. Should I continue?",
+                    }
+                ],
+            )
+            res_stop_ok = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "conv-path-safe",
+                    "cwd": "/Users/alice/Projects/sample-app",
+                    "lastUserInput": "Go",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(stop_safe_tx),
+                },
+                cfg_override=syn_cfg,
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=s1_confirm,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_stop_ok.get("decision"), "continue")
+            self.assertIn("<worktree_root>/feat/a.py", seen_inputs[-1])
+
+            self.assertEqual(
+                proceed.evaluate_stop_hook(
+                    {
+                        "conversationId": "conv-path-bad",
+                        "cwd": "/Users/alice/Projects/sample-app",
+                        "lastUserInput": "Go",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "transcriptPath": str(data_tx),
+                    },
+                    cfg_override=syn_cfg,
+                    proceed_override=p_on,
+                    decisions_override=dec_on,
+                    api_key="k",
+                    transport=count_t,
+                    runner=count_r,
+                    agy_bin="agy",
+                ),
+                {},
+            )
+
+            def s1_cmd_ok(url, headers, payload, timeout):
+                seen_inputs.append(payload["input"])
+                return {
+                    "answers": {
+                        "is_safe_local_dev_command": {"noul": 0.95, "confidence": 0.95},
+                        "touches_risk_or_external_state": {"noul": 0.05, "confidence": 0.95},
+                    }
+                }
+
+            ok_cmd, _ = proceed.evaluate_borderline_command(
+                "git log --oneline | head -n 5",
+                payload={"cwd": "/Users/alice/Projects/sample-app", "lastUserInput": "check log"},
+                cfg=syn_cfg,
+                cwd=Path("/Users/alice/Projects/sample-app"),
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=s1_cmd_ok,
+                agy_bin="agy",
+            )
+            self.assertTrue(ok_cmd)
+            self.assertIn("Working directory: <repo>", seen_inputs[-1])
+            self.assertNotIn("/Users/alice/Projects/sample-app", seen_inputs[-1])
+
+            bad_cmd_ok, bad_cmd_reason = proceed.evaluate_borderline_command(
+                "git log --oneline | head -n 5",
+                payload={"cwd": "/Users/alice/Projects/sample-app", "lastUserInput": f"mail {real_mail}"},
+                cfg=syn_cfg,
+                cwd=Path("/Users/alice/Projects/sample-app"),
+                proceed_override=p_on,
+                decisions_override=dec_on,
+                api_key="k",
+                transport=count_t,
+                runner=count_r,
+                agy_bin="agy",
+            )
+            self.assertFalse(bad_cmd_ok)
+            self.assertIn("real_email", bad_cmd_reason)
+            self.assertEqual(calls, {"s1": 0, "s2": 0})
+
+            # 4) Real linked worktree outside paths.worktree_root + CLI --dry-run parity
+            custom_wt = root / "custom-linked-wt"
+            _git(repo, "worktree", "add", str(custom_wt), "-b", "feat/x")
+            wt_text = f"Primary: {repo}/src/a.py and WT: {custom_wt}/src/b.py"
+            wt_sanitized = proceed._sanitize_context_paths(wt_text, base_cfg, cwd=custom_wt)
+            self.assertEqual(wt_sanitized, "Primary: <repo>/src/a.py and WT: <worktree>/src/b.py")
+
+            dry_safe_tx = self._write_transcript(
+                root / "dry_safe",
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": f"Check file://{repo}/src/a.py"}],
+            )
+            buf_ok = io.StringIO()
+            with patch("sys.stdout", buf_ok):
+                rc_ok = cli.main(
+                    ["proceed", "eval", "--cwd", str(repo), "--dry-run", "--question", "Pick?", "--transcript", str(dry_safe_tx)]
+                )
+            self.assertEqual(rc_ok, 0)
+            preview_ok = json.loads(buf_ok.getvalue())
+            self.assertTrue(preview_ok["commit_safety_ok"])
+            self.assertEqual(preview_ok["commit_safety_rules"], [])
+
+            dry_bad_tx = self._write_transcript(
+                root / "dry_bad",
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": f"Email {real_mail}"}],
+            )
+            buf_bad = io.StringIO()
+            with patch("sys.stdout", buf_bad):
+                rc_bad = cli.main(
+                    ["proceed", "eval", "--cwd", str(repo), "--dry-run", "--question", "Pick?", "--transcript", str(dry_bad_tx)]
+                )
+            self.assertEqual(rc_bad, 1)
+            preview_bad = json.loads(buf_bad.getvalue())
+            self.assertFalse(preview_bad["commit_safety_ok"])
+            self.assertEqual(preview_bad["commit_safety_rules"], ["real_email"])
+
+    def test_merge_main_regex_no_tools_prompts_partial_proceed_and_diagnostics(self) -> None:
+        # 1) Broadened Stage 0 merge_main regex (gerunds + branch names, zero false positives)
+        for text in (
+            "merging to main",
+            "merging fix/projection-idempotency (and Option B once verified) to main",
+            "merge `feat/foo` into `main`",
+            "merge into main.",
+        ):
+            self.assertEqual(proceed.has_hard_owner_boundary_text(text), "merge_main", msg=text)
+        for text in (
+            "merge config into main.py",
+            "merging two dicts to maintain order",
+            "merge conflict in main",
+        ):
+            self.assertIsNone(proceed.has_hard_owner_boundary_text(text), msg=text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = self._make_configured_repo(root)
+            cfg = load_project_config(repo)
+            dec_off = DecisionsConfig(enabled=False)
+            p_three = ProceedConfig(
+                enabled=True,
+                panel_enabled=True,
+                panel_models=("m1", "m2", "m3"),
+                panel_min_votes=2,
+                arbiter_enabled=True,
+                arbiter_model="arb-model",
+            )
+
+            # 2) All 5 Stage 2 & Arbiter prompts forbid tool calls (and stop prompt teaches partial_proceed_safe_only)
+            captured: dict[str, list[str]] = {"ask": [], "arb_ask": [], "stop": [], "arb_stop": [], "cmd": []}
+
+            def ask_with_arb(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "arb-model":
+                    captured["arb_ask"].append(cmd[-1])
+                    return _ok(
+                        json.dumps(
+                            {
+                                "verdict": "auto_proceed",
+                                "selections": [{"question_index": 0, "selected_options": ["ruff"]}],
+                                "rationale": "arbiter pick",
+                            }
+                        ),
+                        cmd,
+                    )
+                captured["ask"].append(cmd[-1])
+                if m in ("m2", "m3"):
+                    return _ok(json.dumps({"verdict": "uncertain", "risk_level": "low", "selections": [], "rationale": "unsure"}), cmd)
+                return _ok(
+                    json.dumps(
+                        {
+                            "verdict": "auto_proceed",
+                            "risk_level": "low",
+                            "selections": [{"question_index": 0, "selected_options": ["ruff"]}],
+                            "rationale": "default",
+                        }
+                    ),
+                    cmd,
+                )
+
+            res_arb_ask = proceed.evaluate_on_demand(
+                question="Pick formatter?",
+                options=["ruff", "black"],
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=ask_with_arb,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_arb_ask["verdict"], "auto_proceed")
+            self.assertEqual(res_arb_ask["stage"], "arbiter")
+            self.assertEqual(len(res_arb_ask["panel_votes"]), 4)
+            self.assertEqual(res_arb_ask["panel_votes"][-1].get("role"), "arbiter")
+
+            def stop_with_arb(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "arb-model":
+                    captured["arb_stop"].append(cmd[-1])
+                    return _ok(
+                        json.dumps(
+                            {
+                                "verdict": "auto_proceed",
+                                "agrees_semantically": True,
+                                "answer_text": "Execute Option B in the worktree and pause for remaining human-only items.",
+                                "rationale": "partial safe proceed",
+                            }
+                        ),
+                        cmd,
+                    )
+                captured["stop"].append(cmd[-1])
+                key = {"m1": "partial_proceed_safe_only", "m2": "proceed_recommended", "m3": "custom"}[m]
+                return _ok(
+                    json.dumps(
+                        {
+                            "verdict": "auto_proceed",
+                            "risk_level": "low",
+                            "answer_key": key,
+                            "answer_text": "Complete safe worktree fix first.",
+                            "rationale": "safe local work",
+                        }
+                    ),
+                    cmd,
+                )
+
+            res_arb_stop = proceed.evaluate_on_demand(
+                question="Should I implement Option B in the worktree first, and can you share an optional test note?",
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=stop_with_arb,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_arb_stop["verdict"], "auto_proceed")
+            self.assertEqual(res_arb_stop["stage"], "arbiter")
+            self.assertIn("Option B", res_arb_stop["answer_text"])
+            self.assertEqual(len(res_arb_stop["panel_votes"]), 4)
+
+            def cmd_runner(cmd, **kwargs):
+                captured["cmd"].append(cmd[-1])
+                return _ok(json.dumps({"verdict": "allow", "risk_level": "low", "rationale": "safe"}), cmd)
+
+            proceed.evaluate_borderline_command(
+                "git log --oneline | head -n 5",
+                payload={"cwd": str(repo)},
+                cfg=cfg,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=cmd_runner,
+                agy_bin="agy",
+            )
+
+            for bucket, prompts in captured.items():
+                self.assertTrue(prompts, msg=f"Missing captured prompt for {bucket}")
+                for prompt in prompts:
+                    self.assertIn("Do NOT call any", prompt, msg=bucket)
+                    self.assertIn("run_command", prompt, msg=bucket)
+                    self.assertIn("read_file", prompt, msg=bucket)
+                    self.assertNotIn("read-only multi-model", prompt, msg=bucket)
+            self.assertIn("partial_proceed_safe_only", captured["stop"][0])
+
+            # 3) Direct Stop partial_proceed_safe_only consensus
+            tx_mixed = self._write_transcript(
+                root / "mixed",
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Option B adds daily auto-detect in worktree. Also share an optional test note?"}],
+            )
+
+            def stop_partial_consensus(cmd, **kwargs):
+                return _ok(
+                    json.dumps(
+                        {
+                            "verdict": "auto_proceed",
+                            "risk_level": "low",
+                            "answer_key": "partial_proceed_safe_only",
+                            "answer_text": "Implement and verify Option B in the linked worktree first; pause afterward for the optional note.",
+                            "rationale": "safe local work can proceed immediately",
+                        }
+                    ),
+                    cmd,
+                )
+
+            res_partial = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "conv-partial",
+                    "lastUserInput": "Go",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_mixed),
+                },
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=stop_partial_consensus,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_partial.get("decision"), "continue")
+            self.assertIn("Option B", res_partial.get("reason", ""))
+
+            # 4) Per-model failure diagnostics: timeout, tool_permission_denied(exit_1), exit_1, empty_output, invalid_json, invalid_vote, agy_not_found
+            def runner_errs_a(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "m1":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=1)
+                if m == "m2":
+                    return subprocess.CompletedProcess(cmd, 1, "", "permission check failed for run_command")
+                return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+            res_a = proceed.evaluate_on_demand(
+                question="Pick?",
+                options=["A", "B"],
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=runner_errs_a,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_a["reason"], "panel_quorum_not_met")
+            self.assertEqual(
+                res_a["panel_votes"],
+                [
+                    {"model": "m1", "status": "failed", "detail": "timeout"},
+                    {"model": "m2", "status": "failed", "detail": "tool_permission_denied(exit_1)"},
+                    {"model": "m3", "status": "failed", "detail": "exit_1"},
+                ],
+            )
+
+            def runner_errs_b(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "m1":
+                    return _ok("   ", cmd)
+                if m == "m2":
+                    return _ok("not json", cmd)
+                return _ok(
+                    json.dumps(
+                        {
+                            "verdict": "auto_proceed",
+                            "risk_level": "low",
+                            "selections": [{"question_index": 0, "selected_options": ["Invented"]}],
+                            "rationale": "bad",
+                        }
+                    ),
+                    cmd,
+                )
+
+            res_b = proceed.evaluate_on_demand(
+                question="Pick?",
+                options=["A", "B"],
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=runner_errs_b,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_b["reason"], "panel_quorum_not_met")
+            self.assertEqual(
+                res_b["panel_votes"],
+                [
+                    {"model": "m1", "status": "failed", "detail": "empty_output"},
+                    {"model": "m2", "status": "failed", "detail": "invalid_json"},
+                    {"model": "m3", "status": "invalid_vote", "detail": "invalid_selections"},
+                ],
+            )
+
+            with patch("dev_infra.hooks.proceed.resolve_agy_bin", return_value=None):
+                res_missing = proceed.evaluate_on_demand(
+                    question="Pick?",
+                    options=["A", "B"],
+                    cwd=repo,
+                    decisions_override=dec_off,
+                    proceed_override=p_three,
+                    agy_bin=None,
+                )
+            self.assertEqual(res_missing["reason"], "panel_quorum_not_met")
+            self.assertTrue(all(v["detail"] == "agy_not_found" for v in res_missing["panel_votes"]))
+
+            # 5) Veto precedence BEFORE quorum (1 safety_veto/needs_human + 2 failures -> panel_veto, 0 arbiter calls)
+            arb_called = False
+
+            def runner_veto_opt(cmd, **kwargs):
+                nonlocal arb_called
+                m = cmd[cmd.index("--model") + 1]
+                if m == "arb-model":
+                    arb_called = True
+                if m == "m1":
+                    return _ok(json.dumps({"verdict": "safety_veto", "risk_level": "high", "selections": [], "rationale": "risky"}), cmd)
+                return subprocess.CompletedProcess(cmd, 1, "", "permission check failed")
+
+            res_v_opt = proceed.evaluate_on_demand(
+                question="Pick?",
+                options=["A", "B"],
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=runner_veto_opt,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_v_opt["reason"], "panel_veto")
+            self.assertFalse(arb_called)
+            self.assertEqual(res_v_opt["panel_votes"][0]["verdict"], "safety_veto")
+            self.assertEqual(res_v_opt["panel_votes"][1]["detail"], "tool_permission_denied(exit_1)")
+
+            def runner_veto_cmd(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "m1":
+                    return _ok(json.dumps({"verdict": "ask", "risk_level": "medium", "rationale": "caution"}), cmd)
+                return subprocess.CompletedProcess(cmd, 1, "", "permission check failed")
+
+            ok_v_cmd, reason_v_cmd = proceed.evaluate_borderline_command(
+                "git log --oneline | head -n 5",
+                payload={"cwd": str(repo)},
+                cfg=cfg,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=runner_veto_cmd,
+                agy_bin="agy",
+            )
+            self.assertFalse(ok_v_cmd)
+            self.assertIn("panel_veto", reason_v_cmd)
+
+            # 6) 1 auto_proceed + 2 failures -> panel_quorum_not_met
+            def runner_one_ok(cmd, **kwargs):
+                m = cmd[cmd.index("--model") + 1]
+                if m == "m1":
+                    return _ok(
+                        json.dumps(
+                            {
+                                "verdict": "auto_proceed",
+                                "risk_level": "low",
+                                "selections": [{"question_index": 0, "selected_options": ["A"]}],
+                                "rationale": "ok",
+                            }
+                        ),
+                        cmd,
+                    )
+                return subprocess.CompletedProcess(cmd, 1, "", "permission check failed")
+
+            res_one = proceed.evaluate_on_demand(
+                question="Pick?",
+                options=["A", "B"],
+                cwd=repo,
+                decisions_override=dec_off,
+                proceed_override=p_three,
+                runner=runner_one_ok,
+                agy_bin="agy",
+            )
+            self.assertEqual(res_one["reason"], "panel_quorum_not_met")
+            self.assertEqual(res_one["panel_votes"][0]["status"], "voted")
+            self.assertEqual(res_one["panel_votes"][1]["detail"], "tool_permission_denied(exit_1)")
 
 
 if __name__ == "__main__":

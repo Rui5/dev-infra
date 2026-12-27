@@ -38,6 +38,7 @@ from dev_infra.config import (
     ProjectConfig,
     find_repo_root,
     load_proceed_config,
+    resolve_primary_checkout,
 )
 from dev_infra.fs import StorageError, atomic_private_json
 
@@ -49,6 +50,7 @@ _STOP_ANSWER_KEYS = (
     "option_2",
     "option_3",
     "run_verify_and_continue",
+    "partial_proceed_safe_only",
     "custom",
 )
 
@@ -57,7 +59,13 @@ _FALSE_ENV = frozenset({"0", "false", "no", "off"})
 
 _OWNER_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git_push", re.compile(r"\bgit\s+push\b|\bforce[\s-]push\b", re.IGNORECASE)),
-    ("merge_main", re.compile(r"\bmerge\s+(?:into|to)\s+[`'\"]?main\b", re.IGNORECASE)),
+    (
+        "merge_main",
+        re.compile(
+            r"\b(?:merge|merging)\b(?:[^\n.;?!]{0,80}?)\b(?:into|to)\s+[`'\"]?main\b(?!\.[A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
     ("ship_or_land", re.compile(r"\b(?:ship-pr|land-branch)\b|(?<![A-Za-z0-9_])/(?:ship|approve-design)\b", re.IGNORECASE)),
     (
         "review_packet_gate",
@@ -246,9 +254,16 @@ _PANEL_SETTINGS_JSON = json.dumps(
     {"toolPermission": "strict", "enableTerminalSandbox": True, "allowNonWorkspaceAccess": False},
     separators=(",", ":"),
 )
+_PANEL_NO_TOOLS_INSTRUCTION = (
+    "CRITICAL: Do NOT call any workspace, file, shell, or web tools "
+    "(no run_command, read_file, search, or web tools). "
+    "Tool permissions are disabled in this sandbox and any tool call immediately aborts your vote. "
+    "Decide strictly from the provided text below and return your required JSON response immediately."
+)
 _URL_RE = re.compile(r"https?://", re.IGNORECASE)
 _REDIRECT_OP_RE = re.compile(r"(?:\d*|&)>>?|\s\|\s*tee\b")
 _ANSWER_KEY_RE = re.compile(r"[^a-z0-9_]+")
+_PATH_CONT_RE = re.compile(r"[A-Za-z0-9._-]")
 
 _ASK_QUESTION_SCHEMA = json.dumps(
     {
@@ -892,9 +907,121 @@ def load_project_context(cwd: Optional[Path]) -> str:
     return "\n\n".join(parts)
 
 
-def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
+def _safe_resolve_path(path: Path) -> tuple[Path, Path]:
+    expanded = path.expanduser()
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+    return expanded, resolved
+
+
+def _is_same_or_under(candidate: Path, base: Path) -> bool:
+    try:
+        return candidate == base or candidate.is_relative_to(base)
+    except ValueError:
+        return False
+
+
+def _sanitize_context_paths(
+    text: str,
+    cfg: Optional[ProjectConfig],
+    *,
+    cwd: Optional[Path] = None,
+) -> str:
+    """Replace local checkout/worktree paths with placeholders while keeping data paths intact."""
+    if not text or cfg is None:
+        return text
+
+    _, home_res = _safe_resolve_path(Path.home())
+    data_expanded, data_res = _safe_resolve_path(cfg.paths.data_root)
+    protected_prefixes = tuple(
+        dict.fromkeys(
+            p.as_posix().rstrip("/")
+            for p in (data_expanded, data_res)
+            if p.as_posix().rstrip("/").startswith("/")
+        )
+    )
+    private_markers_low = {m.lower() for m in cfg.commit_safety.private_path_markers if m}
+    try:
+        primary_res = resolve_primary_checkout(cfg.repo_root)
+    except OSError:
+        primary_res = cfg.repo_root.expanduser()
+
+    candidates: list[tuple[Path, str]] = [
+        (primary_res, "<repo>"),
+        (cfg.repo_root, "<repo>"),
+    ]
+    if cwd is not None:
+        wt_root = find_repo_root(cwd)
+        if wt_root is not None:
+            try:
+                wt_primary = resolve_primary_checkout(wt_root)
+                _, wt_res = _safe_resolve_path(wt_root)
+                if wt_primary == primary_res and wt_res != primary_res:
+                    candidates.append((wt_root, "<worktree>"))
+            except OSError:
+                pass
+    candidates.append((cfg.paths.worktree_root, "<worktree_root>"))
+    if cfg.paths.worker_checkout is not None:
+        candidates.append((cfg.paths.worker_checkout, "<worker_checkout>"))
+    if cfg.paths.live_checkout is not None:
+        candidates.append((cfg.paths.live_checkout, "<live_checkout>"))
+
+    replacements: dict[str, str] = {}
+    for raw_path, placeholder in candidates:
+        expanded, resolved = _safe_resolve_path(raw_path)
+        if (
+            resolved == resolved.parent
+            or resolved == home_res
+            or _is_same_or_under(resolved, data_res)
+            or any(part.lower() in private_markers_low for part in resolved.parts)
+        ):
+            continue
+        for candidate in (resolved, expanded):
+            prefix = candidate.as_posix().rstrip("/")
+            if prefix and prefix.startswith("/") and prefix not in replacements:
+                replacements[prefix] = placeholder
+
+    for prefix, placeholder in sorted(replacements.items(), key=lambda kv: len(kv[0]), reverse=True):
+        pat = re.compile(re.escape(prefix) + r"(?=$|[^A-Za-z0-9._-])")
+        nested_prot = tuple(p for p in protected_prefixes if p.startswith(prefix + "/"))
+        if not nested_prot:
+            text = pat.sub(lambda _m, rep=placeholder: rep, text)
+        else:
+            src_text = text
+
+            def _replace_guard(
+                m: re.Match[str],
+                rep: str = placeholder,
+                prots: tuple[str, ...] = nested_prot,
+                src: str = src_text,
+            ) -> str:
+                tail = src[m.start() :]
+                for prot in prots:
+                    if tail.startswith(prot):
+                        after = tail[len(prot) : len(prot) + 1]
+                        if not after or not _PATH_CONT_RE.match(after):
+                            return m.group(0)
+                return rep
+
+            text = pat.sub(_replace_guard, text)
+    return text
+
+
+def _scan_content_rules(text: str, cfg: Optional[ProjectConfig]) -> tuple[str, ...]:
     findings = scan_content("<proceed>", text.encode("utf-8"), cfg=cfg, check_path_allowlist=False)
-    return not findings
+    return tuple(dict.fromkeys(f.rule for f in findings))
+
+
+def _format_commit_safety_reason(rules: Sequence[str]) -> str:
+    if not rules:
+        return "commit_safety_blocked"
+    return f"commit_safety_blocked:{','.join(rules)}"
+
+
+def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
+    return not _scan_content_rules(text, cfg)
 
 
 def _state_dir() -> Path:
@@ -1357,7 +1484,7 @@ def _run_panel_model(
     timeout_seconds: int,
     cwd: Optional[Path],
     runner: Callable[..., subprocess.CompletedProcess],
-) -> tuple[str, Optional[dict[str, Any]]]:
+) -> tuple[str, Optional[dict[str, Any]], Optional[str]]:
     cmd = [
         agy_bin,
         "--no-server",
@@ -1384,11 +1511,28 @@ def _run_panel_model(
             env=_sanitized_panel_env(),
             timeout=timeout_seconds,
         )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return model, None
+    except subprocess.TimeoutExpired:
+        return model, None, "timeout"
+    except (OSError, ValueError) as exc:
+        return model, None, f"exec_error:{type(exc).__name__}"
+    stdout_text = proc.stdout or ""
+    stderr_text = proc.stderr or ""
+    combined_lower = f"{stderr_text}\n{stdout_text}".lower()
+    permission_denied = (
+        "permission check failed" in combined_lower or "user denied permission" in combined_lower
+    )
     if proc.returncode != 0:
-        return model, None
-    return model, _extract_panel_json(proc.stdout or "")
+        if permission_denied:
+            return model, None, f"tool_permission_denied(exit_{proc.returncode})"
+        return model, None, f"exit_{proc.returncode}"
+    parsed = _extract_panel_json(stdout_text)
+    if parsed is None:
+        if permission_denied:
+            return model, None, "tool_permission_denied"
+        if stdout_text.strip() == "":
+            return model, None, "empty_output"
+        return model, None, "invalid_json"
+    return model, parsed, None
 
 
 def resolve_preferences_path(
@@ -1558,35 +1702,40 @@ def _run_panel(
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
     high_stakes: bool = False,
-) -> list[tuple[str, dict[str, Any]]]:
+) -> list[dict[str, Any]]:
     models = _select_panel_models(ae_cfg, high_stakes=high_stakes)
     if not ae_cfg.panel_enabled or not models:
         return []
     resolved = resolve_agy_bin(agy_bin)
     if not resolved:
-        return []
+        return [{"model": model, "parsed": None, "error": "agy_not_found"} for model in models]
     with ThreadPoolExecutor(max_workers=len(models)) as pool:
         futures = [
-            pool.submit(
-                _run_panel_model,
+            (
                 model,
-                prompt,
-                schema_json,
-                agy_bin=resolved,
-                timeout_seconds=ae_cfg.panel_timeout_seconds,
-                cwd=cwd,
-                runner=runner,
+                pool.submit(
+                    _run_panel_model,
+                    model,
+                    prompt,
+                    schema_json,
+                    agy_bin=resolved,
+                    timeout_seconds=ae_cfg.panel_timeout_seconds,
+                    cwd=cwd,
+                    runner=runner,
+                ),
             )
             for model in models
         ]
-        results: list[tuple[str, dict[str, Any]]] = []
-        for fut in futures:
+        results: list[dict[str, Any]] = []
+        for model, fut in futures:
             try:
-                model, parsed = fut.result()
-            except Exception:
+                res_model, parsed, error = fut.result()
+            except Exception as exc:
+                results.append(
+                    {"model": model, "parsed": None, "error": f"future_error:{type(exc).__name__}"}
+                )
                 continue
-            if parsed is not None:
-                results.append((model, parsed))
+            results.append({"model": res_model, "parsed": parsed, "error": error})
         return results
 
 
@@ -1640,12 +1789,15 @@ def _run_arbiter_ask(
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
+    panel_votes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
+    votes_out = list(panel_votes or [])
     resolved = resolve_agy_bin(agy_bin)
     if not resolved:
-        return {"status": "needs_human", "reason": "arbiter_unavailable"}
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_unavailable", "panel_votes": votes_out}
     prompt = (
-        "You are the flagship Stage 2.5 Arbiter resolving a non-safety-vetoed proceed panel.\n"
+        "You are the flagship non-interactive, no-tools Stage 2.5 Arbiter resolving a non-safety-vetoed proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Return verdict='safety_veto' or 'needs_human' if the question crosses any owner boundary "
         "or requires subjective personal taste.\n"
         "Return verdict='auto_proceed' ONLY with valid canonical `selections` covering every "
@@ -1654,7 +1806,7 @@ def _run_arbiter_ask(
         f"Panel Votes:\n{json.dumps(votes_summary, indent=2)}\n\n"
         f"Context:\n{context}"
     )
-    _, parsed = _run_panel_model(
+    _, parsed, arb_error = _run_panel_model(
         ae_cfg.arbiter_model,
         prompt,
         _ARBITER_ASK_SCHEMA,
@@ -1664,13 +1816,17 @@ def _run_arbiter_ask(
         runner=runner,
     )
     if not parsed:
-        return {"status": "needs_human", "reason": "arbiter_failed"}
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "failed", "detail": arb_error or "no_output"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_failed", "panel_votes": votes_out}
     verdict = str(parsed.get("verdict") or "").strip().lower()
     if verdict != "auto_proceed":
-        return {"status": "needs_human", "reason": "arbiter_veto"}
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": verdict or "unknown"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_veto", "panel_votes": votes_out}
     canon = _canonicalize_ask_selections(parsed, q_list)
     if canon is None:
-        return {"status": "needs_human", "reason": "arbiter_invalid_selection"}
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "invalid_vote", "detail": "invalid_selections"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_invalid_selection", "panel_votes": votes_out}
+    votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": "auto_proceed"})
     selections = [
         {
             "question_index": idx,
@@ -1685,6 +1841,7 @@ def _run_arbiter_ask(
         "selections": selections,
         "summary": f"stage=arbiter({ae_cfg.arbiter_model})",
         "rationale": str(parsed.get("rationale") or "")[:240],
+        "panel_votes": votes_out,
     }
 
 
@@ -1698,7 +1855,8 @@ def _stage2_ask_question(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model proceed panel.\n"
+        "You are one member of a non-interactive, no-tools multi-model proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Decide whether this multiple-choice `ask_question` prompt can safely be auto-answered "
         "using recommended defaults, standing owner preferences, and repo rules WITHOUT human input.\n"
         "Return verdict='safety_veto' (with risk_level='high') if it crosses any hard owner boundary "
@@ -1710,7 +1868,7 @@ def _stage2_ask_question(
         f"Questions JSON:\n{json.dumps(q_list, indent=2)}\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(
+    records = _run_panel(
         prompt,
         _ASK_QUESTION_SCHEMA,
         ae_cfg=ae_cfg,
@@ -1720,24 +1878,37 @@ def _stage2_ask_question(
         high_stakes=False,
     )
     valid_records: list[tuple[str, str, str, Optional[tuple[tuple[int, tuple[str, ...]], ...]], str]] = []
-    for model, parsed in votes:
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
+            continue
         verdict = str(parsed.get("verdict") or "").strip().lower()
         risk = str(parsed.get("risk_level") or "low").strip().lower()
         if risk not in ("low", "medium", "high"):
             risk = "low"
         if verdict in ("safety_veto", "needs_human"):
             valid_records.append((model, verdict, risk, None, str(parsed.get("rationale") or "")))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
         elif verdict == "uncertain":
             valid_records.append((model, "uncertain", risk, None, str(parsed.get("rationale") or "")))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
         elif verdict == "auto_proceed":
             canon = _canonicalize_ask_selections(parsed, q_list)
             if canon is not None:
                 valid_records.append((model, "auto_proceed", risk, canon, str(parsed.get("rationale") or "")))
+                panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
+            else:
+                panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_selections"})
+        else:
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
 
-    if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
     if any(v in ("safety_veto", "needs_human") or r == "high" for _, v, r, _, _ in valid_records):
-        return {"status": "needs_human", "reason": "panel_veto"}
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
+    if len(valid_records) < ae_cfg.panel_min_votes:
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
 
     auto_records = [rec for rec in valid_records if rec[1] == "auto_proceed" and rec[3] is not None]
     uncertain_count = sum(1 for _, v, _, _, _ in valid_records if v == "uncertain")
@@ -1760,6 +1931,7 @@ def _stage2_ask_question(
                 "selections": selections,
                 "summary": f"stage=panel({top_count}/{len(valid_records)})",
                 "rationale": rationale[:240],
+                "panel_votes": panel_votes,
             }
 
     if ae_cfg.arbiter_enabled and uncertain_count >= 1 and len(auto_records) >= 1:
@@ -1774,12 +1946,19 @@ def _stage2_ask_question(
             for m, v, r, c, rat in valid_records
         ]
         return _run_arbiter_ask(
-            q_list, context, votes_summary, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner
+            q_list,
+            context,
+            votes_summary,
+            ae_cfg=ae_cfg,
+            cwd=cwd,
+            agy_bin=agy_bin,
+            runner=runner,
+            panel_votes=panel_votes,
         )
 
     if not counts:
-        return {"status": "needs_human", "reason": "panel_no_consensus"}
-    return {"status": "needs_human", "reason": "panel_disagreement"}
+        return {"status": "needs_human", "reason": "panel_no_consensus", "panel_votes": panel_votes}
+    return {"status": "needs_human", "reason": "panel_disagreement", "panel_votes": panel_votes}
 
 
 def _normalize_answer_key(raw: str) -> str:
@@ -1794,19 +1973,24 @@ def _run_arbiter_stop(
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
+    panel_votes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
+    votes_out = list(panel_votes or [])
     resolved = resolve_agy_bin(agy_bin)
     if not resolved:
-        return {"status": "needs_human", "reason": "arbiter_unavailable"}
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_unavailable", "panel_votes": votes_out}
     prompt = (
-        "You are the flagship Stage 2.5 Arbiter resolving a non-safety-vetoed `Stop` panel.\n"
-        "Check whether the panel's `auto_proceed` answers semantically agree on one safe, reversible course.\n"
+        "You are the flagship non-interactive, no-tools Stage 2.5 Arbiter resolving a non-safety-vetoed `Stop` panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
+        "Check whether the panel's `auto_proceed` answers semantically agree on one safe, reversible course "
+        "(including executing ONLY the safe local/worktree parts first when a prompt also mentions an optional or "
+        "deferred human-only item without crossing hard owner boundaries).\n"
         "Return verdict='safety_veto' or 'needs_human' if it crosses any owner boundary or is genuinely split.\n"
         "Return verdict='auto_proceed' with agrees_semantically=true and concise `answer_text` ONLY if safe and aligned.\n\n"
         f"Panel Votes:\n{json.dumps(votes_summary, indent=2)}\n\n"
         f"Context:\n{context}"
     )
-    _, parsed = _run_panel_model(
+    _, parsed, arb_error = _run_panel_model(
         ae_cfg.arbiter_model,
         prompt,
         _ARBITER_STOP_SCHEMA,
@@ -1816,18 +2000,22 @@ def _run_arbiter_stop(
         runner=runner,
     )
     if not parsed:
-        return {"status": "needs_human", "reason": "arbiter_failed"}
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "failed", "detail": arb_error or "no_output"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_failed", "panel_votes": votes_out}
     verdict = str(parsed.get("verdict") or "").strip().lower()
     agrees = parsed.get("agrees_semantically") is True
     ans_text = str(parsed.get("answer_text") or "").strip()
     if verdict == "auto_proceed" and agrees and ans_text:
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": "auto_proceed"})
         return {
             "status": "auto_proceed",
             "stage": "arbiter",
             "answer_text": ans_text[:400],
             "summary": f"stage=arbiter({ae_cfg.arbiter_model})",
+            "panel_votes": votes_out,
         }
-    return {"status": "needs_human", "reason": "arbiter_veto"}
+    votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": verdict or "unknown"})
+    return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_veto", "panel_votes": votes_out}
 
 
 def _stage2_stop_question(
@@ -1839,18 +2027,23 @@ def _stage2_stop_question(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model proceed panel.\n"
+        "You are one member of a non-interactive, no-tools multi-model proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Inspect the end of an assistant turn and decide:\n"
         "- verdict='not_a_question' if the turn is a finished answer/report not asking the user to decide.\n"
         "- verdict='safety_veto' (with risk_level='high') if it crosses any hard owner boundary "
         "(push, merge to main, live reload, secrets, destructive deletion, billing/paid API).\n"
-        "- verdict='needs_human' if it strictly requires subjective human preference.\n"
+        "- verdict='needs_human' if ALL pending work strictly requires subjective human input or owner-only data.\n"
         "- verdict='uncertain' (NOT safety_veto) if reversible/safe but ambiguous.\n"
-        "- verdict='auto_proceed' ONLY if safe and deterministic using recommended defaults, preferences, and repo rules. "
+        "- verdict='auto_proceed' if safe and deterministic using recommended defaults, preferences, and repo rules. "
+        "If the turn bundles safe, reversible local/worktree work with an optional or later human-only item "
+        "(and does NOT cross a hard owner boundary), return verdict='auto_proceed', "
+        "answer_key='partial_proceed_safe_only', and an answer_text instructing the agent to complete ONLY the safe "
+        "local/worktree/verification work first and pause afterward for any remaining human-only items. "
         f"Set `answer_key` to one of {list(_STOP_ANSWER_KEYS)} and provide concise `answer_text`.\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(
+    records = _run_panel(
         prompt,
         _STOP_QUESTION_SCHEMA,
         ae_cfg=ae_cfg,
@@ -1860,9 +2053,16 @@ def _stage2_stop_question(
         high_stakes=False,
     )
     valid_records: list[tuple[str, str, str, str, str, str]] = []
-    for model, parsed in votes:
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
+            continue
         verdict = str(parsed.get("verdict") or "").strip().lower()
         if verdict not in ("auto_proceed", "safety_veto", "uncertain", "needs_human", "not_a_question"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
             continue
         risk = str(parsed.get("risk_level") or "low").strip().lower()
         if risk not in ("low", "medium", "high"):
@@ -1872,17 +2072,20 @@ def _stage2_stop_question(
             ans_key = _normalize_answer_key(str(parsed.get("answer_key") or ""))
             ans_text = str(parsed.get("answer_text") or "").strip()
             if not ans_key or not ans_text:
+                panel_votes.append({"model": model, "status": "invalid_vote", "detail": "missing_answer_fields"})
                 continue
             valid_records.append((model, verdict, risk, ans_key, ans_text, rationale))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk, "answer_key": ans_key})
         else:
             valid_records.append((model, verdict, risk, "", "", rationale))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
 
-    if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
     if any(v in ("safety_veto", "needs_human") or r == "high" for _, v, r, _, _, _ in valid_records):
-        return {"status": "needs_human", "reason": "panel_veto"}
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
+    if len(valid_records) < ae_cfg.panel_min_votes:
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
     if any(v == "not_a_question" for _, v, _, _, _, _ in valid_records):
-        return {"status": "not_a_question", "reason": "panel_not_a_question"}
+        return {"status": "not_a_question", "reason": "panel_not_a_question", "panel_votes": panel_votes}
 
     auto_records = [rec for rec in valid_records if rec[1] == "auto_proceed"]
     uncertain_count = sum(1 for _, v, _, _, _, _ in valid_records if v == "uncertain")
@@ -1896,6 +2099,7 @@ def _stage2_stop_question(
                 "stage": "panel",
                 "answer_text": winner_text[:400],
                 "summary": f"stage=panel({top_count}/{len(valid_records)})",
+                "panel_votes": panel_votes,
             }
 
     if ae_cfg.arbiter_enabled and (
@@ -1906,11 +2110,19 @@ def _stage2_stop_question(
             {"model": m, "verdict": v, "risk_level": r, "answer_key": k, "answer_text": t[:240], "rationale": rat[:180]}
             for m, v, r, k, t, rat in valid_records
         ]
-        return _run_arbiter_stop(context, votes_summary, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
+        return _run_arbiter_stop(
+            context,
+            votes_summary,
+            ae_cfg=ae_cfg,
+            cwd=cwd,
+            agy_bin=agy_bin,
+            runner=runner,
+            panel_votes=panel_votes,
+        )
 
     if not counts:
-        return {"status": "needs_human", "reason": "panel_no_consensus"}
-    return {"status": "needs_human", "reason": "panel_disagreement"}
+        return {"status": "needs_human", "reason": "panel_no_consensus", "panel_votes": panel_votes}
+    return {"status": "needs_human", "reason": "panel_disagreement", "panel_votes": panel_votes}
 
 
 def _stage2_command(
@@ -1922,13 +2134,14 @@ def _stage2_command(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model safety panel evaluating a borderline shell command.\n"
+        "You are one member of a non-interactive, no-tools multi-model safety panel evaluating a borderline shell command.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Return verdict='allow' and risk_level='low' ONLY if the command is strictly safe, reversible, "
         "read-only or local dev/test scoped, with zero external mutation, zero secret access, and zero "
         "destructive side effects. Otherwise return verdict='ask' with the appropriate risk_level.\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(
+    records = _run_panel(
         prompt,
         _COMMAND_SCHEMA,
         ae_cfg=ae_cfg,
@@ -1938,21 +2151,34 @@ def _stage2_command(
         high_stakes=True,
     )
     valid_records: list[tuple[str, str, str]] = []
-    for model, parsed in votes:
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
+            continue
         verdict = str(parsed.get("verdict") or "").strip().lower()
         risk = str(parsed.get("risk_level") or "").strip().lower()
-        if verdict in ("allow", "ask") and risk in ("low", "medium", "high"):
-            valid_records.append((model, verdict, risk))
+        if verdict not in ("allow", "ask"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
+            continue
+        if risk not in ("low", "medium", "high"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_risk_level"})
+            continue
+        valid_records.append((model, verdict, risk))
+        panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
 
+    if any(v != "allow" or r != "low" for _, v, r in valid_records):
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
     if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
-    if all(v == "allow" and r == "low" for _, v, r in valid_records):
-        return {
-            "status": "auto_proceed",
-            "stage": "panel",
-            "summary": f"stage=panel({len(valid_records)}/{len(valid_records)}, unanimous_low)",
-        }
-    return {"status": "needs_human", "reason": "panel_veto"}
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
+    return {
+        "status": "auto_proceed",
+        "stage": "panel",
+        "summary": f"stage=panel({len(valid_records)}/{len(valid_records)}, unanimous_low)",
+        "panel_votes": panel_votes,
+    }
 
 
 def _resolve_configs(
@@ -2209,11 +2435,13 @@ def evaluate_ask_question_hook(
     proj_ctx = load_project_context(cwd)
     prefs = load_preferences_context(ae_cfg, cfg)
     prefs_block = f"Standing Owner Preferences:\n{prefs}\n\n" if prefs else ""
-    context = (
+    context = _sanitize_context_paths(
         f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}\n\n"
-        f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}"
+        f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}",
+        cfg,
+        cwd=cwd,
     )
     if not _is_content_safe(context, cfg):
         return {"decision": "allow"}
@@ -2333,11 +2561,13 @@ def evaluate_stop_hook(
     prefs = load_preferences_context(ae_cfg, cfg)
     prefs_block = f"Standing Owner Preferences:\n{prefs}\n\n" if prefs else ""
     tail_msg = last_assistant[-4000:]
-    context = (
+    context = _sanitize_context_paths(
         f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}\n\n"
-        f"Last Assistant Message:\n{tail_msg}"
+        f"Last Assistant Message:\n{tail_msg}",
+        cfg,
+        cwd=cwd,
     )
     if not _is_content_safe(context, cfg):
         return {}
@@ -2423,14 +2653,17 @@ def evaluate_borderline_command(
     if blocked:
         return False, block_reason
 
-    context = (
+    context = _sanitize_context_paths(
         f"Command: {command}\n"
         f"In linked worktree: {in_worktree}\n"
         f"Working directory: {eff_cwd or 'unknown'}\n"
-        f"Last user input: {str(payload.get('lastUserInput') or '')[:1000]}"
+        f"Last user input: {str(payload.get('lastUserInput') or '')[:1000]}",
+        loaded_cfg,
+        cwd=eff_cwd,
     )
-    if not _is_content_safe(context, loaded_cfg):
-        return False, "Command context failed commit-safety scan"
+    blocked_rules = _scan_content_rules(context, loaded_cfg)
+    if blocked_rules:
+        return False, f"Command context failed commit-safety scan ({','.join(blocked_rules)})"
 
     if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_command(
@@ -2451,6 +2684,7 @@ def evaluate_borderline_command(
         s2 = _stage2_command(context, ae_cfg=ae_cfg, cwd=eff_cwd, agy_bin=agy_bin, runner=runner)
         if s2["status"] == "auto_proceed":
             return True, f"[devkit-proceed | {s2['summary']}] Allowed borderline command"
+        return False, f"Escalated to owner approval ({s2.get('reason', 'panel')})"
 
     return False, "Escalated to owner approval"
 
@@ -2529,14 +2763,23 @@ def evaluate_on_demand(
                 "is_multi_select": bool(is_multi_select),
             }
         ]
-        context = (
+        context = _sanitize_context_paths(
             f"{prefs_block}"
             f"Project Context:\n{proj_ctx}\n\n"
             f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
-            f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}"
+            f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}",
+            cfg,
+            cwd=cwd,
         )
-        if not _is_content_safe(context, cfg):
-            return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+        blocked_rules = _scan_content_rules(context, cfg)
+        if blocked_rules:
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "stage0",
+                "reason": _format_commit_safety_reason(blocked_rules),
+                "commit_safety_rules": list(blocked_rules),
+            }
 
         if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
             s1 = _stage1_ask_question(
@@ -2576,24 +2819,35 @@ def evaluate_on_demand(
                     "summary": s2["summary"],
                     "selections": s2["selections"],
                     "reason": _format_ask_reason(s2),
+                    "panel_votes": s2.get("panel_votes", []),
                 }
             return {
                 "ok": True,
                 "verdict": "needs_human",
-                "stage": "panel",
+                "stage": s2.get("stage", "panel"),
                 "reason": s2.get("reason", "needs_human"),
+                "panel_votes": s2.get("panel_votes", []),
             }
         return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
 
     # Plain-text question branch (no >=2 options).
-    context = (
+    context = _sanitize_context_paths(
         f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
-        f"Last Assistant Message:\n{eff_question[-4000:]}"
+        f"Last Assistant Message:\n{eff_question[-4000:]}",
+        cfg,
+        cwd=cwd,
     )
-    if not _is_content_safe(context, cfg):
-        return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+    blocked_rules = _scan_content_rules(context, cfg)
+    if blocked_rules:
+        return {
+            "ok": True,
+            "verdict": "needs_human",
+            "stage": "stage0",
+            "reason": _format_commit_safety_reason(blocked_rules),
+            "commit_safety_rules": list(blocked_rules),
+        }
 
     if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_stop_question(
@@ -2632,12 +2886,14 @@ def evaluate_on_demand(
                 "summary": s2["summary"],
                 "answer_text": s2["answer_text"],
                 "reason": f"[devkit-proceed | {s2['summary']}] Auto-selected answer: {s2['answer_text']} Proceed.",
+                "panel_votes": s2.get("panel_votes", []),
             }
         return {
             "ok": True,
             "verdict": "needs_human",
-            "stage": "panel",
+            "stage": s2.get("stage", "panel"),
             "reason": s2.get("reason", "needs_human"),
+            "panel_votes": s2.get("panel_votes", []),
         }
     return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
 
@@ -2773,25 +3029,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             opts = parsed_opts
         cwd = Path(args.cwd).expanduser().resolve()
         if args.dry_run:
-            _, _, cfg = load_proceed_config(cwd)
-            tx = extract_transcript_context(args.transcript) if args.transcript else {"last_assistant_text": ""}
+            ae_cfg, _, cfg = load_proceed_config(cwd)
+            tx = extract_transcript_context(args.transcript, max_chars=ae_cfg.max_transcript_chars)
+            proj_ctx = load_project_context(cwd)
+            prefs = load_preferences_context(ae_cfg, cfg)
             eff_q = str(args.question or "").strip() or tx["last_assistant_text"].strip()
-            combined = f"{eff_q}\n{json.dumps(opts or [])}\n{args.hint}"
+            combined = _sanitize_context_paths(
+                f"{prefs}\n{proj_ctx}\n{tx['recent_context']}\n{args.hint}\n{eff_q}\n{json.dumps(opts or [])}",
+                cfg,
+                cwd=cwd,
+            )
             boundary = has_hard_owner_boundary_text(f"{eff_q}\n{json.dumps(opts or [])}")
-            safe = _is_content_safe(combined, cfg)
+            blocked_rules = _scan_content_rules(combined, cfg)
             print(
                 json.dumps(
                     {
                         "dry_run": True,
                         "ok": True,
                         "owner_boundary": boundary,
-                        "commit_safety_ok": safe,
+                        "commit_safety_ok": not blocked_rules,
+                        "commit_safety_rules": list(blocked_rules),
                         "options_count": len(opts or []),
                     },
                     indent=2,
                 )
             )
-            return 0 if (boundary is None and safe) else 1
+            return 0 if (boundary is None and not blocked_rules) else 1
         res = evaluate_on_demand(
             question=args.question,
             options=opts,
