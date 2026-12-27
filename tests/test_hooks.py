@@ -157,6 +157,37 @@ class HooksTests(unittest.TestCase):
             self.assertTrue(command_guard.is_low_risk_command("devkit fleet discover", cfg=wt_cfg)[0])
             self.assertFalse(command_guard.is_low_risk_command("devkit fleet discover --register", cfg=wt_cfg)[0])
 
+            # devkit ship-pr --for-review allowed only in worktree when allow_for_review_handoff=True
+            handoff_repo = Path(tmp) / "handoff"
+            handoff_repo.mkdir()
+            _git(handoff_repo, "init", "-b", "main")
+            (handoff_repo / ".dev-infra.json").write_text(
+                json.dumps({"project": "handoff", "guards": {"allow_for_review_handoff": True}}),
+                encoding="utf-8",
+            )
+            handoff_cfg = load_project_config(handoff_repo, use_host_defaults=False)
+            self.assertTrue(command_guard.is_low_risk_command("devkit ship-pr --for-review", cfg=handoff_cfg, in_worktree=True)[0])
+            self.assertTrue(
+                command_guard.is_low_risk_command(
+                    "devkit ship-pr --for-review --verify-tier 1 --title 'feat: slice'",
+                    cfg=handoff_cfg,
+                    in_worktree=True,
+                )[0]
+            )
+            self.assertFalse(command_guard.is_low_risk_command("devkit ship-pr --for-review", cfg=handoff_cfg, in_worktree=False)[0])
+            for bad_cmd in (
+                "devkit ship-pr",
+                "devkit ship-pr --ship",
+                "devkit ship-pr --for-review --ship",
+                "devkit ship-pr --for-review --cleanup-worktree",
+                "devkit ship-pr --for-review --remote upstream",
+                "devkit ship-pr --for-review --verify-tier none",
+            ):
+                self.assertFalse(command_guard.is_low_risk_command(bad_cmd, cfg=handoff_cfg, in_worktree=True)[0], msg=bad_cmd)
+
+            off_cfg = load_project_config(repo, use_host_defaults=False)
+            self.assertFalse(command_guard.is_low_risk_command("devkit ship-pr --for-review", cfg=off_cfg, in_worktree=True)[0])
+
     def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = self._make_repo_with_worktree(Path(tmp))

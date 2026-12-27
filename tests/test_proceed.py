@@ -954,6 +954,27 @@ class ProceedTests(unittest.TestCase):
                 self.assertTrue(reason)
             self.assertEqual(s_calls, {"s1": 0, "s2": 0})
 
+            # Strict `devkit ship-pr --for-review` bypasses Stage 0 block only when opt-in + worktree
+            from dataclasses import replace
+
+            handoff_cfg = replace(cfg, guards=replace(cfg.guards, allow_for_review_handoff=True))
+            off_cfg = replace(cfg, guards=replace(cfg.guards, allow_for_review_handoff=False))
+            self.assertFalse(proceed.is_hard_blocked_command("devkit ship-pr --for-review", cfg=handoff_cfg, in_worktree=True)[0])
+            self.assertTrue(proceed.is_hard_blocked_command("devkit ship-pr --for-review", cfg=handoff_cfg, in_worktree=False)[0])
+            self.assertTrue(proceed.is_hard_blocked_command("devkit ship-pr --for-review", cfg=off_cfg, in_worktree=True)[0])
+            for bad_handoff in (
+                "devkit ship-pr",
+                "devkit ship-pr --ship",
+                "devkit ship-pr --for-review --ship",
+                "devkit ship-pr --for-review --cleanup-worktree",
+                "devkit ship-pr --for-review --remote upstream",
+                "devkit ship-pr --for-review --verify-tier none",
+            ):
+                self.assertTrue(
+                    proceed.is_hard_blocked_command(bad_handoff, cfg=handoff_cfg, in_worktree=True)[0],
+                    msg=bad_handoff,
+                )
+
             # 3) Borderline safe pipeline -> Stage 1 safe (allow)
             def s1_cmd_safe(url, headers, payload, timeout):
                 return {

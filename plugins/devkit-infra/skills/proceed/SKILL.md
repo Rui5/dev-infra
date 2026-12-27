@@ -11,9 +11,10 @@ description: >-
 
 Global `devkit-proceed` hooks stay **always-on by default** across `agy`
 conversations (`DEVKIT_PROCEED=0` disables them globally). Hard owner
-boundaries (`git push`, merge to `main`, `ship-pr`, `land-branch`, `launchctl`,
+boundaries (`git push`, merge to `main`, `ship-pr --ship`, `land-branch`, `launchctl`,
 live reloads, `sudo`, `rm`, secrets, billing, and review packet gates) are
-never bypassed, even via `/proceed`.
+never bypassed, even via `/proceed` (strict worktree-only `devkit ship-pr --for-review`
+is allowed when `guards.allow_for_review_handoff: true`, since it never posts `/ship`).
 
 ## Modes
 

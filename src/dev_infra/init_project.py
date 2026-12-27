@@ -103,6 +103,7 @@ def _render_dev_infra_json(
             "enable_command_guard": True,
             "use_global_plugin": True,
             "allow_worktree_dev_commands": True,
+            "allow_for_review_handoff": True,
             "sensitive_path_segments": [data_marker, f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"],
             "extra_allowed_binaries": [],
             "extra_allowed_scripts": [],

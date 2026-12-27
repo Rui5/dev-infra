@@ -71,7 +71,7 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | --- | --- |
 | `devkit init` | Scaffold `.dev-infra.json`, Python-first templates (`mcp-daemon`, `telegram-bot`, `python-cli`, `base`), caller workflows, and `--bootstrap` (`--from-prd`) |
 | `devkit commit-safety` | Scan `--staged`, `--tracked`, `--worktree`, `--paths`, or `--range` for secrets/emails/binaries/paths (dynamic `paths.data_root` protection; `--install-hook` for pre-commit) |
-| `devkit ship-pr` | Verify, auto-rebase, push, open/reuse PR, post `/ship`, and clean up linked worktree |
+| `devkit ship-pr` | Verify, auto-rebase, push, open/reuse PR, hand off Draft PR via `--for-review` (`review:needed`, no `/ship`), or post `/ship` and clean up linked worktree |
 | `devkit land-branch` | Local fast-forward merge with range commit-safety, verification, rollback, and optional `--push` |
 | `devkit roadmap-sync` | Two-way split-ownership sync between `docs/ROADMAP.md` and GitHub Issues (`roadmap-to-issues`, `issues-to-roadmap`, `create-issues`, `check`) |
 | `devkit autofix` | Legacy bounded TDD auto-fix & mini-design worker (`status`, `run`, `reset`, `install`) |
