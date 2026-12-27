@@ -1690,6 +1690,7 @@ class ProceedTests(unittest.TestCase):
             _git(wt_clean, "commit", "-m", "chore: bump X")
 
             alerts: list[tuple[str, dict]] = []
+            missing_defaults = root / "missing-defaults.json"
             res_ok = proceed.evaluate_stop_hook(
                 {
                     "conversationId": "rp-1",
@@ -1698,6 +1699,7 @@ class ProceedTests(unittest.TestCase):
                     "terminationReason": "NO_TOOL_CALL",
                     "transcriptPath": str(tx_rp),
                 },
+                host_defaults_path=missing_defaults,
                 decisions_override=DecisionsConfig(enabled=False),
                 proceed_override=ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0),
                 notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
@@ -1717,6 +1719,7 @@ class ProceedTests(unittest.TestCase):
                     "terminationReason": "NO_TOOL_CALL",
                     "transcriptPath": str(tx_rp),
                 },
+                host_defaults_path=missing_defaults,
                 decisions_override=DecisionsConfig(enabled=False),
                 proceed_override=ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0),
                 notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
@@ -1740,6 +1743,7 @@ class ProceedTests(unittest.TestCase):
                     "terminationReason": "NO_TOOL_CALL",
                     "transcriptPath": str(tx_rp),
                 },
+                host_defaults_path=missing_defaults,
                 decisions_override=DecisionsConfig(enabled=False),
                 proceed_override=ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0),
                 notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
@@ -1756,11 +1760,219 @@ class ProceedTests(unittest.TestCase):
                     "terminationReason": "NO_TOOL_CALL",
                     "transcriptPath": str(tx_rp),
                 },
+                host_defaults_path=missing_defaults,
                 decisions_override=DecisionsConfig(enabled=False),
                 proceed_override=ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0),
                 notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
             )
             self.assertEqual(res_primary, {})
+
+    def test_review_packet_for_review_handoff_and_anti_loop(self) -> None:
+        # 1) has_only_review_packet_boundary allows PR/ship/merge wording inside Review Packets, blocks non-PR boundaries
+        rp_with_pr = (
+            "### 5-Line Review Packet\n"
+            "1. Changed helper.\n"
+            "2. Tier 1.\n"
+            "3. Checks: devkit ship-pr --ship --dry-run --no-fetch clean.\n"
+            "4. Manual gates: Approve pushing / merging to main.\n"
+            "5. Rollback: git revert.\n"
+        )
+        self.assertTrue(proceed.has_only_review_packet_boundary(rp_with_pr))
+        for extra in ("launchctl load foo", "sudo rm x", "set api_key", "ask me before doing this"):
+            self.assertFalse(proceed.has_only_review_packet_boundary(f"{rp_with_pr}\n{extra}"), msg=extra)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing_defaults = root / "missing-defaults.json"
+            origin = root / "origin.git"
+            repo = root / "app"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "allowed_authors": ["owner1"],
+                        "paths": {"worktree_root": str(root / "app-work"), "data_root": str(root / "app-data")},
+                        "guards": {"allow_for_review_handoff": True},
+                        "commit_safety": {"private_path_markers": ["private-marker-xyz"]},
+                        "high_risk_paths": ["AGENTS.md", ".dev-infra.json", "plugins/devkit-infra/hooks.json"],
+                        "autofix": {"tier2_auto_ship": True, "tier3_auto_ship": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src/helper.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            _git(repo, "push", "-u", "origin", "main")
+
+            tx_rp = self._write_transcript(
+                root,
+                [{"step_index": 2, "type": "PLANNER_RESPONSE", "content": rp_with_pr}],
+            )
+            p_cfg = ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0)
+            dec_off = DecisionsConfig(enabled=False)
+            alerts: list[tuple[str, dict]] = []
+
+            # 2) Clean Tier 3 worktree (even citing ship-pr --dry-run) -> --for-review (no --ship), 0 alerts
+            wt_t3 = root / "app-work/t3-slice"
+            wt_t3.parent.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "add", str(wt_t3), "-b", "feat/t3-slice", "origin/main")
+            (wt_t3 / "src/helper.py").write_text("X = 2\n", encoding="utf-8")
+            _git(wt_t3, "add", ".")
+            _git(wt_t3, "commit", "-m", "chore: bump X")
+
+            res_t3 = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-t3",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_t3),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_t3.get("decision"), "continue")
+            self.assertIn("devkit ship-pr --for-review", res_t3.get("reason", ""))
+            self.assertNotIn("--ship", res_t3.get("reason", ""))
+            self.assertEqual(alerts, [])
+
+            # 3) Clean Tier 1 never_auto_ship_paths (src/dev_infra/fs.py) -> --for-review (no --ship), 0 alerts
+            wt_t1 = root / "app-work/t1-slice"
+            _git(repo, "worktree", "add", str(wt_t1), "-b", "feat/t1-slice", "origin/main")
+            (wt_t1 / "src/dev_infra").mkdir(parents=True, exist_ok=True)
+            (wt_t1 / "src/dev_infra/fs.py").write_text("# fs edit\n", encoding="utf-8")
+            _git(wt_t1, "add", ".")
+            _git(wt_t1, "commit", "-m", "touch fs.py")
+
+            res_t1 = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-t1",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_t1),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_t1.get("decision"), "continue")
+            self.assertIn("devkit ship-pr --for-review", res_t1.get("reason", ""))
+            self.assertNotIn("--ship", res_t1.get("reason", ""))
+            self.assertEqual(alerts, [])
+
+            # 4) Clean Tier 1 high_risk_paths (AGENTS.md) -> --for-review (no --ship), 0 alerts
+            wt_hr = root / "app-work/hr-slice"
+            _git(repo, "worktree", "add", str(wt_hr), "-b", "feat/hr-slice", "origin/main")
+            (wt_hr / "AGENTS.md").write_text("# Agents updated\n", encoding="utf-8")
+            _git(wt_hr, "add", ".")
+            _git(wt_hr, "commit", "-m", "docs: update AGENTS.md")
+
+            res_hr = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-hr",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_hr),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_hr.get("decision"), "continue")
+            self.assertIn("devkit ship-pr --for-review", res_hr.get("reason", ""))
+            self.assertNotIn("--ship", res_hr.get("reason", ""))
+            self.assertEqual(alerts, [])
+
+            # 5) Already-pushed branch (origin/<branch> == HEAD) -> {} silently, 0 alerts (anti-loop)
+            _git(wt_t1, "push", "-u", "origin", "feat/t1-slice")
+            res_pushed = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-t1-pushed",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_t1),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_pushed, {})
+            self.assertEqual(alerts, [])
+
+            # 6) Commit-safety failure -> {} + 1 escalation alert (fail-closed)
+            wt_bad = root / "app-work/bad-slice"
+            _git(repo, "worktree", "add", str(wt_bad), "-b", "feat/bad-slice", "origin/main")
+            (wt_bad / "src/helper.py").write_text("PATH = '/Users/alice/Projects/private-marker-xyz/db'\n", encoding="utf-8")
+            _git(wt_bad, "add", ".")
+            _git(wt_bad, "commit", "-m", "bad private path")
+
+            res_bad = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-bad",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_bad),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_bad, {})
+            self.assertEqual(len(alerts), 1)
+
+            # 7) Dirty worktree -> {} + alert
+            (wt_t3 / "src/helper.py").write_text("X = 99\n", encoding="utf-8")
+            res_dirty = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-dirty",
+                    "lastUserInput": "Go build",
+                    "cwd": str(wt_t3),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_dirty, {})
+            self.assertEqual(len(alerts), 2)
+
+            # 8) Primary checkout -> {} + alert
+            res_primary = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "fr-primary",
+                    "lastUserInput": "Go build",
+                    "cwd": str(repo),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+                notify_fn=lambda msg, **kw: alerts.append((msg, kw)),
+            )
+            self.assertEqual(res_primary, {})
+            self.assertEqual(len(alerts), 3)
 
     def test_v2_preferences_scoped_worktree_freedom_and_notify_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
