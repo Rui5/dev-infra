@@ -23,9 +23,10 @@ Evaluate the pending `ask_question` prompt or trailing plain-text question and
 proceed immediately when safe:
 
 1. If the user asked for an explicit pause or **all** pending work crosses a
-   hard owner boundary, stop and ask the owner directly. If a turn mixes safe
-   local/worktree work with a deferred owner-only item (e.g., later merge to
-   `main` or a human-only fact), **execute and verify the safe local work
+   hard owner boundary (other than a clean linked-worktree Review Packet handoff
+   via `devkit ship-pr --for-review`), stop and ask the owner directly. If a turn
+   mixes safe local/worktree work with a deferred owner-only item (e.g., later
+   merge to `main` or a human-only fact), **execute and verify the safe local work
    first** — or pass ONLY the safe pending decision to `devkit proceed eval`
    without bundling deferred boundary items — and pause afterward only for the
    remaining human-only gate(s).
@@ -82,6 +83,6 @@ Manage standing owner preferences injected into Stage 1 & Stage 2 context:
 ### Built-in v2 Automation
 - **Tiered no-tools panel + Stage 2.5 Arbiter + vote diagnostics:** Routine `ask_question`/`Stop` prompts use fast medium models (`gemini-helium-medium`, `claude-sonnet-5-5-medium`, `gemini-4-carbon-medium`), reserving the flagship High panel for borderline shell commands. All panel and Arbiter prompts strictly forbid tool calls so strict sandboxing never drops votes, `evaluate_on_demand` surfaces per-model `panel_votes` diagnostics and `commit_safety_rules` (after sanitizing local checkout/worktree paths), and any `safety_veto`/`needs_human`/`high` risk hard-stops immediately (taking precedence over quorum failures), while `uncertain` or phrasing splits trigger a single flagship Arbiter tie-breaker.
 - **Execute safe parts first (`partial_proceed_safe_only`):** Mixed turns that combine safe reversible local/worktree work with optional/later human-only items auto-continue on the safe parts first rather than freezing the whole turn.
-- **Review Packet auto-handoff (`--for-review` / Tier 2–3):** When `guards.allow_for_review_handoff: true`, any clean, commit-safety-verified linked-worktree Review Packet (Tier 1–3, including Review Packets referencing `ship-pr --dry-run` or `merge to main`, without non-PR hard boundaries) auto-continues via `devkit ship-pr --for-review` (with git-HEAD anti-loop detection after push) so CI + `devkit reviewer` + `tier1_safety` evaluate it automatically; when `allow_for_review_handoff: false`, clean Tier 2/3 Review Packets continue via `devkit ship-pr --cleanup-worktree` and Tier 1 pauses for owner approval.
+- **Review Packet auto-handoff (`--for-review` / Tier 2–3):** When `guards.allow_for_review_handoff: true`, both the `Stop` hook and explicit `/proceed` (`devkit proceed eval`) detect clean, commit-safety-verified linked-worktree Review Packets — including from primary-checkout sessions when the Review Packet names a unique linked worktree under `worktree_root` (Tier 1–3, even with `"approve" / "ship it"`, `ship-pr --dry-run`, or `merge to main` wording, and zero non-PR hard boundaries) — and auto-continue via `devkit ship-pr --for-review [--worktree <path>]` (with git-HEAD anti-loop detection after push) so CI + `devkit reviewer` + `tier1_safety` evaluate it automatically without posting `/ship` or merging directly to `main`; when `allow_for_review_handoff: false`, clean Tier 2/3 Review Packets continue via `devkit ship-pr --cleanup-worktree` and Tier 1 pauses for owner approval.
 - **Escalation pings:** Genuine human pauses emit a throttled `ops-notify` alert (`notify_cooldown_seconds: 300`).
 - **Fast Stage 1 setup:** Run `~/Projects/dev-infra/bin/devkit proceed setup-key` (or `--from-env`) to save `0600` `~/.config/dev-infra/gemini-decisions.json`.

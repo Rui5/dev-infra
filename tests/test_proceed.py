@@ -2801,6 +2801,189 @@ class ProceedTests(unittest.TestCase):
             self.assertEqual(res_one["panel_votes"][0]["status"], "voted")
             self.assertEqual(res_one["panel_votes"][1]["detail"], "tool_permission_denied(exit_1)")
 
+    def test_on_demand_and_primary_cwd_review_packet_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing_defaults = root / "missing-defaults.json"
+            origin = root / "origin.git"
+            repo = root / "app"
+            wt_root = root / "app-work"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "allowed_authors": ["owner1"],
+                        "paths": {"worktree_root": str(wt_root), "data_root": str(root / "app-data")},
+                        "guards": {"allow_for_review_handoff": True},
+                        "high_risk_paths": ["AGENTS.md", ".dev-infra.json"],
+                        "autofix": {"tier2_auto_ship": True, "tier3_auto_ship": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src/helper.py").write_text("X = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            _git(repo, "push", "-u", "origin", "main")
+
+            wt_a = wt_root / "slice-a"
+            wt_b = wt_root / "slice-b"
+            wt_root.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "add", str(wt_a), "-b", "feat/slice-a", "origin/main")
+            (wt_a / "src/helper.py").write_text("X = 2\n", encoding="utf-8")
+            _git(wt_a, "add", ".")
+            _git(wt_a, "commit", "-m", "feat: slice a")
+
+            _git(repo, "worktree", "add", str(wt_b), "-b", "feat/slice-b", "origin/main")
+            (wt_b / "src/helper.py").write_text("X = 3\n", encoding="utf-8")
+            _git(wt_b, "add", ".")
+            _git(wt_b, "commit", "-m", "feat: slice b")
+
+            long_usage = "\n\n### Usage Notes\n" + ("usage detail line here\n" * 80)
+            rp_with_wt = (
+                "### 5-Line Review Packet\n"
+                f"1. Changed [helper.py](file://{wt_a}/src/helper.py) on feat/slice-a.\n"
+                "2. Risk: Tier 3.\n"
+                "3. Checks: unit tests OK.\n"
+                "4. Manual gates: Approve pushing or merging to main.\n"
+                "5. Rollback: git revert.\n"
+                f"{long_usage}\n"
+                'Say "approve" / "ship it" if you want me to open the PR and merge.'
+            )
+            tx_rp = self._write_transcript(
+                root,
+                [{"step_index": 2, "type": "PLANNER_RESPONSE", "content": rp_with_wt}],
+            )
+            p_cfg = ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0)
+            dec_off = DecisionsConfig(enabled=False)
+
+            # 1) evaluate_on_demand inside linked worktree -> auto_proceed for_review (no --ship)
+            res_in_wt = proceed.evaluate_on_demand(
+                question='Say "approve" / "ship it" if you want me to open the PR and merge.',
+                transcript_path=str(tx_rp),
+                cwd=wt_a,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_in_wt["verdict"], "auto_proceed")
+            self.assertEqual(res_in_wt["stage"], "review_packet_handoff")
+            self.assertEqual(res_in_wt["mode"], "for_review")
+            self.assertNotIn("--ship", res_in_wt["answer_text"])
+            self.assertIn("devkit ship-pr --for-review", res_in_wt["answer_text"])
+
+            # 2) evaluate_on_demand from primary checkout naming unique worktree (>1200 chars back) -> --worktree <wt_a>
+            res_from_primary = proceed.evaluate_on_demand(
+                question='Say "approve" / "ship it" if you want me to open the PR and merge.',
+                transcript_path=str(tx_rp),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_from_primary["verdict"], "auto_proceed")
+            self.assertEqual(res_from_primary["stage"], "review_packet_handoff")
+            self.assertEqual(res_from_primary["worktree"], str(wt_a))
+            self.assertIn(f"--worktree {wt_a}", res_from_primary["answer_text"])
+            self.assertNotIn("--ship", res_from_primary["answer_text"])
+
+            # 3) evaluate_stop_hook from primary checkout naming unique worktree -> continue with --worktree <wt_a>
+            stop_primary = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "rp-prim-unique",
+                    "lastUserInput": "Go build",
+                    "cwd": str(repo),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_rp),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(stop_primary.get("decision"), "continue")
+            self.assertIn(f"devkit ship-pr --for-review --worktree {wt_a}", stop_primary.get("reason", ""))
+            self.assertNotIn("--ship", stop_primary.get("reason", ""))
+
+            # 4) Ambiguous (2 worktrees named) -> fail closed ({} / needs_human)
+            rp_ambig = f"{rp_with_wt}\nAlso touched {wt_b}/src/helper.py."
+            ambig_dir = root / "ambig"
+            ambig_dir.mkdir()
+            tx_ambig = self._write_transcript(
+                ambig_dir,
+                [{"step_index": 2, "type": "PLANNER_RESPONSE", "content": rp_ambig}],
+            )
+            stop_ambig = proceed.evaluate_stop_hook(
+                {
+                    "conversationId": "rp-prim-ambig",
+                    "lastUserInput": "Go build",
+                    "cwd": str(repo),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": str(tx_ambig),
+                },
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(stop_ambig, {})
+
+            # 5) Non-PR boundary in Review Packet -> fail closed (needs_human)
+            res_non_pr = proceed.evaluate_on_demand(
+                question="launchctl load service\n" + rp_with_wt,
+                transcript_path=str(tx_rp),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_non_pr["verdict"], "needs_human")
+            self.assertEqual(res_non_pr["stage"], "stage0")
+
+            # 6) Non-Review-Packet direct merge/push/ship request -> still needs_human
+            for plain_boundary in (
+                "Should I merge this branch into main?",
+                "Run git push origin main now?",
+                "Run devkit ship-pr --ship?",
+            ):
+                res_blk = proceed.evaluate_on_demand(
+                    question=plain_boundary,
+                    cwd=wt_a,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_blk["verdict"], "needs_human", msg=plain_boundary)
+                self.assertEqual(res_blk["stage"], "stage0", msg=plain_boundary)
+
+            # 7) Dirty or already-pushed worktree -> needs_human
+            (wt_a / "src/helper.py").write_text("X = 999\n", encoding="utf-8")
+            res_dirty = proceed.evaluate_on_demand(
+                transcript_path=str(tx_rp),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_dirty["verdict"], "needs_human")
+            _git(wt_a, "checkout", "--", "src/helper.py")
+
+            _git(wt_a, "push", "-u", "origin", "feat/slice-a")
+            res_pushed = proceed.evaluate_on_demand(
+                transcript_path=str(tx_rp),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_pushed["verdict"], "needs_human")
+            self.assertEqual(res_pushed["reason"], "review_packet_already_pushed")
+
 
 if __name__ == "__main__":
     unittest.main()

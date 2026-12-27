@@ -188,6 +188,59 @@ class HooksTests(unittest.TestCase):
             off_cfg = load_project_config(repo, use_host_defaults=False)
             self.assertFalse(command_guard.is_low_risk_command("devkit ship-pr --for-review", cfg=off_cfg, in_worktree=True)[0])
 
+            # From primary checkout: allow --for-review --worktree <valid linked worktree>, deny bad targets
+            wt_root = Path(tmp) / "handoff-work"
+            wt_ok = wt_root / "slice-ok"
+            wt_root.mkdir(parents=True, exist_ok=True)
+            (handoff_repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "handoff",
+                        "paths": {"worktree_root": str(wt_root)},
+                        "guards": {"allow_for_review_handoff": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git(handoff_repo, "add", ".dev-infra.json")
+            _git(handoff_repo, "commit", "-m", "init handoff")
+            _git(handoff_repo, "worktree", "add", str(wt_ok), "-b", "feat/slice-ok")
+            handoff_cfg2 = load_project_config(handoff_repo, use_host_defaults=False)
+            self.assertTrue(
+                command_guard.is_low_risk_command(
+                    f"devkit ship-pr --for-review --worktree {wt_ok}",
+                    cfg=handoff_cfg2,
+                    in_worktree=False,
+                    cwd=handoff_repo,
+                )[0]
+            )
+            self.assertTrue(
+                command_guard.is_low_risk_command(
+                    f"devkit ship-pr --for-review --worktree={wt_ok}",
+                    cfg=handoff_cfg2,
+                    in_worktree=False,
+                    cwd=handoff_repo,
+                )[0]
+            )
+            outside_dir = Path(tmp) / "outside"
+            outside_dir.mkdir()
+            for bad_primary_cmd in (
+                "devkit ship-pr --for-review",
+                f"devkit ship-pr --for-review --worktree {handoff_repo}",
+                f"devkit ship-pr --for-review --worktree {outside_dir}",
+                f"devkit ship-pr --for-review --ship --worktree {wt_ok}",
+                f"devkit ship-pr --ship --worktree {wt_ok}",
+            ):
+                self.assertFalse(
+                    command_guard.is_low_risk_command(
+                        bad_primary_cmd,
+                        cfg=handoff_cfg2,
+                        in_worktree=False,
+                        cwd=handoff_repo,
+                    )[0],
+                    msg=bad_primary_cmd,
+                )
+
     def test_roadmap_stop_hook_blocks_newly_added_unlinked_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _, wt = self._make_repo_with_worktree(Path(tmp))

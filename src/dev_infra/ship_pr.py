@@ -12,7 +12,7 @@ import sys
 from typing import Any, Callable, Optional, Sequence
 
 from dev_infra.commit_safety import scan_git_range
-from dev_infra.config import load_project_config, matches_any_path, resolve_primary_checkout
+from dev_infra.config import ProjectConfig, load_project_config, matches_any_path, resolve_primary_checkout
 from dev_infra.land_branch import run_verify
 
 _REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -97,6 +97,56 @@ def is_safe_for_review_ship_pr(devkit_args: Sequence[str]) -> bool:
             continue
         return False
     return saw_for_review
+
+
+def extract_for_review_worktree_arg(devkit_args: Sequence[str]) -> Optional[str]:
+    """Return the `--worktree` value from a `devkit ship-pr ...` argument list, if present."""
+    if not devkit_args or devkit_args[0] != "ship-pr":
+        return None
+    args = list(devkit_args[1:])
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--worktree":
+            return args[idx + 1] if idx + 1 < len(args) else None
+        if tok.startswith("--worktree="):
+            return tok.partition("=")[2]
+        idx += 1
+    return None
+
+
+def is_allowed_for_review_handoff(
+    devkit_args: Sequence[str],
+    *,
+    cfg: Optional[ProjectConfig],
+    in_worktree: bool,
+    cwd: Optional[Path],
+) -> bool:
+    """Allow strict `devkit ship-pr --for-review` from a linked worktree or targeting one under worktree_root."""
+    if cfg is None or not cfg.guards.allow_for_review_handoff:
+        return False
+    if not is_safe_for_review_ship_pr(devkit_args):
+        return False
+    raw_wt = extract_for_review_worktree_arg(devkit_args)
+    if raw_wt is None:
+        return bool(in_worktree)
+    raw_wt = raw_wt.strip()
+    if not raw_wt:
+        return False
+    wt_path = Path(raw_wt).expanduser()
+    if not wt_path.is_absolute():
+        base = Path(cwd).expanduser() if cwd is not None else cfg.repo_root
+        wt_path = base / wt_path
+    try:
+        resolved = wt_path.resolve()
+        wt_root = cfg.paths.worktree_root.expanduser().resolve()
+        if resolved == wt_root or not resolved.is_relative_to(wt_root):
+            return False
+        if not (resolved / ".git").is_file():
+            return False
+        return resolve_primary_checkout(resolved).resolve() == cfg.repo_root.resolve()
+    except (OSError, ValueError):
+        return False
 
 
 def _compute_non_test_loc(
