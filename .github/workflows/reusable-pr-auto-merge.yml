@@ -192,8 +192,8 @@ jobs:
 
           _SENSITIVE_TOKENS = {
               "auth", "oauth", "login", "keychain", "keyring", "secret", "secrets",
-              "credential", "credentials", "token", "crypto", "cipher", "ledger",
-              "billing", "payment", "payments", "tax", "backup", "migration", "migrations",
+              "credential", "credentials", "token", "crypto", "cipher",
+              "billing", "payment", "payments",
           }
           _SENSITIVE_STEMS = {"commit_safety", "command_guard", "main_checkout_guard", "tier1_safety"}
 

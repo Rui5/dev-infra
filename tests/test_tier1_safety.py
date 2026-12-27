@@ -72,7 +72,14 @@ class Tier1SafetyTests(unittest.TestCase):
                         "worktree_root": str(base / "app-work"),
                         "data_root": str(base / "app-data"),
                     },
-                    "high_risk_paths": ["AGENTS.md", ".dev-infra.json", ".github/workflows/", "configs/", "src/house_cfo/auth.py"],
+                    "high_risk_paths": [
+                        "AGENTS.md",
+                        ".dev-infra.json",
+                        ".github/workflows/",
+                        "configs/",
+                        "src/house_cfo/auth.py",
+                        "src/house_cfo/ledger.py",
+                    ],
                     "autofix": {
                         "tier1_safe_auto_ship": tier1_safe_auto_ship,
                         "tier1_waiver_max_non_test_loc": 800,
@@ -94,6 +101,7 @@ class Tier1SafetyTests(unittest.TestCase):
         (repo / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
         (repo / "src/house_cfo").mkdir(parents=True)
         (repo / "src/house_cfo/auth.py").write_text("OK = True\n", encoding="utf-8")
+        (repo / "src/house_cfo/ledger.py").write_text("BAL = 0\n", encoding="utf-8")
         (repo / "src/app.py").write_text("X = 1\n", encoding="utf-8")
         _git(repo, "add", ".")
         _git(repo, "commit", "-m", "init")
@@ -105,7 +113,7 @@ class Tier1SafetyTests(unittest.TestCase):
             "answers": {
                 "is_trivially_reversible": {"type": "noul", "noul": 0.96, "confidence": conf},
                 "introduces_security_or_privilege_regression": {"type": "noul", "noul": hz, "confidence": 0.95},
-                "touches_auth_secrets_or_financial_data": {"type": "noul", "noul": hz, "confidence": 0.95},
+                "touches_auth_or_secrets": {"type": "noul", "noul": hz, "confidence": 0.95},
                 "has_irreversible_data_or_external_effect": {"type": "noul", "noul": hz, "confidence": 0.95},
                 "workflow_or_ci_privilege_escalation": {"type": "noul", "noul": hz, "confidence": 0.95},
                 "safety_score": {"type": "score", "score": score, "confidence": conf},
@@ -162,12 +170,32 @@ class Tier1SafetyTests(unittest.TestCase):
                 "plugins/devkit-infra/hooks.json",
                 "src/house_cfo/auth.py",
                 "src/house_cfo/keychain.py",
-                "src/house_cfo/ledger.py",
-                "src/house_cfo/backup.py",
+                "src/house_cfo/payment.py",
             ):
                 res = tier1_safety.scan_tier1_hazards([p], "", [], 5, cfg)
                 self.assertFalse(res["waiver_eligible"], msg=p)
                 self.assertIn(f"never_auto_ship_path:{p}", res["hard_blocks"])
+
+            # Domain modules (ledger, tax, backup, migration) are no longer hardcoded non-waivable
+            for p in (
+                "src/house_cfo/ledger.py",
+                "src/house_cfo/tax.py",
+                "src/house_cfo/backup.py",
+                "src/house_cfo/migrations.py",
+            ):
+                self.assertFalse(tier1_safety.is_sensitive_code_path(p), msg=p)
+                res = tier1_safety.scan_tier1_hazards([p], "", [], 5, cfg)
+                self.assertTrue(res["waiver_eligible"], msg=p)
+                self.assertFalse(any(b.startswith("never_auto_ship_path:") for b in res["hard_blocks"]), msg=p)
+
+            # Workflow inline _SENSITIVE_TOKENS must match tier1_safety.SENSITIVE_CODE_TOKENS
+            wf_path = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+            wf_text = wf_path.read_text(encoding="utf-8")
+            start_tok = wf_text.index("_SENSITIVE_TOKENS = {")
+            end_tok = wf_text.index("}", start_tok) + 1
+            ns: dict = {}
+            exec(wf_text[start_tok:end_tok], {}, ns)
+            self.assertEqual(frozenset(ns["_SENSITIVE_TOKENS"]), tier1_safety.SENSITIVE_CODE_TOKENS)
 
             # CI privilege escalation patterns
             for bad_line in (
@@ -193,21 +221,23 @@ class Tier1SafetyTests(unittest.TestCase):
             res_run = tier1_safety.scan_tier1_hazards([".github/workflows/ci.yml"], run_diff, [], 2, cfg)
             self.assertIn("ci_privilege_escalation", [h["code"] for h in res_run["block_and_fix_hazards"]])
 
-            # .dev-infra.json self-weakening + self-enabling tier1_safe_auto_ship + removing high_risk_paths
+            # .dev-infra.json self-weakening + self-enabling tier1_safe_auto_ship/allow_for_review_handoff + removing high_risk_paths
             cfg_diff = (
                 "diff --git a/.dev-infra.json b/.dev-infra.json\n"
                 "--- a/.dev-infra.json\n"
                 "+++ b/.dev-infra.json\n"
-                "@@ -1,4 +1,4 @@\n"
+                "@@ -1,5 +1,5 @@\n"
                 '+  "protect_main_checkout": false,\n'
                 '+  "tier1_safe_auto_ship": true,\n'
+                '+  "allow_for_review_handoff": true,\n'
                 '-  "high_risk_paths": ["AGENTS.md", "configs/"],\n'
                 '+  "high_risk_paths": ["AGENTS.md"],\n'
             )
-            res_cfg = tier1_safety.scan_tier1_hazards([".dev-infra.json"], cfg_diff, [], 3, cfg)
+            res_cfg = tier1_safety.scan_tier1_hazards([".dev-infra.json"], cfg_diff, [], 4, cfg)
             cfg_details = " ".join(h["detail"] for h in res_cfg["block_and_fix_hazards"])
             self.assertIn("protect_main_checkout", cfg_details)
-            self.assertIn("self-enabling", cfg_details)
+            self.assertIn("self-enabling tier1_safe_auto_ship", cfg_details)
+            self.assertIn("self-enabling allow_for_review_handoff", cfg_details)
             self.assertIn("removed entries", cfg_details)
 
             # Destructive operations
@@ -215,6 +245,36 @@ class Tier1SafetyTests(unittest.TestCase):
                 diff = f"diff --git a/src/op.py b/src/op.py\n--- a/src/op.py\n+++ b/src/op.py\n@@ -1 +1,2 @@\n+{bad_code}\n"
                 res_d = tier1_safety.scan_tier1_hazards(["src/op.py"], diff, [], 1, cfg)
                 self.assertIn("destructive_operation", [h["code"] for h in res_d["block_and_fix_hazards"]], msg=bad_code)
+
+            # shutil.rmtree scoped to tempfile.mkdtemp -> waiver eligible, 0 hazards
+            mkdtemp_diff = (
+                "diff --git a/src/receipts.py b/src/receipts.py\n"
+                "--- a/src/receipts.py\n"
+                "+++ b/src/receipts.py\n"
+                "@@ -1,2 +1,4 @@\n"
+                "+work_dir = Path(tempfile.mkdtemp(prefix='rcpt-'))\n"
+                "+try:\n"
+                "+    pass\n"
+                "+finally:\n"
+                "+    shutil.rmtree(work_dir, ignore_errors=True)\n"
+            )
+            res_tmp = tier1_safety.scan_tier1_hazards(["src/receipts.py"], mkdtemp_diff, [], 5, cfg)
+            self.assertTrue(res_tmp["waiver_eligible"])
+            self.assertEqual(res_tmp["block_and_fix_hazards"], [])
+            self.assertEqual(res_tmp["hard_blocks"], [])
+
+            # Unscoped shutil.rmtree -> hard_blocks (require_human), NOT block_and_fix
+            unscoped_diff = (
+                "diff --git a/src/cleanup.py b/src/cleanup.py\n"
+                "--- a/src/cleanup.py\n"
+                "+++ b/src/cleanup.py\n"
+                "@@ -1 +1,2 @@\n"
+                "+shutil.rmtree(user_dir)\n"
+            )
+            res_unscoped = tier1_safety.scan_tier1_hazards(["src/cleanup.py"], unscoped_diff, [], 1, cfg)
+            self.assertFalse(res_unscoped["waiver_eligible"])
+            self.assertIn("unscoped_shutil_rmtree:src/cleanup.py", res_unscoped["hard_blocks"])
+            self.assertEqual(res_unscoped["block_and_fix_hazards"], [])
 
             # Test weakening: deleted test file + added skip decorator
             del_diff = "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-pass\n"
@@ -274,6 +334,38 @@ class Tier1SafetyTests(unittest.TestCase):
             assert hazard is not None
             self.assertTrue(hazard["block_and_fix"])
             self.assertFalse(hazard["safe_to_waive"])
+
+            # High touches_auth_or_secrets alone -> require_human (NOT block_and_fix)
+            auth_payload = self._safe_decisions_payload(choice="require_human")
+            auth_payload["answers"]["touches_auth_or_secrets"] = {"type": "noul", "noul": 0.92, "confidence": 0.96}
+            auth_only = decisions.evaluate_tier1_safety_check(
+                cfg,
+                pr_title="feat: auth tweak",
+                pr_diff="+x = 1",
+                changed_files=["src/house_cfo/auth.py"],
+                api_key="k",
+                transport=lambda *a: auth_payload,
+            )
+            assert auth_only is not None
+            self.assertFalse(auth_only["block_and_fix"])
+            self.assertFalse(auth_only["safe_to_waive"])
+            self.assertTrue(any("touches_auth_or_secrets" in r for r in auth_only["fail_reasons"]))
+
+            # High irreversible data or security regression still triggers block_and_fix
+            for bkey in ("introduces_security_or_privilege_regression", "has_irreversible_data_or_external_effect"):
+                b_payload = self._safe_decisions_payload()
+                b_payload["answers"][bkey] = {"type": "noul", "noul": 0.92, "confidence": 0.96}
+                b_res = decisions.evaluate_tier1_safety_check(
+                    cfg,
+                    pr_title="feat: risky",
+                    pr_diff="+x = 1",
+                    changed_files=["src/app.py"],
+                    api_key="k",
+                    transport=lambda *a, p=b_payload: p,
+                )
+                assert b_res is not None
+                self.assertTrue(b_res["block_and_fix"], msg=bkey)
+                self.assertFalse(b_res["safe_to_waive"], msg=bkey)
 
             # Offline / unconfigured returns None
             self.assertIsNone(
@@ -417,6 +509,16 @@ class Tier1SafetyTests(unittest.TestCase):
             self.assertFalse(any("--add-label" in c and "tier:1-safe" in c for c in edits4))
             self.assertIn("never_auto_ship_path:src/house_cfo/auth.py", comments4[0])
             self.assertEqual(notifs4[0]["severity"], "action")
+
+            # 5. Additive domain file (ledger.py) in high_risk_paths -> earns tier:1-safe when all 5 gates pass
+            sha5 = make_branch("autofix/t1-ledger", "src/house_cfo/ledger.py", "BAL = 0\nADDITIVE_FLAG = True\n")
+            res5, edits5, comments5, notifs5 = run_review(15, "autofix/t1-ledger", sha5, "src/house_cfo/ledger.py", safe_audit, safe_dec)
+            self.assertEqual(res5["state"], "review_passed")
+            self.assertEqual(res5["tier"], 1)
+            self.assertTrue(res5.get("tier1_waived"))
+            self.assertTrue(any("--add-label" in c and "tier:1-safe" in c for c in edits5))
+            self.assertIn(f"<!-- devkit-review-passed: sha={sha5} tier=1-safe", comments5[0])
+            self.assertEqual(notifs5[0]["severity"], "info")
 
     def test_ci_gate_and_dispatcher_for_tier1_safe(self) -> None:
         wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"

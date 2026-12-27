@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from dev_infra import decisions
 from dev_infra.commit_safety import scan_content
+from dev_infra.ship_pr import is_safe_for_review_ship_pr
 from dev_infra.config import (
     ProceedConfig,
     DecisionsConfig,
@@ -589,7 +590,13 @@ def is_hard_blocked_command(
                 return True, "Mutating devkit flag requires explicit owner approval"
             if devkit_args and devkit_args[0] in _MUTATING_DEVKIT_SUBS:
                 is_ro = "--dry-run" in devkit_args or (len(devkit_args) >= 2 and devkit_args[1] == "status")
-                if not is_ro:
+                is_for_review = (
+                    in_worktree
+                    and cfg is not None
+                    and cfg.guards.allow_for_review_handoff
+                    and is_safe_for_review_ship_pr(devkit_args)
+                )
+                if not is_ro and not is_for_review:
                     return True, f"Mutating devkit {devkit_args[0]} requires explicit owner approval"
 
         if op and "|" not in op:

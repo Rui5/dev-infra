@@ -70,6 +70,7 @@ class GuardConfig:
     enable_command_guard: bool = True
     use_global_plugin: bool = True
     allow_worktree_dev_commands: bool = True
+    allow_for_review_handoff: bool = False
     sensitive_path_segments: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".env")
     extra_allowed_binaries: tuple[str, ...] = ()
     extra_allowed_scripts: tuple[str, ...] = ()
@@ -459,6 +460,7 @@ def starter_host_defaults() -> dict[str, Any]:
     return {
         "guards": {
             "allow_worktree_dev_commands": True,
+            "allow_for_review_handoff": True,
         },
         "autofix": {
             "tier2_auto_ship": True,
@@ -803,6 +805,7 @@ def load_project_config(
         enable_command_guard=bool(raw_guards.get("enable_command_guard", True)),
         use_global_plugin=bool(raw_guards.get("use_global_plugin", True)),
         allow_worktree_dev_commands=bool(raw_guards.get("allow_worktree_dev_commands", True)),
+        allow_for_review_handoff=bool(raw_guards.get("allow_for_review_handoff", False)),
         sensitive_path_segments=_as_str_tuple(
             raw_guards.get("sensitive_path_segments", [f"{project}-data", ".ssh", ".gnupg", ".aws", ".env"]),
             "guards.sensitive_path_segments",

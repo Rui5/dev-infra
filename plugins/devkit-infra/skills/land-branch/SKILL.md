@@ -8,7 +8,17 @@ description: >-
 
 # Land Branch Workflow
 
-Nothing pushes or merges before the owner reviews the 5-line Review Packet and explicitly approves.
+Nothing posts `/ship` or merges to `main` before the owner reviews the 5-line Review Packet and explicitly approves (or the PR clears the autonomous Tier 1-safe / Tier 2 / Tier 3 reviewer + CI gates).
+
+## Autonomous Review Handoff (No `/ship`)
+
+When `guards.allow_for_review_handoff: true`, run from inside a linked worktree (one vertical slice per PR) to hand a verified branch into the autonomous Reviewer + CI + safety-gate pipeline:
+
+```sh
+~/Projects/dev-infra/bin/devkit ship-pr --for-review
+```
+
+This verifies the branch (never accepts `--verify-tier none`), pushes `--force-with-lease`, opens or reuses a Draft PR, and applies `review:needed` (removing `review:changes-requested` only if present; never posts `/ship`, never cleans up the worktree).
 
 ## Default Path: Parallel GitHub PR Auto-Merge
 

@@ -26,14 +26,9 @@ SENSITIVE_CODE_TOKENS = frozenset(
         "token",
         "crypto",
         "cipher",
-        "ledger",
         "billing",
         "payment",
         "payments",
-        "tax",
-        "backup",
-        "migration",
-        "migrations",
     }
 )
 SENSITIVE_CODE_STEMS = frozenset(
@@ -48,7 +43,7 @@ SENSITIVE_CODE_FILENAMES = frozenset({"fs.py"})
 SENSITIVE_CODE_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])("
     r"auth|oauth|login|keychain|keyring|secret|secrets|credential|credentials|token|"
-    r"crypto|cipher|ledger|billing|payment|payments|tax|backup|migration|migrations|"
+    r"crypto|cipher|billing|payment|payments|"
     r"commit_safety|command_guard|main_checkout_guard|tier1_safety"
     r")(?:[^a-z0-9]|$)|(?:^|/)fs\.py$",
     re.IGNORECASE,
@@ -70,6 +65,7 @@ _CONFIG_WEAKEN_RE = re.compile(
     r'enable_pre_ship_gate|enable_tier1_safety_check)"\s*:\s*false\b'
 )
 _SELF_ENABLE_WAIVER_RE = re.compile(r'"tier1_safe_auto_ship"\s*:\s*true\b')
+_SELF_ENABLE_HANDOFF_RE = re.compile(r'"allow_for_review_handoff"\s*:\s*true\b')
 _PROTECTED_LIST_KEYS_RE = re.compile(r'"(high_risk_paths|never_auto_ship_paths)"\s*:')
 
 _DESTRUCTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -77,10 +73,15 @@ _DESTRUCTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("truncate_sql", re.compile(r"\bTRUNCATE\s+TABLE\b", re.IGNORECASE)),
     ("unbounded_delete_sql", re.compile(r"\bDELETE\s+FROM\s+[A-Za-z0-9_.\"]+\s*(?:;|$)", re.IGNORECASE)),
     ("rm_rf", re.compile(r"\brm\s+-rf\b")),
-    ("shutil_rmtree", re.compile(r"\bshutil\.rmtree\b")),
     ("chmod_world_writable_py", re.compile(r"chmod\s*\([^)]*0o?(?:777|666)\b")),
     ("chmod_world_writable_sh", re.compile(r"\bchmod\s+(?:777|666)\b")),
 )
+_MKDTEMP_ASSIGN_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?(?:tempfile\.)?mkdtemp\s*\("
+)
+_SHUTIL_RMTREE_CALL_RE = re.compile(r"\bshutil\.rmtree\s*\(\s*([^,)]+)")
+_SIMPLE_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)$")
+_STR_VAR_RE = re.compile(r"^str\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$")
 _TEST_SKIP_RE = re.compile(r"@unittest\.skip|@pytest\.mark\.skip|self\.skipTest\(")
 
 _DOC_EXTS = (".md", ".txt", ".rst")
@@ -161,6 +162,32 @@ def _parse_diff_by_file(pr_diff: str) -> tuple[dict[str, dict[str, list[str]]], 
         elif raw_line.startswith(" "):
             entry["context"].append(raw_line[1:])
     return files, deleted
+
+
+def _extract_mkdtemp_vars(lines: Sequence[str]) -> set[str]:
+    """Return variable names assigned directly from tempfile.mkdtemp(...)."""
+    found: set[str] = set()
+    for line in lines:
+        m = _MKDTEMP_ASSIGN_RE.match(line)
+        if m:
+            found.add(m.group(1))
+    return found
+
+
+def _unscoped_shutil_rmtree_lines(added: Sequence[str], all_file_lines: Sequence[str]) -> list[str]:
+    """Return added shutil.rmtree(...) lines whose first argument is not a known mkdtemp var."""
+    mkdtemp_vars = _extract_mkdtemp_vars(all_file_lines)
+    flagged: list[str] = []
+    for line in added:
+        m = _SHUTIL_RMTREE_CALL_RE.search(line)
+        if not m:
+            continue
+        arg = m.group(1).strip()
+        vm = _SIMPLE_VAR_RE.fullmatch(arg) or _STR_VAR_RE.fullmatch(arg)
+        if vm and vm.group(1) in mkdtemp_vars:
+            continue
+        flagged.append(line)
+    return flagged
 
 
 def _workflow_has_run_event_interpolation(diff_lines: list[str]) -> bool:
@@ -345,6 +372,12 @@ def scan_tier1_hazards(
                         rel,
                         "self-enabling tier1_safe_auto_ship is blocked",
                     )
+                if _SELF_ENABLE_HANDOFF_RE.search(line):
+                    _add_hazard(
+                        "guard_or_config_weakening",
+                        rel,
+                        "self-enabling allow_for_review_handoff is blocked",
+                    )
 
         if not is_test:
             for line in added:
@@ -352,6 +385,11 @@ def scan_tier1_hazards(
                     if pat.search(line):
                         _add_hazard("destructive_operation", rel, f"{name}: {line.strip()[:120]}")
                         break
+            all_file_lines = list(hunk.get("context") or []) + list(added)
+            if _unscoped_shutil_rmtree_lines(added, all_file_lines):
+                code = f"unscoped_shutil_rmtree:{rel}"
+                if code not in hard_blocks:
+                    hard_blocks.append(code)
         else:
             for line in added:
                 if _TEST_SKIP_RE.search(line):
