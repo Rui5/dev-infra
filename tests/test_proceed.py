@@ -2984,6 +2984,524 @@ class ProceedTests(unittest.TestCase):
             self.assertEqual(res_pushed["verdict"], "needs_human")
             self.assertEqual(res_pushed["reason"], "review_packet_already_pushed")
 
+    def test_explicit_owner_proceed_means_approve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing_defaults = root / "missing-defaults.json"
+            origin = root / "origin.git"
+            repo = root / "app"
+            wt_root = root / "app-work"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "allowed_authors": ["owner1"],
+                        "paths": {"worktree_root": str(wt_root), "data_root": str(root / "app-data")},
+                        "guards": {"allow_for_review_handoff": True},
+                        "commit_safety": {"private_path_markers": ["private-marker-xyz"]},
+                        "high_risk_paths": ["AGENTS.md", ".dev-infra.json"],
+                        "autofix": {"tier2_auto_ship": True, "tier3_auto_ship": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src/helper.py").write_text("X = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            _git(repo, "push", "-u", "origin", "main")
+
+            wt_root.mkdir(parents=True, exist_ok=True)
+            wt_a = wt_root / "slice-a"
+            wt_b = wt_root / "slice-b"
+            _git(repo, "worktree", "add", str(wt_a), "-b", "feat/slice-a", "origin/main")
+            (wt_a / "src/helper.py").write_text("X = 2\n", encoding="utf-8")
+            _git(wt_a, "add", ".")
+            _git(wt_a, "commit", "-m", "feat: slice a")
+            _git(wt_a, "push", "-u", "origin", "feat/slice-a")
+
+            _git(repo, "worktree", "add", str(wt_b), "-b", "feat/slice-b", "origin/main")
+            (wt_b / "src/helper.py").write_text("X = 3\n", encoding="utf-8")
+            _git(wt_b, "add", ".")
+            _git(wt_b, "commit", "-m", "feat: slice b")
+            _git(wt_b, "push", "-u", "origin", "feat/slice-b")
+
+            p_cfg = ProceedConfig(enabled=True, auto_ship_review_packets=True, notify_cooldown_seconds=0)
+            dec_off = DecisionsConfig(enabled=False)
+
+            rp_single = (
+                "### 5-Line Review Packet\n"
+                f"1. Already pushed via --for-review from {wt_a}.\n"
+                "2. Risk: Tier 1.\n"
+                "3. Checks: unit tests OK.\n"
+                "4. Manual gates: Approve `ship-pr --ship` / `/ship` or merging to main.\n"
+                "5. Rollback: git revert.\n"
+            )
+            rp_two = (
+                "### 5-Line Review Packet\n"
+                f"1. Both PRs already pushed and handed off via --for-review ({wt_a} and {wt_b}).\n"
+                "2. Risk: Tier 1.\n"
+                "3. Checks: unit tests OK.\n"
+                "4. Manual gates: Approve `ship-pr --ship`, `/ship`, or merging to main.\n"
+                "5. Rollback: git revert.\n"
+            )
+
+            # 1) Single already-pushed --for-review worktree + explicit /proceed -> ship without --worktree when cwd is wt_a
+            tx_single = self._write_transcript(
+                root / "single",
+                [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_single},
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n/proceed\n</USER_REQUEST>",
+                    },
+                ],
+            )
+            res_single = proceed.evaluate_on_demand(
+                transcript_path=str(tx_single),
+                cwd=wt_a,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_single["verdict"], "auto_proceed")
+            self.assertEqual(res_single["stage"], "owner_approval")
+            self.assertEqual(res_single["mode"], "ship")
+            self.assertEqual(res_single["commands"], ["~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree"])
+            self.assertEqual(res_single["branches"], ["feat/slice-a"])
+
+            # 2) Two already-pushed --for-review worktrees + /proceed -> ships BOTH worktrees
+            tx_two = self._write_transcript(
+                root / "two",
+                [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_two},
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n/proceed\n</USER_REQUEST>",
+                    },
+                ],
+            )
+            res_two = proceed.evaluate_on_demand(
+                transcript_path=str(tx_two),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_two["verdict"], "auto_proceed")
+            self.assertEqual(res_two["stage"], "owner_approval")
+            self.assertEqual(res_two["mode"], "ship")
+            self.assertEqual(
+                res_two["commands"],
+                [
+                    f"~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree --worktree {wt_a}",
+                    f"~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree --worktree {wt_b}",
+                ],
+            )
+            self.assertEqual(res_two["branches"], ["feat/slice-a", "feat/slice-b"])
+
+            # Also works when invoked from inside one of the two worktrees (still sees both!)
+            res_two_in_wt = proceed.evaluate_on_demand(
+                transcript_path=str(tx_two),
+                cwd=wt_a,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_two_in_wt["mode"], "ship")
+            self.assertEqual(len(res_two_in_wt["commands"]), 2)
+
+            # 3) Scoped hints: /proceed slice-a filters to 1 worktree; /proceed only PR #21 returns approve_pending
+            tx_hint_a = self._write_transcript(
+                root / "hint_a",
+                [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_two},
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n/proceed slice-a\n</USER_REQUEST>",
+                    },
+                ],
+            )
+            res_hint_a = proceed.evaluate_on_demand(
+                transcript_path=str(tx_hint_a),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_hint_a["verdict"], "auto_proceed")
+            self.assertEqual(res_hint_a["mode"], "ship")
+            self.assertEqual(res_hint_a["branches"], ["feat/slice-a"])
+            self.assertEqual(
+                res_hint_a["commands"],
+                [f"~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree --worktree {wt_a}"],
+            )
+
+            tx_hint_pr = self._write_transcript(
+                root / "hint_pr",
+                [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_two},
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n/proceed only PR #21\n</USER_REQUEST>",
+                    },
+                ],
+            )
+            res_hint_pr = proceed.evaluate_on_demand(
+                transcript_path=str(tx_hint_pr),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_hint_pr["verdict"], "auto_proceed")
+            self.assertEqual(res_hint_pr["stage"], "owner_approval")
+            self.assertEqual(res_hint_pr["mode"], "approve_pending")
+            self.assertEqual(res_hint_pr["hint"], "only PR #21")
+            self.assertIn("only PR #21", res_hint_pr["reason"])
+
+            # 4) Plain-text "proceed" / "approve" / "ship it" after PLANNER_RESPONSE -> owner-approved
+            for phrase in ("proceed", "approve", "ship it", "Please proceed."):
+                tx_plain = self._write_transcript(
+                    root / f"plain_{abs(hash(phrase))}",
+                    [
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_single},
+                        {
+                            "step_index": 2,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": f"<USER_REQUEST>\n{phrase}\n</USER_REQUEST>",
+                        },
+                    ],
+                )
+                res_plain = proceed.evaluate_on_demand(
+                    transcript_path=str(tx_plain),
+                    cwd=wt_a,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_plain["verdict"], "auto_proceed", msg=phrase)
+                self.assertEqual(res_plain["stage"], "owner_approval", msg=phrase)
+                self.assertEqual(res_plain["mode"], "ship", msg=phrase)
+
+            # 5) Control subcommands are NOT owner approval
+            for ctrl in (
+                "/proceed status",
+                "/proceed off",
+                "/proceed on",
+                "/proceed prefs",
+                "/proceed remember foo",
+                "/proceed setup-key",
+            ):
+                tx_ctrl = self._write_transcript(
+                    root / f"ctrl_{abs(hash(ctrl))}",
+                    [
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_single},
+                        {
+                            "step_index": 2,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": f"<USER_REQUEST>\n{ctrl}\n</USER_REQUEST>",
+                        },
+                    ],
+                )
+                res_ctrl = proceed.evaluate_on_demand(
+                    question="Run git push origin main?",
+                    transcript_path=str(tx_ctrl),
+                    cwd=repo,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_ctrl["verdict"], "needs_human", msg=ctrl)
+                self.assertEqual(res_ctrl["stage"], "stage0", msg=ctrl)
+
+            # 6) Non-USER_EXPLICIT source and USER_INPUT BEFORE PLANNER_RESPONSE -> NOT owner approval
+            for bad_src in ("HOOK", "SYSTEM"):
+                tx_src = self._write_transcript(
+                    root / f"src_{bad_src}",
+                    [
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_single},
+                        {
+                            "step_index": 2,
+                            "type": "USER_INPUT",
+                            "source": bad_src,
+                            "content": "<USER_REQUEST>\n/proceed\n</USER_REQUEST>",
+                        },
+                    ],
+                )
+                res_src = proceed.evaluate_on_demand(
+                    question="Run git push origin main?",
+                    transcript_path=str(tx_src),
+                    cwd=repo,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_src["verdict"], "needs_human", msg=bad_src)
+                self.assertEqual(res_src["stage"], "stage0", msg=bad_src)
+
+            tx_before = self._write_transcript(
+                root / "before",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\nProceed with slice 1\n</USER_REQUEST>",
+                    },
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "content": rp_single},
+                ],
+            )
+            res_before = proceed.evaluate_on_demand(
+                question="Run git push origin main?",
+                transcript_path=str(tx_before),
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_before["verdict"], "needs_human")
+            self.assertEqual(res_before["stage"], "stage0")
+
+            # 7) Explicit pause or negation in /proceed or --hint -> NOT owner approval
+            for neg_text in ("/proceed but don't push yet", "wait for my approval"):
+                tx_neg = self._write_transcript(
+                    root / f"neg_{abs(hash(neg_text))}",
+                    [
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": rp_single},
+                        {
+                            "step_index": 2,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": f"<USER_REQUEST>\n{neg_text}\n</USER_REQUEST>",
+                        },
+                    ],
+                )
+                res_neg = proceed.evaluate_on_demand(
+                    question="Run git push origin main?",
+                    transcript_path=str(tx_neg),
+                    cwd=repo,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_neg["verdict"], "needs_human", msg=neg_text)
+                self.assertEqual(res_neg["stage"], "stage0", msg=neg_text)
+
+                res_neg_hint = proceed.evaluate_on_demand(
+                    question="Run git push origin main?",
+                    transcript_path=str(tx_single),
+                    hint=neg_text,
+                    cwd=repo,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_neg_hint["verdict"], "needs_human", msg=f"hint:{neg_text}")
+                self.assertEqual(res_neg_hint["stage"], "stage0", msg=f"hint:{neg_text}")
+
+            # 8) Direct --approve CLI flag (live and --dry-run) on non-PR owner boundaries
+            for q_text, expected_boundary in (
+                ("Approve running launchctl kickstart?", "live_service"),
+                ("Post /ship on PR #21 and #22?", "ship_or_land"),
+                ("Merge to main?", "merge_main"),
+            ):
+                buf_dry = io.StringIO()
+                with patch("sys.stdout", buf_dry):
+                    rc_dry = cli.main(
+                        ["proceed", "eval", "--cwd", str(repo), "--approve", "--dry-run", "--question", q_text]
+                    )
+                self.assertEqual(rc_dry, 0, msg=q_text)
+                dry_out = json.loads(buf_dry.getvalue())
+                self.assertTrue(dry_out["owner_approved"], msg=q_text)
+                self.assertEqual(dry_out["owner_boundary"], expected_boundary, msg=q_text)
+
+                buf_live = io.StringIO()
+                with patch("sys.stdout", buf_live):
+                    rc_live = cli.main(
+                        ["proceed", "eval", "--cwd", str(repo), "--approve", "--question", q_text]
+                    )
+                self.assertEqual(rc_live, 0, msg=q_text)
+                live_out = json.loads(buf_live.getvalue())
+                self.assertEqual(live_out["verdict"], "auto_proceed", msg=q_text)
+                self.assertEqual(live_out["stage"], "owner_approval", msg=q_text)
+                self.assertEqual(live_out["mode"], "approve_pending", msg=q_text)
+                self.assertEqual(live_out["boundary"], expected_boundary, msg=q_text)
+
+            # 9) Structured boundary options: (Recommended), hint match, and ambiguous
+            res_rec = proceed.evaluate_on_demand(
+                question="Run git push origin main?",
+                options=["(Recommended) Push and open PR", "Cancel"],
+                owner_approved=True,
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_rec["verdict"], "auto_proceed")
+            self.assertEqual(res_rec["stage"], "owner_approval")
+            self.assertEqual(res_rec["selections"][0]["selected_options"], ["(Recommended) Push and open PR"])
+
+            res_opt_hint = proceed.evaluate_on_demand(
+                question="Which branch should I merge to main?",
+                options=["Merge feat/alpha", "Merge feat/beta"],
+                hint="feat/beta",
+                owner_approved=True,
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_opt_hint["verdict"], "auto_proceed")
+            self.assertEqual(res_opt_hint["stage"], "owner_approval")
+            self.assertEqual(res_opt_hint["selections"][0]["selected_options"], ["Merge feat/beta"])
+
+            res_ambig = proceed.evaluate_on_demand(
+                question="Which branch should I merge to main?",
+                options=["Merge feat/alpha", "Merge feat/beta"],
+                owner_approved=True,
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_ambig["verdict"], "needs_human")
+            self.assertEqual(res_ambig["stage"], "owner_approval")
+            self.assertEqual(res_ambig["reason"], "ambiguous_boundary_options")
+
+            # 10) Safety invariants preserved under owner_approved=True
+            (wt_a / "src/helper.py").write_text("X = 999\n", encoding="utf-8")
+            res_dirty = proceed.evaluate_on_demand(
+                transcript_path=str(tx_single),
+                cwd=wt_a,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_dirty["verdict"], "needs_human")
+            self.assertEqual(res_dirty["reason"], "dirty_worktree")
+            _git(wt_a, "checkout", "--", "src/helper.py")
+
+            wt_bad = wt_root / "bad-secret"
+            _git(repo, "worktree", "add", str(wt_bad), "-b", "feat/bad-secret", "origin/main")
+            (wt_bad / "src/helper.py").write_text("P = '/Users/alice/Projects/private-marker-xyz/db'\n", encoding="utf-8")
+            _git(wt_bad, "add", ".")
+            _git(wt_bad, "commit", "-m", "bad path")
+            res_bad_wt = proceed.evaluate_on_demand(
+                question=f"Ship {wt_bad} via ship-pr --ship?",
+                owner_approved=True,
+                cwd=wt_bad,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_bad_wt["verdict"], "needs_human")
+            self.assertEqual(res_bad_wt["stage"], "stage0")
+            self.assertTrue(res_bad_wt["reason"].startswith("commit_safety_blocked:"))
+
+            real_mail = "realperson" + "@" + "gmail.com"
+            res_bad_prompt = proceed.evaluate_on_demand(
+                question=f"Push credentials for {real_mail} to main?",
+                owner_approved=True,
+                cwd=repo,
+                host_defaults_path=missing_defaults,
+                decisions_override=dec_off,
+                proceed_override=p_cfg,
+            )
+            self.assertEqual(res_bad_prompt["verdict"], "needs_human")
+            self.assertEqual(res_bad_prompt["stage"], "stage0")
+            self.assertTrue(res_bad_prompt["reason"].startswith("commit_safety_blocked:"))
+
+            os.environ["DEVKIT_PROCEED_ACTIVE"] = "1"
+            try:
+                res_rec_guard = proceed.evaluate_on_demand(
+                    question="Run git push origin main?",
+                    owner_approved=True,
+                    cwd=repo,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertEqual(res_rec_guard["reason"], "recursion_guard")
+                self.assertFalse(res_rec_guard["ok"])
+            finally:
+                os.environ.pop("DEVKIT_PROCEED_ACTIVE", None)
+
+            # 11) Automated hooks remain 100% fail-closed on hard owner boundaries even with lastUserInput="/proceed" or "proceed"
+            cfg = load_project_config(repo, use_host_defaults=False)
+            tx_hook_q = self._write_transcript(
+                root / "hook_q",
+                [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Should I run git push origin main now?"}],
+            )
+            for user_inp in ("/proceed", "proceed"):
+                self.assertEqual(
+                    proceed.evaluate_stop_hook(
+                        {
+                            "conversationId": f"hc-stop-{user_inp}",
+                            "lastUserInput": user_inp,
+                            "cwd": str(repo),
+                            "terminationReason": "NO_TOOL_CALL",
+                            "transcriptPath": str(tx_hook_q),
+                        },
+                        host_defaults_path=missing_defaults,
+                        decisions_override=dec_off,
+                        proceed_override=p_cfg,
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    proceed.evaluate_ask_question_hook(
+                        {
+                            "conversationId": f"hc-ask-{user_inp}",
+                            "lastUserInput": user_inp,
+                            "cwd": str(repo),
+                            "toolCall": {
+                                "name": "ask_question",
+                                "args": {"questions": [{"question": "Run git push origin main?", "options": ["Yes", "No"]}]},
+                            },
+                        },
+                        host_defaults_path=missing_defaults,
+                        decisions_override=dec_off,
+                        proceed_override=p_cfg,
+                    ),
+                    {"decision": "allow"},
+                )
+                ok_cmd, _ = proceed.evaluate_borderline_command(
+                    "git push origin main",
+                    payload={"conversationId": f"hc-cmd-{user_inp}", "lastUserInput": user_inp, "cwd": str(repo)},
+                    cfg=cfg,
+                    host_defaults_path=missing_defaults,
+                    decisions_override=dec_off,
+                    proceed_override=p_cfg,
+                )
+                self.assertFalse(ok_cmd, msg=user_inp)
+
+            # 12) SKILL.md and AGENTS.md content assertions
+            repo_root = Path(__file__).resolve().parents[1]
+            skill_text = (repo_root / "plugins/devkit-infra/skills/proceed/SKILL.md").read_text(encoding="utf-8")
+            self.assertNotIn("never bypassed, even via `/proceed`", skill_text)
+            self.assertIn("means explicit owner approval", skill_text)
+            self.assertNotIn("disable-slash-command: true", skill_text)
+            agents_text = (repo_root / "plugins/devkit-infra/rules/AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("explicit owner `/proceed`", agents_text)
+            self.assertIn("means explicit owner approval", agents_text)
+
 
 if __name__ == "__main__":
     unittest.main()
