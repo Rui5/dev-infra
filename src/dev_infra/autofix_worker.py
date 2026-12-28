@@ -478,7 +478,7 @@ def _invoke_phase(
                 raise ValueError(f"invalid_json in phase {phase}")
             return json.loads(raw[start : end + 1])
         except subprocess.TimeoutExpired as exc:
-            last_exc = TransientError(f"phase_{phase}_timeout: {exc}")
+            last_exc = TransientError(f"phase_{phase}_timeout: timed out after {timeout}s")
             if attempt + 1 >= attempts:
                 raise last_exc from exc
     assert last_exc is not None
@@ -999,11 +999,19 @@ def run_once(
 
             atomic_private_json(state_path, state, repo_root=cfg.repo_root)
             atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+            auto_handled_design = (
+                status["state"] == "design_posted" and bool(cfg.autofix.design_auto_promote)
+            )
             send_ops_notification(
                 f"autofix {status['state']} (issue #{issue_num})",
                 project=cfg.project,
                 source="autofix",
-                severity="action" if status["state"] in ("failed", "design_posted") else "info",
+                severity=(
+                    "action"
+                    if status["state"] == "failed"
+                    or (status["state"] == "design_posted" and not auto_handled_design)
+                    else "info"
+                ),
                 runner=runner,
             )
             return status

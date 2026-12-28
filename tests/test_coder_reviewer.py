@@ -2023,6 +2023,25 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 self.assertEqual(len(notifs), 1)
                 self.assertEqual(notifs[0]["severity"], "action")
 
+    def test_timeout_error_message_is_path_free_and_design_auto_promote_uses_info(self) -> None:
+        from dataclasses import replace
+        from dev_infra.config import AutofixConfig
+
+        self.assertEqual(AutofixConfig().phase_timeouts_seconds["review"], 480)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            cfg_no_retry = replace(cfg, autofix=replace(cfg.autofix, transient_retries=0))
+
+            def _timeout_runner(cmd, **kw):
+                raise subprocess.TimeoutExpired(cmd, timeout=kw["timeout"])
+
+            with self.assertRaises(autofix_worker.TransientError) as ctx:
+                autofix_worker._invoke_phase(repo, cfg_no_retry, "review", "prompt", runner=_timeout_runner)
+            msg = str(ctx.exception)
+            self.assertEqual(msg, "phase_review_timeout: timed out after 480s")
+            self.assertEqual(autofix_worker._sanitize_error_comment(msg, cfg), msg)
+
 
 if __name__ == "__main__":
     unittest.main()

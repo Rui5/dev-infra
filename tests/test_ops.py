@@ -159,6 +159,157 @@ class OpsAndInitTests(unittest.TestCase):
             p_scrub = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertNotIn(tok, p_scrub["message"])
 
+    def test_ops_notify_noise_filters_dedupe_and_preserves_urgent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sent_log = root / "sent.log"
+            relay = root / "relay.py"
+            relay.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"with open({str(sent_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(sys.stdin.read() + '\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(relay, 0o700)
+
+            cfg_file = root / "ops-notify.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "channel": "telegram",
+                        "format": "json",
+                        "command": str(relay),
+                        "external_min_severity": "action",
+                        "suppress_external_sources": ["proceed", "scout"],
+                        "dedupe_window_seconds": 1800,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_file, 0o600)
+            t0 = datetime(2026, 6, 1, 14, 0, tzinfo=timezone.utc)
+
+            # Info suppressed below min severity
+            r_info = ops_notify.send_ops_notification(
+                "Auto-merged PR #7 (Tier 2).",
+                project="svc",
+                source="dispatch",
+                severity="info",
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            self.assertFalse(r_info["external_sent"])
+            self.assertEqual(r_info["suppressed_reason"], "below_min_severity")
+
+            # Suppressed source blocked for action, always delivered for urgent
+            r_proc = ops_notify.send_ops_notification(
+                "Waiting on decision",
+                project="svc",
+                source="proceed",
+                severity="action",
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            self.assertFalse(r_proc["external_sent"])
+            self.assertEqual(r_proc["suppressed_reason"], "suppressed_source:proceed")
+
+            r_proc_urg = ops_notify.send_ops_notification(
+                "Critical failure",
+                project="svc",
+                source="proceed",
+                severity="urgent",
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            self.assertTrue(r_proc_urg["external_sent"])
+            self.assertIsNone(r_proc_urg["suppressed_reason"])
+
+            # Dedupe identical action alert within 1800s; allow different PR and after window
+            r_rev1 = ops_notify.send_ops_notification(
+                "PR #7 needs human",
+                project="svc",
+                source="reviewer",
+                severity="action",
+                repo="example-owner/svc",
+                target_kind="pr",
+                target_number=7,
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            self.assertTrue(r_rev1["external_sent"])
+            r_rev2 = ops_notify.send_ops_notification(
+                "PR #7 needs human",
+                project="svc",
+                source="reviewer",
+                severity="action",
+                repo="example-owner/svc",
+                target_kind="pr",
+                target_number=7,
+                config_path=cfg_file,
+                desktop=False,
+                now=datetime(2026, 6, 1, 14, 10, tzinfo=timezone.utc),
+            )
+            self.assertFalse(r_rev2["external_sent"])
+            self.assertEqual(r_rev2["suppressed_reason"], "deduped")
+            r_rev_other = ops_notify.send_ops_notification(
+                "PR #8 needs human",
+                project="svc",
+                source="reviewer",
+                severity="action",
+                repo="example-owner/svc",
+                target_kind="pr",
+                target_number=8,
+                config_path=cfg_file,
+                desktop=False,
+                now=datetime(2026, 6, 1, 14, 10, tzinfo=timezone.utc),
+            )
+            self.assertTrue(r_rev_other["external_sent"])
+            r_rev_after = ops_notify.send_ops_notification(
+                "PR #7 needs human",
+                project="svc",
+                source="reviewer",
+                severity="action",
+                repo="example-owner/svc",
+                target_kind="pr",
+                target_number=7,
+                config_path=cfg_file,
+                desktop=False,
+                now=datetime(2026, 6, 1, 14, 30, 1, tzinfo=timezone.utc),
+            )
+            self.assertTrue(r_rev_after["external_sent"])
+
+            # Urgent is never deduped
+            r_u1 = ops_notify.send_ops_notification(
+                "Service down",
+                project="svc",
+                source="watchdog",
+                severity="urgent",
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            r_u2 = ops_notify.send_ops_notification(
+                "Service down",
+                project="svc",
+                source="watchdog",
+                severity="urgent",
+                config_path=cfg_file,
+                desktop=False,
+                now=t0,
+            )
+            self.assertTrue(r_u1["external_sent"])
+            self.assertTrue(r_u2["external_sent"])
+
+            state_file = root / "ops-notify-state.json"
+            self.assertTrue(state_file.is_file())
+            self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+
     def test_watchdog_restarts_within_budget_and_alerts_when_exhausted(self) -> None:
         os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
         with tempfile.TemporaryDirectory() as tmp:
