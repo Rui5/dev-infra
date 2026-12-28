@@ -553,7 +553,14 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
 
-        def run_scenario(*, has_token: str, merge_rc: int, new_runs: list[dict]) -> tuple[int, list[str]]:
+        def run_scenario(
+            *,
+            has_token: str,
+            merge_rc: int,
+            new_runs: list[dict],
+            merge_state: str = "BEHIND",
+            check_conclusion: str = "success",
+        ) -> tuple[int, list[str]]:
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
                 bin_dir = base / "bin"
@@ -567,7 +574,7 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "import json, os, sys\n"
                     "args = sys.argv[1:]\n"
                     "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as f:\n"
-                    "    f.write(' '.join(args) + '\\n')\n"
+                    "    f.write(' '.join(a.replace('\\n', ' ') for a in args) + '\\n')\n"
                     "if args[:2] == ['pr', 'view']:\n"
                     "    if '--jq' in args:\n"
                     "        print('newsha999')\n"
@@ -582,7 +589,7 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "            'headRefName': 'feat/x',\n"
                     "            'headRepository': {'name': 'app'},\n"
                     "            'headRepositoryOwner': {'login': 'example-owner'},\n"
-                    "            'mergeStateStatus': 'BEHIND' if n == 0 else 'CLEAN',\n"
+                    "            'mergeStateStatus': os.environ['FAKE_MERGE_STATE'] if n == 0 else 'CLEAN',\n"
                     "            'files': [],\n"
                     "        }))\n"
                     "    sys.exit(0)\n"
@@ -591,14 +598,14 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "    if 'update-branch' in url:\n"
                     "        sys.exit(0)\n"
                     "    if 'oldsha111/check-runs' in url:\n"
-                    "        print(json.dumps({'check_runs': [{'id': 1, 'name': 'tier0-ci', 'status': 'completed', 'conclusion': 'success'}]}))\n"
+                    "        print(json.dumps({'check_runs': [{'id': 1, 'name': 'tier0-ci', 'status': 'completed', 'conclusion': os.environ['FAKE_CHECK_CONCLUSION']}]}))\n"
                     "        sys.exit(0)\n"
                     "    if 'newsha999/check-runs' in url:\n"
                     "        print(json.dumps({'check_runs': json.loads(os.environ['FAKE_NEW_RUNS'])}))\n"
                     "        sys.exit(0)\n"
                     "if args[:2] == ['pr', 'merge']:\n"
                     "    sys.exit(int(os.environ['FAKE_MERGE_RC']))\n"
-                    "if args[:2] == ['pr', 'comment']:\n"
+                    "if args[:2] in (['pr', 'comment'], ['pr', 'edit']):\n"
                     "    sys.exit(0)\n"
                     "sys.exit(0)\n",
                     encoding="utf-8",
@@ -613,6 +620,8 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "FAKE_GH_LOG": str(log_file),
                     "FAKE_STATE": str(state_file),
                     "FAKE_MERGE_RC": str(merge_rc),
+                    "FAKE_MERGE_STATE": merge_state,
+                    "FAKE_CHECK_CONCLUSION": check_conclusion,
                     "FAKE_NEW_RUNS": json.dumps(new_runs),
                     "EVENT_NAME": "issue_comment",
                     "COMMENT_BODY": "/ship",
@@ -634,15 +643,16 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self.assertTrue(any("pr merge 42" in c for c in calls_a))
         self.assertFalse(any("update-branch" in c for c in calls_a))
 
-        # (b) No automation token, direct merge fails (strict up-to-date), no check-runs spawn -> comment + exit 1 cleanly
+        # (b) No automation token, direct merge fails (strict up-to-date), no check-runs spawn -> defer gracefully (exit 0)
         rc_b, calls_b = run_scenario(has_token="false", merge_rc=1, new_runs=[])
-        self.assertNotEqual(rc_b, 0)
+        self.assertEqual(rc_b, 0)
         self.assertTrue(any("update-branch" in c for c in calls_b))
         comment_calls = [c for c in calls_b if c.startswith("pr comment 42")]
         self.assertEqual(len(comment_calls), 1)
         self.assertIn("GITHUB_TOKEN", comment_calls[0])
         self.assertIn("devkit dispatch", comment_calls[0])
         self.assertIn("automation_token", comment_calls[0])
+        self.assertIn("devkit-auto-merge-deferred: reason=behind_ci_suppressed", comment_calls[0])
 
         # (c) Automation token present -> update-branch directly, waits for new check-run, merges
         rc_c, calls_c = run_scenario(
@@ -656,6 +666,29 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
             next(i for i, c in enumerate(calls_c) if "update-branch" in c),
             next(i for i, c in enumerate(calls_c) if "pr merge 42" in c),
         )
+
+        # (d) DIRTY on issue_comment /ship -> clear auto:needs-human, defer comment, exit 0, no merge
+        rc_d, calls_d = run_scenario(has_token="false", merge_rc=0, new_runs=[], merge_state="DIRTY")
+        self.assertEqual(rc_d, 0)
+        self.assertFalse(any("pr merge 42" in c for c in calls_d))
+        self.assertTrue(any(c == "pr edit 42 --repo example-owner/app --remove-label auto:needs-human" for c in calls_d))
+        comments_d = [c for c in calls_d if c.startswith("pr comment 42")]
+        self.assertEqual(len(comments_d), 1)
+        self.assertIn("devkit-auto-merge-deferred: reason=dirty", comments_d[0])
+
+        # (e) Required check failure on issue_comment /ship -> defer comment, exit 0, no merge
+        rc_e, calls_e = run_scenario(
+            has_token="false",
+            merge_rc=0,
+            new_runs=[],
+            merge_state="UNSTABLE",
+            check_conclusion="failure",
+        )
+        self.assertEqual(rc_e, 0)
+        self.assertFalse(any("pr merge 42" in c for c in calls_e))
+        comments_e = [c for c in calls_e if c.startswith("pr comment 42")]
+        self.assertEqual(len(comments_e), 1)
+        self.assertIn("devkit-auto-merge-deferred: reason=check_failed", comments_e[0])
 
     def test_reusable_roadmap_sync_allows_bot_workflow_dispatch_only(self) -> None:
         wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-roadmap-sync.yml"

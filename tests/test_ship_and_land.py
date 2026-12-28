@@ -80,7 +80,7 @@ class ShipAndLandTests(unittest.TestCase):
                 calls: list[list[str]] = []
                 real_run = subprocess.run
 
-                def fake(cmd, cwd=None, check=False, capture_output=True, text=True):
+                def fake(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
                     cmd_list = [str(c) for c in cmd]
                     calls.append(cmd_list)
                     head = Path(cmd_list[0]).name
@@ -95,7 +95,7 @@ class ShipAndLandTests(unittest.TestCase):
                             return subprocess.CompletedProcess(cmd_list, 0, "", "")
                         if cmd_list[1:3] == ["pr", "comment"]:
                             return subprocess.CompletedProcess(cmd_list, 0, "", "")
-                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
 
                 return fake, calls
 
@@ -133,6 +133,87 @@ class ShipAndLandTests(unittest.TestCase):
             self.assertIn("review:changes-requested", edit_ex[0])
             self.assertNotIn("auto:needs-human", edit_ex[0])
             self.assertFalse(any(c[:3] == ["gh", "pr", "comment"] for c in calls_ex))
+
+    def test_ship_pr_runs_hermetic_verify_and_smoke_before_push(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, wt = self._setup_repo(Path(tmp))
+            # (a) Verify receives hermetic git env and blocks push when a commit omits user.name/email
+            cfg_obj = {
+                "project": "app",
+                "repo": "example-owner/app",
+                "verify": {
+                    "tier1": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import os, subprocess, tempfile\n"
+                            "assert os.environ.get('GIT_CONFIG_GLOBAL') == os.devnull\n"
+                            "assert os.environ.get('GIT_CONFIG_KEY_0') == 'user.useConfigOnly'\n"
+                            "assert os.environ.get('GIT_CONFIG_VALUE_0') == 'true'\n"
+                            "with tempfile.TemporaryDirectory() as d:\n"
+                            "    subprocess.run(['git', 'init', '-b', 'main'], cwd=d, check=True, capture_output=True)\n"
+                            "    open(d + '/a.txt', 'w').write('x')\n"
+                            "    subprocess.run(['git', 'add', 'a.txt'], cwd=d, check=True, capture_output=True)\n"
+                            "    subprocess.run(['git', 'commit', '-m', 'fail'], cwd=d, check=True)\n"
+                        ),
+                    ]
+                },
+            }
+            (wt / ".dev-infra.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+            _git(wt, "add", ".dev-infra.json")
+            _git(wt, "commit", "-m", "chore: hermetic verify config")
+
+            pushed: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if Path(cmd_list[0]).name == "git" and len(cmd_list) > 1 and cmd_list[1] == "push":
+                    pushed.append(cmd_list)
+                    return subprocess.CompletedProcess(cmd_list, 0, "", "")
+                if Path(cmd_list[0]).name == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return subprocess.CompletedProcess(cmd_list, 0, "[]", "")
+                    if cmd_list[1:3] == ["pr", "create"]:
+                        return subprocess.CompletedProcess(cmd_list, 0, "https://github.com/example-owner/app/pull/43\n", "")
+                    return subprocess.CompletedProcess(cmd_list, 0, "", "")
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with self.assertRaisesRegex(ValueError, "Verification failed before push"):
+                ship_pr(wt, for_review=True, no_fetch=True, gh_bin="gh", runner=fake_runner)
+            self.assertEqual(pushed, [])
+
+            # (b) Failing smoke blocks push
+            cfg_bad_smoke = {
+                "project": "app",
+                "repo": "example-owner/app",
+                "verify": {
+                    "tier1": [sys.executable, "-c", "print('ok')"],
+                    "smoke": [sys.executable, "-c", "import sys; sys.stderr.write('boom'); raise SystemExit(2)"],
+                },
+            }
+            (wt / ".dev-infra.json").write_text(json.dumps(cfg_bad_smoke), encoding="utf-8")
+            _git(wt, "add", ".dev-infra.json")
+            _git(wt, "commit", "-m", "chore: failing smoke config")
+            with self.assertRaisesRegex(ValueError, "Smoke verification failed before push"):
+                ship_pr(wt, for_review=True, no_fetch=True, gh_bin="gh", runner=fake_runner)
+            self.assertEqual(pushed, [])
+
+            # (c) Passing smoke runs before push and populates summary['smoke']
+            cfg_good_smoke = {
+                "project": "app",
+                "repo": "example-owner/app",
+                "verify": {
+                    "tier1": [sys.executable, "-c", "print('ok')"],
+                    "smoke": [sys.executable, "-c", "print('smoke ok')"],
+                },
+            }
+            (wt / ".dev-infra.json").write_text(json.dumps(cfg_good_smoke), encoding="utf-8")
+            _git(wt, "add", ".dev-infra.json")
+            _git(wt, "commit", "-m", "chore: passing smoke config")
+            res = ship_pr(wt, for_review=True, no_fetch=True, gh_bin="gh", runner=fake_runner)
+            self.assertEqual(res["smoke"], "smoke passed")
+            self.assertEqual(len(pushed), 1)
 
     def test_land_branch_fast_forward_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
