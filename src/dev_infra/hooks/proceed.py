@@ -29,7 +29,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from dev_infra import commit_safety, decisions, ops_notify, reviewer_worker, tier1_safety
 from dev_infra.commit_safety import scan_content
-from dev_infra.ship_pr import is_safe_for_review_ship_pr
+from dev_infra.ship_pr import is_allowed_for_review_handoff, is_safe_for_review_ship_pr
 from dev_infra.config import (
     DEFAULT_PROCEED_FAST_PANEL_MODELS,
     DEFAULT_PROCEED_PANEL_MODELS,
@@ -71,7 +71,9 @@ _OWNER_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "review_packet_gate",
         re.compile(
             r"\b(?:5-line\s+)?review\s+packet\b|\bwaiting\s+for\s+owner\s+approval\b"
-            r"|\bawaiting\s+your\s+approval\b|\bexplicit\s+owner\s+approval\b",
+            r"|\bawaiting\s+your\s+approval\b|\bexplicit\s+owner\s+approval\b"
+            r"|\bsay\s+[\"'`]?approve[\"'`]?(?:\s*/\s*[\"'`]?ship\s+it[\"'`]?)?\b"
+            r"|\bapprove[\"'`]?\s*/\s*[\"'`]?ship\s+it\b",
             re.IGNORECASE,
         ),
     ),
@@ -625,6 +627,76 @@ def _is_scoped_worktree_branch_rename(rest: list[str], cfg: Optional[ProjectConf
 _REVIEW_PACKET_ALLOWED_BOUNDARIES = frozenset(
     {"review_packet_gate", "ship_or_land", "merge_main", "git_push"}
 )
+_REVIEW_PACKET_SCAN_CHARS = 6000
+
+
+def _has_only_allowed_rp_boundaries(text: str) -> bool:
+    """Return True when text contains zero non-PR hard owner boundaries."""
+    matched = {name for name, pattern in _OWNER_BOUNDARY_PATTERNS if pattern.search(text or "")}
+    return matched.issubset(_REVIEW_PACKET_ALLOWED_BOUNDARIES)
+
+
+def _resolve_review_packet_worktree(
+    cwd: Optional[Path],
+    last_assistant: str,
+    cfg: ProjectConfig,
+) -> tuple[Optional[Path], bool]:
+    """Return (worktree_path, resolved_from_text) for a linked worktree belonging to cfg.repo_root."""
+    if cwd is not None:
+        repo_root = find_repo_root(cwd)
+        if repo_root is not None and (repo_root / ".git").is_file():
+            return repo_root, False
+
+    if not last_assistant:
+        return None, False
+
+    snippet = last_assistant[-_REVIEW_PACKET_SCAN_CHARS:]
+    try:
+        wt_root = cfg.paths.worktree_root.expanduser().resolve()
+        primary_root = cfg.repo_root.resolve()
+        home = Path.home().resolve()
+    except (OSError, ValueError):
+        return None, False
+
+    prefixes: list[str] = [str(wt_root).rstrip("/")]
+    raw_expanded = str(cfg.paths.worktree_root.expanduser()).rstrip("/")
+    if raw_expanded not in prefixes:
+        prefixes.append(raw_expanded)
+    for base in (wt_root, cfg.paths.worktree_root.expanduser()):
+        try:
+            rel_home = base.relative_to(home)
+            tilde_form = f"~/{rel_home}".rstrip("/")
+            if tilde_form not in prefixes:
+                prefixes.append(tilde_form)
+        except ValueError:
+            pass
+    rel_parent = f"../{wt_root.name}".rstrip("/")
+    if rel_parent not in prefixes:
+        prefixes.append(rel_parent)
+
+    found: set[Path] = set()
+    for pfx in prefixes:
+        pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(pfx)}/([A-Za-z0-9._-]+)")
+        for match in pat.finditer(snippet):
+            slug = match.group(1)
+            if slug in (".", ".."):
+                continue
+            cand = wt_root / slug
+            try:
+                resolved = cand.resolve()
+                if resolved == wt_root or not resolved.is_relative_to(wt_root):
+                    continue
+                if not resolved.is_dir() or not (resolved / ".git").is_file():
+                    continue
+                if resolve_primary_checkout(resolved).resolve() != primary_root:
+                    continue
+                found.add(resolved)
+            except (OSError, ValueError):
+                continue
+
+    if len(found) == 1:
+        return next(iter(found)), True
+    return None, False
 
 
 def has_only_review_packet_boundary(text: str) -> bool:
@@ -765,11 +837,11 @@ def is_hard_blocked_command(
                 return True, "Mutating devkit flag requires explicit owner approval"
             if devkit_args and devkit_args[0] in _MUTATING_DEVKIT_SUBS:
                 is_ro = "--dry-run" in devkit_args or (len(devkit_args) >= 2 and devkit_args[1] == "status")
-                is_for_review = (
-                    in_worktree
-                    and cfg is not None
-                    and cfg.guards.allow_for_review_handoff
-                    and is_safe_for_review_ship_pr(devkit_args)
+                is_for_review = is_allowed_for_review_handoff(
+                    devkit_args,
+                    cfg=cfg,
+                    in_worktree=in_worktree,
+                    cwd=cwd,
                 )
                 if not is_ro and not is_for_review:
                     return True, f"Mutating devkit {devkit_args[0]} requires explicit owner approval"
@@ -2241,9 +2313,12 @@ def evaluate_review_packet_auto_ship(
     """Verify all deterministic Tier 2/3 safety gates before auto-continuing a Review Packet."""
     if not (ae_cfg.auto_ship_review_packets and cfg is not None and cfg.repo and cwd is not None):
         return None
-    repo_root = find_repo_root(cwd)
-    if repo_root is None or not (repo_root / ".git").is_file():
+    repo_root, from_text = _resolve_review_packet_worktree(cwd, last_assistant, cfg)
+    if repo_root is None:
         return None
+    wt_flag = f" --worktree {repo_root}" if from_text else ""
+    for_review_cmd = f"~/Projects/dev-infra/bin/devkit ship-pr --for-review{wt_flag}"
+    cleanup_cmd = f"~/Projects/dev-infra/bin/devkit ship-pr{wt_flag} --cleanup-worktree"
 
     br_proc = runner(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -2398,10 +2473,12 @@ def evaluate_review_packet_auto_ship(
                 "changed_files": changed_files,
                 "non_test_loc": non_test_loc,
                 "branch": branch,
+                "worktree": str(repo_root),
+                "command": for_review_cmd,
                 "reason": (
                     f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC, 0 hazards] "
                     f"Review Packet cleared deterministic Tier {tier} safety gates (`allow_for_review_handoff=true`). "
-                    "Hand off the verified branch via `~/Projects/dev-infra/bin/devkit ship-pr --for-review` "
+                    f"Hand off the verified branch via `{for_review_cmd}` "
                     "(opens/reuses Draft PR labeled `review:needed` with no `/ship`; CI + `devkit reviewer` will verify and auto-merge) "
                     "and report the PR URL."
                 ),
@@ -2413,10 +2490,12 @@ def evaluate_review_packet_auto_ship(
             "changed_files": changed_files,
             "non_test_loc": non_test_loc,
             "branch": branch,
+            "worktree": str(repo_root),
+            "command": for_review_cmd,
             "reason": (
                 f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC] "
                 "Review Packet is commit-safety clean in a linked worktree (`allow_for_review_handoff=true`). "
-                "Hand off the verified branch via `~/Projects/dev-infra/bin/devkit ship-pr --for-review` "
+                f"Hand off the verified branch via `{for_review_cmd}` "
                 "(opens/reuses Draft PR labeled `review:needed` with no `/ship` so CI + `devkit reviewer` + `tier1_safety` evaluate it) "
                 "and report the PR URL."
             ),
@@ -2432,10 +2511,12 @@ def evaluate_review_packet_auto_ship(
         "changed_files": changed_files,
         "non_test_loc": non_test_loc,
         "branch": branch,
+        "worktree": str(repo_root),
+        "command": cleanup_cmd,
         "reason": (
             f"[devkit-proceed | auto-ship | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC, 0 hazards] "
             f"Review Packet cleared deterministic Tier {tier} safety gates. "
-            "Open the PR via `~/Projects/dev-infra/bin/devkit ship-pr --cleanup-worktree` "
+            f"Open the PR via `{cleanup_cmd}` "
             "(without posting owner `/ship`; let CI + `devkit reviewer` verify and auto-merge) and report the PR URL."
         ),
     }
@@ -2588,7 +2669,7 @@ def evaluate_stop_hook(
     state_path = _state_file_path(payload)
     t_key = _turn_key(payload)
     used_count = _read_turn_count(state_path, t_key)
-    is_rp = has_only_review_packet_boundary(last_assistant[-1200:])
+    is_rp = has_only_review_packet_boundary(last_assistant[-_REVIEW_PACKET_SCAN_CHARS:])
     if exec_num >= ae_cfg.max_continuations_per_turn or used_count >= ae_cfg.max_continuations_per_turn:
         if is_rp or looks_like_question(last_assistant):
             _maybe_notify_escalation(
@@ -2808,12 +2889,58 @@ def evaluate_on_demand(
         host_defaults_path=host_defaults_path,
     )
     tx = extract_transcript_context(transcript_path, max_chars=ae_cfg.max_transcript_chars)
-    eff_question = str(question or "").strip() or tx["last_assistant_text"].strip()
+    last_assistant = tx["last_assistant_text"].strip()
+    eff_question = str(question or "").strip() or last_assistant
     opt_list = [str(o).strip() for o in (options or ()) if str(o).strip()]
     if not eff_question and not opt_list:
         return {"ok": False, "verdict": "needs_human", "stage": "stage0", "reason": "empty_question"}
 
-    boundary_hit = has_hard_owner_boundary_text(f"{eff_question}\n{json.dumps(opt_list)}")
+    combined_prompt_text = f"{eff_question}\n{json.dumps(opt_list)}"
+    if (
+        has_explicit_pause_request(hint) is None
+        and _has_only_allowed_rp_boundaries(combined_prompt_text)
+    ):
+        rp_candidates: list[str] = []
+        if has_only_review_packet_boundary(eff_question[-_REVIEW_PACKET_SCAN_CHARS:]):
+            rp_candidates.append(eff_question[-_REVIEW_PACKET_SCAN_CHARS:])
+        la_tail = last_assistant[-_REVIEW_PACKET_SCAN_CHARS:]
+        if la_tail and la_tail not in rp_candidates and has_only_review_packet_boundary(la_tail):
+            rp_candidates.append(la_tail)
+        for rp_candidate in rp_candidates:
+            auto_ship = evaluate_review_packet_auto_ship(
+                {},
+                rp_candidate,
+                cwd=cwd,
+                cfg=cfg,
+                ae_cfg=ae_cfg,
+                dec_cfg=dec_cfg,
+                api_key=api_key,
+                config_path=config_path,
+                transport=transport,
+                runner=runner,
+            )
+            if auto_ship is not None:
+                if auto_ship.get("status") == "already_pushed":
+                    return {
+                        "ok": True,
+                        "verdict": "needs_human",
+                        "stage": "stage0",
+                        "reason": "review_packet_already_pushed",
+                    }
+                return {
+                    "ok": True,
+                    "verdict": "auto_proceed",
+                    "stage": "review_packet_handoff",
+                    "mode": auto_ship["mode"],
+                    "tier": auto_ship["tier"],
+                    "branch": auto_ship["branch"],
+                    "worktree": auto_ship.get("worktree"),
+                    "summary": f"review_packet:{auto_ship['mode']}:tier{auto_ship['tier']}",
+                    "answer_text": auto_ship["command"],
+                    "reason": auto_ship["reason"],
+                }
+
+    boundary_hit = has_hard_owner_boundary_text(combined_prompt_text)
     if boundary_hit is not None:
         return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": f"owner_boundary:{boundary_hit}"}
 
@@ -3105,7 +3232,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cfg,
                 cwd=cwd,
             )
-            boundary = has_hard_owner_boundary_text(f"{eff_q}\n{json.dumps(opts or [])}")
+            prompt_text = f"{eff_q}\n{json.dumps(opts or [])}"
+            boundary = has_hard_owner_boundary_text(prompt_text)
+            la_tail = tx["last_assistant_text"][-_REVIEW_PACKET_SCAN_CHARS:]
+            rp_eligible = (
+                has_explicit_pause_request(args.hint) is None
+                and _has_only_allowed_rp_boundaries(prompt_text)
+                and (
+                    has_only_review_packet_boundary(eff_q[-_REVIEW_PACKET_SCAN_CHARS:])
+                    or has_only_review_packet_boundary(la_tail)
+                )
+            )
             blocked_rules = _scan_content_rules(combined, cfg)
             print(
                 json.dumps(
@@ -3113,6 +3250,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "dry_run": True,
                         "ok": True,
                         "owner_boundary": boundary,
+                        "review_packet_handoff_eligible": rp_eligible,
                         "commit_safety_ok": not blocked_rules,
                         "commit_safety_rules": list(blocked_rules),
                         "options_count": len(opts or []),
@@ -3120,7 +3258,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     indent=2,
                 )
             )
-            return 0 if (boundary is None and not blocked_rules) else 1
+            return 0 if ((boundary is None or rp_eligible) and not blocked_rules) else 1
         res = evaluate_on_demand(
             question=args.question,
             options=opts,
