@@ -330,6 +330,7 @@ def run_once(
                 if (
                     autofix_worker.REVIEW_NEEDED in labels
                     and autofix_worker.AUTO_NEEDS_HUMAN not in labels
+                    and pr.get("mergeStateStatus") != "DIRTY"
                     and _is_authorized_pr(pr, cfg)
                     and reviewed_map.get(str(pr_num)) != sha
                 ):
@@ -419,7 +420,7 @@ def run_once(
                         "failed",
                         "needs_human",
                     ):
-                        if not (heal_out and heal_out.get("incident_filed")):
+                        if not (heal_out and (heal_out.get("incident_filed") or heal_out.get("retrying"))):
                             inc = incidents.file_incident_issue(
                                 cfg,
                                 source="ci_heal",

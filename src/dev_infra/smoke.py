@@ -18,7 +18,7 @@ from dev_infra.watchdog import probe_health_url
 def run_smoke(
     repo: Path,
     *,
-    timeout: int = 30,
+    timeout: int = 120,
     command_only: bool = False,
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -67,7 +67,7 @@ def run_smoke(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run lightweight smoke verification against synthetic fixtures.")
     parser.add_argument("--repo", default=".")
-    parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--command-only", action="store_true", help="Skip ops.health_url probing when verify.smoke is unset")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)

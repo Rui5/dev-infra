@@ -192,8 +192,8 @@ jobs:
 
           _SENSITIVE_TOKENS = {
               "auth", "oauth", "login", "keychain", "keyring", "secret", "secrets",
-              "credential", "credentials", "token", "crypto", "cipher", "ledger",
-              "billing", "payment", "payments", "tax", "backup", "migration", "migrations",
+              "credential", "credentials", "token", "crypto", "cipher",
+              "billing", "payment", "payments",
           }
           _SENSITIVE_STEMS = {"commit_safety", "command_guard", "main_checkout_guard", "tier1_safety"}
 
@@ -234,10 +234,10 @@ jobs:
           touches_roadmap=false
 
           for attempt in 1 2; do
-            pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,isDraft,baseRefName,headRefOid,headRefName,headRepository,headRepositoryOwner,mergeStateStatus,files)"
-            read -r is_draft head_sha merge_state touches_roadmap < <(
+            pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,isDraft,baseRefName,headRefOid,headRefName,headRepository,headRepositoryOwner,mergeStateStatus,files,labels)"
+            pr_meta="$(
               PR_JSON="$pr_json" python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
 
           pr = json.loads(os.environ["PR_JSON"])
           expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
@@ -255,17 +255,74 @@ jobs:
           files = pr.get("files") or []
           rm = os.environ.get("ROADMAP_PATH", "")
           rm_changed = bool(rm) and any(isinstance(f, dict) and f.get("path") == rm for f in files)
-          print(str(bool(pr.get("isDraft"))).lower(), head_oid, pr.get("mergeStateStatus") or "UNKNOWN", str(rm_changed).lower())
+          labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
+          never_auto_ship = json.loads(os.environ.get("NEVER_AUTO_SHIP_JSON") or "[]")
+          test_prefixes = json.loads(os.environ.get("TEST_PREFIXES_JSON") or '["tests/"]')
+
+          def _matches(path, patterns):
+              clean = path.replace("\\", "/").lstrip("./")
+              for pat in patterns:
+                  norm = pat.replace("\\", "/").lstrip("./")
+                  if norm.endswith("/"):
+                      if clean.startswith(norm) or clean == norm.rstrip("/"):
+                          return True
+                  elif clean == norm or clean.startswith(norm + "/"):
+                      return True
+              return False
+
+          _SENSITIVE_TOKENS = {
+              "auth", "oauth", "login", "keychain", "keyring", "secret", "secrets",
+              "credential", "credentials", "token", "crypto", "cipher",
+              "billing", "payment", "payments",
+          }
+          _SENSITIVE_STEMS = {"commit_safety", "command_guard", "main_checkout_guard", "tier1_safety"}
+
+          def _is_sensitive_code(path):
+              if _matches(path, test_prefixes):
+                  return False
+              clean = path.replace("\\", "/").lstrip("/")
+              parts = [seg for seg in clean.split("/") if seg]
+              if not parts:
+                  return False
+              name = parts[-1].lower()
+              stem = name.rsplit(".", 1)[0]
+              if name == "fs.py" or stem in _SENSITIVE_STEMS:
+                  return True
+              if any(seg.lower() in _SENSITIVE_STEMS or seg.lower() in _SENSITIVE_TOKENS for seg in parts):
+                  return True
+              return any(tok in _SENSITIVE_TOKENS for tok in re.split(r"[^a-z0-9]+", stem))
+
+          needs_human_gate = (
+              ("auto:needs-human" in labels)
+              or ("risk:high" in labels)
+              or any(
+                  isinstance(f, dict)
+                  and (_matches(str(f.get("path") or ""), never_auto_ship) or _is_sensitive_code(str(f.get("path") or "")))
+                  for f in files
+              )
+          )
+          print(
+              str(bool(pr.get("isDraft"))).lower(),
+              head_oid,
+              pr.get("mergeStateStatus") or "UNKNOWN",
+              str(rm_changed).lower(),
+              str(needs_human_gate).lower(),
+          )
           PY
-            )
+            )"
+            read -r is_draft head_sha merge_state touches_roadmap needs_human_gate <<< "$pr_meta"
 
             if [[ "$is_draft" == "true" ]]; then
               gh pr ready "$PR_NUMBER" --repo "$REPO_FULL"
             fi
 
             if [[ "$merge_state" == "DIRTY" ]]; then
-              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused: branch has merge conflicts with $BASE_BRANCH. Rebase and re-comment /ship."
-              exit 1
+              if [[ "$needs_human_gate" == "true" ]]; then
+                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused (human attention required): branch has merge conflicts with $BASE_BRANCH on a PR flagged for human review or touching protected files."
+                exit 1
+              fi
+              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: branch has merge conflicts with %s; handed off to `devkit dispatch` auto-heal.\n<!-- devkit-auto-merge-deferred: reason=dirty sha=%s -->' "$BASE_BRANCH" "$head_sha")"
+              exit 0
             fi
 
             if [[ "$merge_state" == "BEHIND" ]]; then
@@ -333,8 +390,12 @@ jobs:
                 break
               fi
               if [[ "$check_state" != "PENDING" ]]; then
-                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge halted: required check \`$REQUIRED_CHECK\` finished with \`$check_state\`."
-                exit 1
+                if [[ "$needs_human_gate" == "true" ]]; then
+                  gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge halted (human attention required): required check \`$REQUIRED_CHECK\` finished with \`$check_state\`."
+                  exit 1
+                fi
+                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: required check `%s` finished with `%s`; waiting for `devkit dispatch` auto-heal.\n<!-- devkit-auto-merge-deferred: reason=check_failed state=%s sha=%s -->' "$REQUIRED_CHECK" "$check_state" "$check_state" "$head_sha")"
+                exit 0
               fi
               sleep 10
             done

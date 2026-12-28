@@ -71,7 +71,7 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | --- | --- |
 | `devkit init` | Scaffold `.dev-infra.json`, Python-first templates (`mcp-daemon`, `telegram-bot`, `python-cli`, `base`), caller workflows, and `--bootstrap` (`--from-prd`) |
 | `devkit commit-safety` | Scan `--staged`, `--tracked`, `--worktree`, `--paths`, or `--range` for secrets/emails/binaries/paths (dynamic `paths.data_root` protection; `--install-hook` for pre-commit) |
-| `devkit ship-pr` | Verify, auto-rebase, push, open/reuse PR, post `/ship`, and clean up linked worktree |
+| `devkit ship-pr` | Verify, auto-rebase, push, open/reuse PR, hand off Draft PR via `--for-review` (`review:needed`, no `/ship`), or post `/ship` and clean up linked worktree |
 | `devkit land-branch` | Local fast-forward merge with range commit-safety, verification, rollback, and optional `--push` |
 | `devkit roadmap-sync` | Two-way split-ownership sync between `docs/ROADMAP.md` and GitHub Issues (`roadmap-to-issues`, `issues-to-roadmap`, `create-issues`, `check`) |
 | `devkit autofix` | Legacy bounded TDD auto-fix & mini-design worker (`status`, `run`, `reset`, `install`) |
@@ -88,7 +88,7 @@ All `autofix`, `deploy-watcher`, and `watchdog` alerts across all projects flow 
 | `devkit watchdog` | Bounded local HTTP health watchdog with restart budget, cooldown, and optional auto-incident filing |
 | `devkit fleet` | Host-level project registry (`~/.config/dev-infra/projects.json`), shared defaults (`defaults show\|init`), discovery (`discover`), drift/PR fan-out (`sync [--apply] [--sync-labels] [--open-pr]`), and status dashboard (`status`, `register`, `unregister`) |
 | `devkit live-checkout` | Provision independent `<project>-live` clone and migrate LaunchAgent plists (`status`, `init`, `migrate`) |
-| `devkit proceed` | Global Hybrid 3-Stage `proceed` evaluator & `/proceed` slash command for `agy` conversations (`status`, `on`, `off`, `eval`; hooks stay always-on globally, disable with `DEVKIT_PROCEED=0`) |
+| `devkit proceed` | Global Hybrid 3-Stage `proceed` evaluator & `/proceed` slash command for `agy` conversations (`status`, `on`, `off`, `eval`, `prefs`, `remember`, `setup-key`; explicit owner `/proceed` counts as owner approval while background hooks keep hard owner boundaries fail-closed; disable with `DEVKIT_PROCEED=0`) |
 | `devkit hook` | Antigravity lifecycle hooks (`main-checkout-guard`, `command-guard`, `roadmap-sync`, `proceed-question`, `proceed-stop`, `proceed-status`) |
 
 ## Verify

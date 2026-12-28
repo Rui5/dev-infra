@@ -10,6 +10,7 @@ import sys
 from typing import Any, Callable, Optional
 
 from dev_infra.config import CONFIG_FILENAME, ProjectConfig, find_repo_root, load_project_config, resolve_primary_checkout
+from dev_infra.ship_pr import is_allowed_for_review_handoff
 
 _ALWAYS_BLOCKED_METACHARS = frozenset("|<>(){}`$\n")
 _SHELL_METACHARS = frozenset(";&|<>(){}`$\n")
@@ -247,8 +248,15 @@ def _validate_single_command(
                 return True, f"Read-only devkit fleet {tokens[2]}"
             if len(tokens) >= 4 and tokens[2] == "defaults" and tokens[3] == "show":
                 return True, "Read-only devkit fleet defaults show"
-        if len(tokens) >= 3 and tokens[1] == "proceed" and tokens[2] in ("status", "on", "off", "eval"):
+        if len(tokens) >= 3 and tokens[1] == "proceed" and tokens[2] in ("status", "on", "off", "eval", "prefs", "remember"):
             return True, f"Safe devkit proceed {tokens[2]}"
+        if is_allowed_for_review_handoff(
+            tokens[1:],
+            cfg=cfg,
+            in_worktree=allow_wt,
+            cwd=cwd,
+        ):
+            return True, "Allowed worktree devkit ship-pr --for-review handoff"
         if len(tokens) >= 3 and tokens[1] in (
             "ship-pr",
             "land-branch",

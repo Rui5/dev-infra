@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import autofix_worker, dispatcher, reviewer_worker
+from dev_infra import auto_heal, autofix_worker, dispatcher, reviewer_worker
 from dev_infra.config import load_project_config
 from dev_infra.fs import atomic_private_json, read_private
 
@@ -915,6 +915,25 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                     patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
                     patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
                 ):
+                    r1 = autofix_worker.run_pr_revision(repo, runner=fake_runner)
+
+                self.assertEqual(r1["state"], "deferred_retry")
+                self.assertEqual(r1["attempt"], 1)
+                self.assertEqual(r1["max_attempts"], 2)
+                self.assertEqual(pr_edits, [])
+                self.assertEqual(comments, [])
+                self.assertEqual(notifs, [])
+                if mode == "exception":
+                    self.assertNotIn(secret, r1["error"])
+                    self.assertIn("omitted by commit-safety", r1["error"])
+                cfg = load_project_config(repo)
+                st1 = autofix_worker._read_state(autofix_worker.state_paths(cfg)[1])
+                self.assertEqual(st1["consecutive_failures"], attempt_idx - 1)
+
+                with (
+                    patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                    patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+                ):
                     res = autofix_worker.run_pr_revision(repo, runner=fake_runner)
 
                 self.assertEqual(res["state"], "failed")
@@ -928,9 +947,290 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 else:
                     self.assertIn("revision_no_changes", res["error"])
                     self.assertTrue(res["paused"])
-                cfg = load_project_config(repo)
                 st = autofix_worker._read_state(autofix_worker.state_paths(cfg)[1])
                 self.assertEqual(st["consecutive_failures"], attempt_idx)
+
+            # SafetyViolation in run_pr_revision escalates immediately on attempt 1
+            sv_edits: list[list[str]] = []
+            sv_notifs: list[dict] = []
+
+            def sv_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 34,
+                                        "title": "fix(#34)",
+                                        "headRefName": "autofix/issue-33",
+                                        "headRefOid": "abc34",
+                                        "labels": [{"name": "review:changes-requested"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps({"comments": []}), cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        sv_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker._invoke_phase", side_effect=autofix_worker.SafetyViolation("guardrail_hit")),
+                patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: sv_notifs.append({"msg": a[0], **kw})),
+            ):
+                sv_res = autofix_worker.run_pr_revision(repo, runner=sv_runner)
+            self.assertEqual(sv_res["state"], "failed")
+            self.assertTrue(any("auto:needs-human" in c for c in sv_edits))
+            self.assertEqual(len(sv_notifs), 1)
+
+    def test_run_once_retries_non_safety_failure_before_notifying(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            real_run = subprocess.run
+            issue_edits: list[list[str]] = []
+            notifs: list[dict] = []
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok("[]", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 91,
+                                        "title": "Flaky red phase",
+                                        "body": "repro",
+                                        "author": {"login": "owner1"},
+                                        "labels": [{"name": "auto:ready"}],
+                                        "state": "OPEN",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "edit"]:
+                        issue_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                if head == "agy":
+                    return _ok("{not valid json", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                r1 = autofix_worker.run_once(repo, runner=fake_runner)
+            self.assertEqual(r1["state"], "deferred_retry")
+            self.assertEqual(r1["attempt"], 1)
+            self.assertEqual(r1["max_attempts"], 2)
+            self.assertEqual(notifs, [])
+            self.assertFalse(any("auto:needs-human" in c for c in issue_edits))
+            self.assertTrue(any("--remove-label" in c and "auto:in-progress" in c for c in issue_edits))
+
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                r2 = autofix_worker.run_once(repo, runner=fake_runner)
+            self.assertEqual(r2["state"], "failed")
+            self.assertTrue(any("auto:needs-human" in c for c in issue_edits))
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0]["severity"], "action")
+
+            # SafetyViolation escalates immediately on attempt 1
+            sv_edits: list[list[str]] = []
+            sv_notifs: list[dict] = []
+
+            def sv_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                head = Path(cmd_list[0]).name
+                if head == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok("[]", cmd_list)
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 92,
+                                        "title": "Unsafe red",
+                                        "body": "repro",
+                                        "author": {"login": "owner1"},
+                                        "labels": [{"name": "auto:ready"}],
+                                        "state": "OPEN",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "edit"]:
+                        sv_edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker._invoke_phase", side_effect=autofix_worker.SafetyViolation("unsafe_red")),
+                patch("dev_infra.autofix_worker.send_ops_notification", side_effect=lambda *a, **kw: sv_notifs.append({"msg": a[0], **kw})),
+            ):
+                r_sv = autofix_worker.run_once(repo, runner=sv_runner)
+            self.assertEqual(r_sv["state"], "failed")
+            self.assertTrue(any("auto:needs-human" in c for c in sv_edits))
+            self.assertEqual(len(sv_notifs), 1)
+            self.assertEqual(sv_notifs[0]["severity"], "action")
+
+    def test_main_ci_self_heal_retries_before_incident_and_dispatcher_skips_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg_data = json.loads((repo / ".dev-infra.json").read_text(encoding="utf-8"))
+            cfg_data["autofix"]["auto_heal_main_ci"] = True
+            cfg_data["autofix"]["max_ci_heal_attempts"] = 2
+            (repo / ".dev-infra.json").write_text(json.dumps(cfg_data), encoding="utf-8")
+            (repo / "src/dev_infra").mkdir(parents=True)
+            (repo / "src/dev_infra/tier1_safety.py").write_text("SAFE = True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: setup main ci retry fixture")
+            _git(repo, "push", "origin", "main")
+            cur_main = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            real_run = subprocess.run
+            incidents_created: list[list[str]] = []
+            notifs: list[dict] = []
+
+            def make_runner(agy_effect):
+                def _run(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["issue", "list"]:
+                            return _ok("[]", cmd_list)
+                        if cmd_list[1:3] == ["issue", "create"]:
+                            incidents_created.append(cmd_list)
+                            return _ok("https://github.com/example-owner/app/issues/201\n", cmd_list)
+                        return _ok("", cmd_list)
+                    if head == "agy":
+                        agy_effect(Path(cwd))
+                        return _ok(json.dumps({"status": "ok", "summary": "attempt"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                return _run
+
+            # Attempt 1 non-SafetyViolation -> deferred_retry, no incident, no Telegram alert
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.incidents.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                r1 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="601",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: transient",
+                    runner=make_runner(lambda _cwd: None),
+                )
+            self.assertEqual(r1["state"], "deferred_retry")
+            self.assertFalse(r1["incident_filed"])
+            self.assertTrue(r1["retrying"])
+            self.assertEqual(incidents_created, [])
+            self.assertEqual(notifs, [])
+
+            # Dispatcher skips fallback incident filing while retrying=True
+            fallback_called: list[bool] = []
+
+            def disp_runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["run", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "databaseId": 601,
+                                    "workflowName": "CI",
+                                    "event": "push",
+                                    "headSha": cur_main,
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "headBranch": "main",
+                                    "url": "https://github.com/example-owner/app/actions/runs/601",
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                if cmd_list[1:3] == ["run", "view"]:
+                    return _ok("FAIL: transient\n", cmd_list)
+                if cmd_list[:2] == ["git", "rev-parse"]:
+                    return _ok(cur_main + "\n", cmd_list)
+                return _ok("", cmd_list)
+
+            with (
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.dispatcher.incidents.file_incident_issue", side_effect=lambda *a, **kw: fallback_called.append(True)),
+            ):
+                disp_res = dispatcher.run_once(
+                    repo,
+                    runner=disp_runner,
+                    main_heal_fn=lambda *a, **kw: {"state": "deferred_retry", "incident_filed": False, "retrying": True},
+                )
+            self.assertEqual(disp_res["dispatched"], "main_ci_heal")
+            self.assertEqual(fallback_called, [])
+
+            # Attempt 2 non-SafetyViolation -> heal_failed + incident filed
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.incidents.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                r2 = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="602",
+                    workflow_name="CI",
+                    failing_sha=cur_main,
+                    ci_summary="FAIL: still broken",
+                    runner=make_runner(lambda _cwd: None),
+                )
+            self.assertEqual(r2["state"], "heal_failed")
+            self.assertTrue(r2["incident_filed"])
+            self.assertEqual(len(incidents_created), 1)
+            self.assertEqual(len(notifs), 1)
+
+            # Fresh failing_sha hitting SafetyViolation escalates immediately on attempt 1
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.incidents.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                r_sv = autofix_worker.run_main_ci_self_heal(
+                    repo,
+                    run_id="603",
+                    workflow_name="CI",
+                    failing_sha="deadbeef" * 5,
+                    ci_summary="FAIL: guarded",
+                    runner=make_runner(
+                        lambda cwd: (cwd / "src/dev_infra/tier1_safety.py").write_text("SAFE = False\n", encoding="utf-8")
+                    ),
+                )
+            self.assertEqual(r_sv["state"], "heal_failed")
+            self.assertTrue(r_sv["incident_filed"])
+            self.assertEqual(len(incidents_created), 2)
+            self.assertEqual(len(notifs), 2)
 
     def test_reviewer_worker_exception_escalates_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -986,6 +1286,12 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
                 patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
             ):
+                first = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(first["state"], "deferred_retry")
+                self.assertNotIn(secret, first.get("error", ""))
+                self.assertEqual(comments, [])
+                self.assertEqual(pr_edits, [])
+                self.assertEqual(notifs, [])
                 res = reviewer_worker.run_once(repo, runner=fake_runner)
 
             self.assertEqual(res["state"], "failed")
@@ -1958,6 +2264,298 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 reviewed_after_pass = dict(json.loads(read_private(reviewer_state_path)).get("reviewed_shas") or {})
                 self.assertEqual(reviewed_after_pass.get("13"), head_sha)
                 self.assertEqual(reviewed_after_pass.get("99"), "other-sha")
+
+    def test_build_agy_command_adds_worktree_and_primary_git_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            wt = base / "app-work/review-pr-42"
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
+            cfg = load_project_config(repo)
+
+            def _extract_add_dirs(cmd: list[str]) -> list[str]:
+                return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir" and i + 1 < len(cmd)]
+
+            cmd = autofix_worker.build_agy_command(cfg, "review", "prompt", work_dir=wt)
+            add_dirs = _extract_add_dirs(cmd)
+            self.assertIn(str(wt.resolve()), add_dirs)
+            self.assertIn(str((repo / ".git").resolve()), add_dirs)
+            self.assertNotIn(str(repo.resolve()), add_dirs)
+            self.assertIn("--sandbox", cmd)
+            self.assertNotIn("accept-edits", cmd)
+            settings = json.loads(cmd[cmd.index("--settings") + 1])
+            self.assertFalse(settings["allowNonWorkspaceAccess"])
+
+            seen_cmds: list[list[str]] = []
+
+            def _fake_runner(argv, **kw):
+                seen_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, '{"findings": [], "summary": "ok"}', "")
+
+            out = autofix_worker._invoke_phase(wt, cfg, "review", "prompt", runner=_fake_runner)
+            self.assertEqual(out["summary"], "ok")
+            invoked_dirs = _extract_add_dirs(seen_cmds[0])
+            self.assertIn(str(wt.resolve()), invoked_dirs)
+            self.assertIn(str((repo / ".git").resolve()), invoked_dirs)
+            self.assertNotIn(str(repo.resolve()), invoked_dirs)
+
+    def test_dispatcher_heals_dirty_review_needed_before_reviewing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            seen: list[tuple[str, str]] = []
+
+            def fake_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "number": 5,
+                                    "headRefName": "feat/conflict",
+                                    "headRefOid": "sha5",
+                                    "mergeStateStatus": "DIRTY",
+                                    "author": {"login": "owner1"},
+                                    "labels": [{"name": "review:needed"}],
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                return _ok("[]", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                res = dispatcher.run_once(
+                    repo,
+                    runner=fake_gh,
+                    reviewer_fn=lambda *a, **kw: (seen.append(("reviewer", "")) or {"state": "review_passed"}),
+                    self_heal_fn=lambda *a, **kw: (seen.append(("self_heal", kw.get("mode", ""))) or {"state": "healed"}),
+                )
+            self.assertEqual(res["dispatched"], "self_heal")
+            self.assertEqual(res["mode"], "rebase")
+            self.assertEqual(seen, [("self_heal", "rebase")])
+
+    def test_reviewer_defers_first_infra_failure_then_escalates_on_second(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            _git(repo, "checkout", "-b", "feat/rev-retry")
+            (repo / "src/mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat: bump value")
+            _git(repo, "push", "-u", "origin", "feat/rev-retry")
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            _git(repo, "checkout", "main")
+
+            comments: list[str] = []
+            edits: list[list[str]] = []
+            notifs: list[str] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[0] == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 7,
+                                        "title": "feat: bump value",
+                                        "headRefName": "feat/rev-retry",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/7",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker._invoke_phase", side_effect=ValueError("empty_agent_output in phase review")),
+                patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda msg, **kw: notifs.append(msg)),
+            ):
+                r1 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r1["state"], "deferred_retry")
+                self.assertEqual(r1["attempt"], 1)
+                self.assertEqual(r1["max_attempts"], reviewer_worker.MAX_REVIEWER_INFRA_RETRIES)
+                self.assertEqual(comments, [])
+                self.assertEqual(edits, [])
+                self.assertEqual(notifs, [])
+
+                r2 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r2["state"], "failed")
+                self.assertEqual(len(comments), 1)
+                self.assertIn("auto:needs-human", comments[0])
+                self.assertEqual(len(edits), 1)
+                self.assertIn("auto:needs-human", edits[0])
+                self.assertEqual(len(notifs), 1)
+
+    def test_should_reship_blocks_risk_high_and_sensitive_rebased_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            comments = [{"author": {"login": "owner1"}, "body": "/ship"}]
+
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    {"risk:high"},
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/mod.py"],
+                ),
+                (False, "risk_high_label"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/app/auth.py"],
+                    is_sensitive_fn=lambda p: p.endswith("auth.py"),
+                ),
+                (False, "sensitive_pr:src/app/auth.py"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/locked.py"],
+                    never_auto_ship_paths=["src/locked.py"],
+                ),
+                (False, "never_auto_ship_pr:src/locked.py"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/mod.py"],
+                    never_auto_ship_paths=["src/locked.py"],
+                    is_sensitive_fn=lambda p: p.endswith("auth.py"),
+                ),
+                (True, "clean_rebase_after_approval"),
+            )
+
+    def test_reviewer_escalates_safety_violation_immediately_on_first_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            _git(repo, "checkout", "-b", "feat/sec-viol")
+            (repo / "src/mod.py").write_text("VALUE = 3\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat: sec test")
+            _git(repo, "push", "-u", "origin", "feat/sec-viol")
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            _git(repo, "checkout", "main")
+
+            comments: list[str] = []
+            edits: list[list[str]] = []
+            notifs: list[dict] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[0] == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 8,
+                                        "title": "feat: sec test",
+                                        "headRefName": "feat/sec-viol",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/8",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker._invoke_phase", side_effect=autofix_worker.SafetyViolation("high_risk_path_touched")),
+                patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda msg, **kw: notifs.append({"msg": msg, **kw})),
+            ):
+                r1 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r1["state"], "failed")
+                self.assertEqual(len(comments), 1)
+                self.assertIn("auto:needs-human", comments[0])
+                self.assertEqual(len(edits), 1)
+                self.assertIn("auto:needs-human", edits[0])
+                self.assertEqual(len(notifs), 1)
+                self.assertEqual(notifs[0]["severity"], "action")
+
+    def test_timeout_error_message_is_path_free_and_design_auto_promote_uses_info(self) -> None:
+        from dataclasses import replace
+        from dev_infra.config import AutofixConfig
+
+        self.assertEqual(AutofixConfig().phase_timeouts_seconds["review"], 480)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            cfg_no_retry = replace(cfg, autofix=replace(cfg.autofix, transient_retries=0))
+
+            def _timeout_runner(cmd, **kw):
+                raise subprocess.TimeoutExpired(cmd, timeout=kw["timeout"])
+
+            with self.assertRaises(autofix_worker.TransientError) as ctx:
+                autofix_worker._invoke_phase(repo, cfg_no_retry, "review", "prompt", runner=_timeout_runner)
+            msg = str(ctx.exception)
+            self.assertEqual(msg, "phase_review_timeout: timed out after 480s")
+            self.assertEqual(autofix_worker._sanitize_error_comment(msg, cfg), msg)
 
 
 if __name__ == "__main__":

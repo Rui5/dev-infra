@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import getpass
 import hashlib
 import json
 import os
@@ -23,16 +24,34 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import decisions
+from dev_infra import commit_safety, decisions, ops_notify, reviewer_worker, tier1_safety
 from dev_infra.commit_safety import scan_content
+from dev_infra.ship_pr import is_allowed_for_review_handoff, is_safe_for_review_ship_pr
 from dev_infra.config import (
-    ProceedConfig,
+    DEFAULT_PROCEED_FAST_PANEL_MODELS,
+    DEFAULT_PROCEED_PANEL_MODELS,
     DecisionsConfig,
+    ProceedConfig,
     ProjectConfig,
     find_repo_root,
     load_proceed_config,
+    resolve_primary_checkout,
+)
+from dev_infra.fs import StorageError, atomic_private_json
+
+DEFAULT_PREFERENCES_PATH = Path.home() / ".config/dev-infra/proceed-preferences.md"
+_SAFE_CHMOD_MODES = frozenset({"+x", "u+x", "a+x", "ug+x", "755", "0755", "750", "0750"})
+_STOP_ANSWER_KEYS = (
+    "proceed_recommended",
+    "option_1",
+    "option_2",
+    "option_3",
+    "run_verify_and_continue",
+    "partial_proceed_safe_only",
+    "custom",
 )
 
 _TRUE_ENV = frozenset({"1", "true", "yes", "on"})
@@ -40,13 +59,21 @@ _FALSE_ENV = frozenset({"0", "false", "no", "off"})
 
 _OWNER_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git_push", re.compile(r"\bgit\s+push\b|\bforce[\s-]push\b", re.IGNORECASE)),
-    ("merge_main", re.compile(r"\bmerge\s+(?:into|to)\s+[`'\"]?main\b", re.IGNORECASE)),
+    (
+        "merge_main",
+        re.compile(
+            r"\b(?:merge|merging)\b(?:[^\n.;?!]{0,80}?)\b(?:into|to)\s+[`'\"]?main\b(?!\.[A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
     ("ship_or_land", re.compile(r"\b(?:ship-pr|land-branch)\b|(?<![A-Za-z0-9_])/(?:ship|approve-design)\b", re.IGNORECASE)),
     (
         "review_packet_gate",
         re.compile(
             r"\b(?:5-line\s+)?review\s+packet\b|\bwaiting\s+for\s+owner\s+approval\b"
-            r"|\bawaiting\s+your\s+approval\b|\bexplicit\s+owner\s+approval\b",
+            r"|\bawaiting\s+your\s+approval\b|\bexplicit\s+owner\s+approval\b"
+            r"|\bsay\s+[\"'`]?approve[\"'`]?(?:\s*/\s*[\"'`]?ship\s+it[\"'`]?)?\b"
+            r"|\bapprove[\"'`]?\s*/\s*[\"'`]?ship\s+it\b",
             re.IGNORECASE,
         ),
     ),
@@ -93,6 +120,17 @@ _OWNER_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _EXPLICIT_PAUSE_RE = _OWNER_BOUNDARY_PATTERNS[-1][1]
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL | re.IGNORECASE)
+_OWNER_SLASH_PROCEED_RE = re.compile(r"^/proceed(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_OWNER_PLAIN_APPROVE_RE = re.compile(
+    r"^(?:please\s+)?(?:proceed|approve|approved|ship\s+it|lgtm)(?:[\s,!.:;]+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
+_OWNER_PROCEED_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don't|dont|without|skip|hold\s+off|not\s+yet|never)\s+(?:push|ship|merge|reload|restart|delete|land)\b",
+    re.IGNORECASE,
+)
+_PROCEED_CONTROL_SUBCMDS = frozenset({"on", "off", "status", "prefs", "remember", "setup-key"})
 
 _QUESTION_PHRASES: tuple[str, ...] = (
     "would you like",
@@ -229,15 +267,23 @@ _PANEL_SETTINGS_JSON = json.dumps(
     {"toolPermission": "strict", "enableTerminalSandbox": True, "allowNonWorkspaceAccess": False},
     separators=(",", ":"),
 )
+_PANEL_NO_TOOLS_INSTRUCTION = (
+    "CRITICAL: Do NOT call any workspace, file, shell, or web tools "
+    "(no run_command, read_file, search, or web tools). "
+    "Tool permissions are disabled in this sandbox and any tool call immediately aborts your vote. "
+    "Decide strictly from the provided text below and return your required JSON response immediately."
+)
 _URL_RE = re.compile(r"https?://", re.IGNORECASE)
 _REDIRECT_OP_RE = re.compile(r"(?:\d*|&)>>?|\s\|\s*tee\b")
 _ANSWER_KEY_RE = re.compile(r"[^a-z0-9_]+")
+_PATH_CONT_RE = re.compile(r"[A-Za-z0-9._-]")
 
 _ASK_QUESTION_SCHEMA = json.dumps(
     {
         "type": "object",
         "properties": {
-            "verdict": {"type": "string", "enum": ["auto_proceed", "needs_human"]},
+            "verdict": {"type": "string", "enum": ["auto_proceed", "safety_veto", "uncertain", "needs_human"]},
+            "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
             "selections": {
                 "type": "array",
                 "items": {
@@ -260,12 +306,53 @@ _STOP_QUESTION_SCHEMA = json.dumps(
     {
         "type": "object",
         "properties": {
-            "verdict": {"type": "string", "enum": ["auto_proceed", "needs_human", "not_a_question"]},
-            "answer_key": {"type": "string"},
+            "verdict": {
+                "type": "string",
+                "enum": ["auto_proceed", "safety_veto", "uncertain", "needs_human", "not_a_question"],
+            },
+            "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+            "answer_key": {"type": "string", "enum": list(_STOP_ANSWER_KEYS)},
             "answer_text": {"type": "string"},
             "rationale": {"type": "string"},
         },
         "required": ["verdict", "answer_key", "answer_text", "rationale"],
+    },
+    separators=(",", ":"),
+)
+
+_ARBITER_ASK_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["auto_proceed", "safety_veto", "needs_human"]},
+            "selections": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question_index": {"type": "integer"},
+                        "selected_options": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["question_index", "selected_options"],
+                },
+            },
+            "rationale": {"type": "string"},
+        },
+        "required": ["verdict", "selections", "rationale"],
+    },
+    separators=(",", ":"),
+)
+
+_ARBITER_STOP_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["auto_proceed", "safety_veto", "needs_human"]},
+            "agrees_semantically": {"type": "boolean"},
+            "answer_text": {"type": "string"},
+            "rationale": {"type": "string"},
+        },
+        "required": ["verdict", "agrees_semantically", "answer_text", "rationale"],
     },
     separators=(",", ":"),
 )
@@ -354,6 +441,46 @@ def has_explicit_pause_request(text: str) -> Optional[str]:
     if _EXPLICIT_PAUSE_RE.search(text):
         return "explicit_pause"
     return None
+
+
+def _extract_user_request_body(content: str) -> str:
+    text = str(content or "").strip()
+    if not text:
+        return ""
+    match = _USER_REQUEST_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def _has_owner_proceed_negation(text: str) -> bool:
+    return bool(text and _OWNER_PROCEED_NEGATION_RE.search(text))
+
+
+def _is_explicit_owner_proceed_input(step: dict[str, Any], content: str) -> tuple[bool, str]:
+    """Return (True, hint) when step is an explicit owner /proceed or approve message."""
+    if step.get("type") != "USER_INPUT":
+        return False, ""
+    source = step.get("source")
+    if source is not None and str(source).strip().upper() != "USER_EXPLICIT":
+        return False, ""
+    body = _extract_user_request_body(content)
+    if not body or body.startswith("[devkit-proceed"):
+        return False, ""
+    if has_explicit_pause_request(body) is not None or _has_owner_proceed_negation(body):
+        return False, ""
+    slash_match = _OWNER_SLASH_PROCEED_RE.match(body)
+    if slash_match:
+        trailing = (slash_match.group(1) or "").strip()
+        if trailing:
+            first_tok = trailing.split(None, 1)[0].strip().lower()
+            if first_tok in _PROCEED_CONTROL_SUBCMDS:
+                return False, ""
+        return True, trailing
+    plain_match = _OWNER_PLAIN_APPROVE_RE.match(body)
+    if plain_match:
+        return True, (plain_match.group(1) or "").strip()
+    return False, ""
 
 
 def has_hard_owner_boundary_text(text: str) -> Optional[str]:
@@ -468,6 +595,338 @@ def _strip_wrappers_and_env(tokens: list[str]) -> list[str]:
     return tokens[idx:]
 
 
+def _is_safe_worktree_path(raw: str, worktree_root: Path) -> bool:
+    cleaned = raw.strip()
+    if not cleaned or any(ch in cleaned for ch in "*?[~$\n"):
+        return False
+    norm = cleaned.replace("\\", "/")
+    if any(part == ".git" for part in Path(norm).parts):
+        return False
+    try:
+        root_resolved = worktree_root.expanduser().resolve()
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return False
+    return resolved != root_resolved and resolved.is_relative_to(root_resolved)
+
+
+def _is_scoped_worktree_rm(tokens: list[str], cwd: Path) -> bool:
+    args = tokens[1:]
+    targets: list[str] = []
+    after_dd = False
+    for tok in args:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            if tok == "--recursive":
+                return False
+            if tok.startswith("--"):
+                if tok not in ("--force", "--verbose", "--interactive", "--dir"):
+                    return False
+                continue
+            flags = tok[1:]
+            if any(ch in flags for ch in ("r", "R")):
+                return False
+            if not all(ch in "fvid" for ch in flags):
+                return False
+            continue
+        targets.append(tok)
+    return bool(targets) and all(_is_safe_worktree_path(t, cwd) for t in targets)
+
+
+def _is_scoped_worktree_chmod(tokens: list[str], cwd: Path) -> bool:
+    args = tokens[1:]
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and args[idx] != "-":
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "--recursive" or (not tok.startswith("--") and "R" in tok[1:]):
+            return False
+        if tok not in ("-v", "-f", "-c", "--verbose", "--silent", "--quiet", "--changes"):
+            return False
+        idx += 1
+    if idx + 1 >= len(args):
+        return False
+    mode = args[idx]
+    if mode not in _SAFE_CHMOD_MODES:
+        return False
+    targets = args[idx + 1 :]
+    return bool(targets) and all(_is_safe_worktree_path(t, cwd) for t in targets)
+
+
+def _is_scoped_worktree_branch_rename(rest: list[str], cfg: Optional[ProjectConfig]) -> bool:
+    if "-m" not in rest:
+        return False
+    disallowed = {"-d", "-D", "-M", "-c", "-C", "--delete", "--move", "--copy"}
+    if any(tok in disallowed for tok in rest):
+        return False
+    protected = {"main", "master"}
+    if cfg is not None and cfg.default_branch:
+        protected.add(cfg.default_branch)
+    names = [tok for tok in rest if not tok.startswith("-")]
+    if not (1 <= len(names) <= 2):
+        return False
+    return all(n.lower() not in {p.lower() for p in protected} for n in names)
+
+
+_REVIEW_PACKET_ALLOWED_BOUNDARIES = frozenset(
+    {"review_packet_gate", "ship_or_land", "merge_main", "git_push"}
+)
+_REVIEW_PACKET_SCAN_CHARS = 6000
+
+
+def _has_only_allowed_rp_boundaries(text: str) -> bool:
+    """Return True when text contains zero non-PR hard owner boundaries."""
+    matched = {name for name, pattern in _OWNER_BOUNDARY_PATTERNS if pattern.search(text or "")}
+    return matched.issubset(_REVIEW_PACKET_ALLOWED_BOUNDARIES)
+
+
+def _find_review_packet_worktrees(
+    cwd: Optional[Path],
+    last_assistant: str,
+    cfg: ProjectConfig,
+    *,
+    scan_text_even_in_worktree: bool = False,
+) -> tuple[list[Path], bool]:
+    """Return (worktree_paths, resolved_from_text) for valid linked worktrees belonging to cfg.repo_root."""
+    found: set[Path] = set()
+    cwd_wt: Optional[Path] = None
+    if cwd is not None:
+        repo_root = find_repo_root(cwd)
+        if repo_root is not None and (repo_root / ".git").is_file():
+            try:
+                cwd_wt = repo_root.resolve()
+            except OSError:
+                cwd_wt = repo_root
+            if not scan_text_even_in_worktree:
+                return [cwd_wt], False
+            found.add(cwd_wt)
+
+    if not last_assistant:
+        return sorted(found), False
+
+    snippet = last_assistant[-_REVIEW_PACKET_SCAN_CHARS:]
+    try:
+        wt_root = cfg.paths.worktree_root.expanduser().resolve()
+        primary_root = cfg.repo_root.resolve()
+        home = Path.home().resolve()
+    except (OSError, ValueError):
+        return sorted(found), False
+
+    prefixes: list[str] = [str(wt_root).rstrip("/")]
+    raw_expanded = str(cfg.paths.worktree_root.expanduser()).rstrip("/")
+    if raw_expanded not in prefixes:
+        prefixes.append(raw_expanded)
+    for base in (wt_root, cfg.paths.worktree_root.expanduser()):
+        try:
+            rel_home = base.relative_to(home)
+            tilde_form = f"~/{rel_home}".rstrip("/")
+            if tilde_form not in prefixes:
+                prefixes.append(tilde_form)
+        except ValueError:
+            pass
+    rel_parent = f"../{wt_root.name}".rstrip("/")
+    if rel_parent not in prefixes:
+        prefixes.append(rel_parent)
+
+    from_text = False
+    for pfx in prefixes:
+        pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(pfx)}/([A-Za-z0-9._-]+)")
+        for match in pat.finditer(snippet):
+            slug = match.group(1)
+            if slug in (".", ".."):
+                continue
+            cand = wt_root / slug
+            try:
+                resolved = cand.resolve()
+                if resolved == wt_root or not resolved.is_relative_to(wt_root):
+                    continue
+                if not resolved.is_dir() or not (resolved / ".git").is_file():
+                    continue
+                if resolve_primary_checkout(resolved).resolve() != primary_root:
+                    continue
+                if resolved not in found:
+                    found.add(resolved)
+                    from_text = True
+            except (OSError, ValueError):
+                continue
+
+    if cwd_wt is not None and not from_text:
+        return [cwd_wt], False
+    return sorted(found), from_text
+
+
+def _resolve_review_packet_worktree(
+    cwd: Optional[Path],
+    last_assistant: str,
+    cfg: ProjectConfig,
+) -> tuple[Optional[Path], bool]:
+    """Return (worktree_path, resolved_from_text) for a linked worktree belonging to cfg.repo_root."""
+    found, from_text = _find_review_packet_worktrees(cwd, last_assistant, cfg)
+    if len(found) == 1:
+        return found[0], from_text
+    return None, False
+
+
+def _evaluate_owner_approved_ship_worktrees(
+    cwd: Optional[Path],
+    text: str,
+    cfg: ProjectConfig,
+    *,
+    hint: str = "",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> Optional[dict[str, Any]]:
+    """Prepare owner-approved `devkit ship-pr --ship` command(s) for clean worktree(s)."""
+    candidates, _ = _find_review_packet_worktrees(cwd, text, cfg, scan_text_even_in_worktree=True)
+    if not candidates:
+        return None
+
+    valid: list[tuple[Path, str]] = []
+    for wt in candidates:
+        br_proc = runner(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=wt,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
+        if not branch or branch in ("HEAD", cfg.default_branch):
+            continue
+
+        dirty_proc = runner(
+            ["git", "status", "--porcelain"],
+            cwd=wt,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if dirty_proc.returncode != 0 or (dirty_proc.stdout or "").strip():
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "owner_approval",
+                "reason": "dirty_worktree",
+                "worktree": str(wt),
+            }
+
+        base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+        check_base = runner(
+            ["git", "rev-parse", "--verify", "--quiet", base_ref],
+            cwd=wt,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if check_base.returncode != 0:
+            base_ref = cfg.default_branch
+            check_local = runner(
+                ["git", "rev-parse", "--verify", "--quiet", base_ref],
+                cwd=wt,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if check_local.returncode != 0:
+                continue
+
+        ahead_proc = runner(
+            ["git", "rev-list", "--count", f"{base_ref}..HEAD"],
+            cwd=wt,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if ahead_proc.returncode != 0:
+            continue
+        try:
+            ahead = int((ahead_proc.stdout or "").strip())
+        except ValueError:
+            continue
+        if ahead < 1:
+            continue
+
+        findings = commit_safety.scan_git_range(wt, f"{base_ref}..HEAD", cfg=cfg)
+        if findings:
+            rules = list(dict.fromkeys(f.rule for f in findings))
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "stage0",
+                "reason": _format_commit_safety_reason(rules),
+                "commit_safety_rules": rules,
+                "worktree": str(wt),
+            }
+        valid.append((wt, branch))
+
+    if not valid:
+        return None
+
+    clean_hint = str(hint or "").strip()
+    if len(valid) > 1 and clean_hint:
+        low_hint = clean_hint.lower()
+        filtered = [
+            item
+            for item in valid
+            if item[0].name.lower() in low_hint or item[1].lower() in low_hint
+        ]
+        if 0 < len(filtered) < len(valid):
+            valid = filtered
+        else:
+            return None
+
+    cwd_wt: Optional[Path] = None
+    if cwd is not None:
+        cwd_root = find_repo_root(cwd)
+        if cwd_root is not None and (cwd_root / ".git").is_file():
+            try:
+                cwd_wt = cwd_root.resolve()
+            except OSError:
+                cwd_wt = cwd_root
+
+    ship_cmds: list[str] = []
+    if len(valid) == 1 and cwd_wt is not None and valid[0][0].resolve() == cwd_wt:
+        ship_cmds.append("~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree")
+    else:
+        for wt, _ in valid:
+            ship_cmds.append(f"~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree --worktree {wt}")
+
+    worktrees = [str(wt) for wt, _ in valid]
+    branches = [br for _, br in valid]
+    joined = " && ".join(ship_cmds)
+    return {
+        "ok": True,
+        "verdict": "auto_proceed",
+        "stage": "owner_approval",
+        "mode": "ship",
+        "worktrees": worktrees,
+        "branches": branches,
+        "commands": ship_cmds,
+        "summary": f"owner_approval:ship({len(valid)})",
+        "answer_text": joined,
+        "reason": (
+            f"[devkit-proceed | owner_approval:ship({len(valid)})] Explicit owner approval granted. "
+            f"Ship the verified branch(es) ({', '.join(branches)}) via `{joined}` "
+            "(reuses open `--for-review` Draft PR(s) and posts `/ship` to trigger serialized auto-merge) "
+            "and report the PR URL(s)."
+        ),
+    }
+
+
+def has_only_review_packet_boundary(text: str) -> bool:
+    """Return True when text is a Review Packet with no non-PR hard boundaries."""
+    if not text:
+        return False
+    matched = {name for name, pattern in _OWNER_BOUNDARY_PATTERNS if pattern.search(text)}
+    return "review_packet_gate" in matched and matched.issubset(_REVIEW_PACKET_ALLOWED_BOUNDARIES)
+
+
 def is_hard_blocked_command(
     command: str,
     *,
@@ -531,7 +990,15 @@ def is_hard_blocked_command(
         head = Path(tokens[0]).name
 
         if head in _HARD_BLOCKED_BINS:
-            return True, f"Blocked binary '{head}' requires explicit owner approval"
+            if in_worktree and cwd is not None:
+                if head in ("rm", "rmdir", "unlink") and _is_scoped_worktree_rm(tokens, cwd):
+                    pass
+                elif head == "chmod" and _is_scoped_worktree_chmod(tokens, cwd):
+                    pass
+                else:
+                    return True, f"Blocked binary '{head}' requires explicit owner approval"
+            else:
+                return True, f"Blocked binary '{head}' requires explicit owner approval"
 
         if head == "xargs" and len(tokens) >= 2:
             for arg in tokens[1:]:
@@ -565,7 +1032,8 @@ def is_hard_blocked_command(
             if sub in _HARD_BLOCKED_GIT_SUBS:
                 return True, f"Blocked git {sub} requires explicit owner approval"
             if sub == "branch" and any(a in _GIT_BRANCH_MUTATING for a in rest):
-                return True, "Mutating git branch flags require explicit owner approval"
+                if not (in_worktree and cwd is not None and _is_scoped_worktree_branch_rename(rest, cfg)):
+                    return True, "Mutating git branch flags require explicit owner approval"
             if sub == "tag" and any(a in _GIT_TAG_MUTATING for a in rest):
                 return True, "Mutating git tag flags require explicit owner approval"
             if sub == "rebase" and any(a in ("--exec", "-x") for a in rest):
@@ -589,7 +1057,13 @@ def is_hard_blocked_command(
                 return True, "Mutating devkit flag requires explicit owner approval"
             if devkit_args and devkit_args[0] in _MUTATING_DEVKIT_SUBS:
                 is_ro = "--dry-run" in devkit_args or (len(devkit_args) >= 2 and devkit_args[1] == "status")
-                if not is_ro:
+                is_for_review = is_allowed_for_review_handoff(
+                    devkit_args,
+                    cfg=cfg,
+                    in_worktree=in_worktree,
+                    cwd=cwd,
+                )
+                if not is_ro and not is_for_review:
                     return True, f"Mutating devkit {devkit_args[0]} requires explicit owner approval"
 
         if op and "|" not in op:
@@ -648,13 +1122,20 @@ def _resolve_step_content(transcript_path: Path, step: dict[str, Any]) -> str:
     return text
 
 
-def extract_transcript_context(transcript_path: Optional[str], *, max_chars: int = 12000) -> dict[str, str]:
+def extract_transcript_context(transcript_path: Optional[str], *, max_chars: int = 12000) -> dict[str, Any]:
     """Read transcript.jsonl (with transcript_full.jsonl fallback for truncated content)."""
+    empty: dict[str, Any] = {
+        "last_assistant_text": "",
+        "recent_context": "",
+        "last_user_text": "",
+        "last_user_owner_proceed": False,
+        "last_user_proceed_hint": "",
+    }
     if not transcript_path:
-        return {"last_assistant_text": "", "recent_context": ""}
+        return empty
     path = Path(transcript_path).expanduser()
     if not path.is_file():
-        return {"last_assistant_text": "", "recent_context": ""}
+        return empty
     steps: list[dict[str, Any]] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -669,12 +1150,32 @@ def extract_transcript_context(transcript_path: Optional[str], *, max_chars: int
                 if isinstance(obj, dict):
                     steps.append(obj)
     except OSError:
-        return {"last_assistant_text": "", "recent_context": ""}
+        return empty
+
+    last_user_idx = -1
+    last_user_step: Optional[dict[str, Any]] = None
+    last_user_text = ""
+    for idx in range(len(steps) - 1, -1, -1):
+        step = steps[idx]
+        if step.get("type") != "USER_INPUT":
+            continue
+        content = step.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        last_user_idx = idx
+        last_user_step = step
+        last_user_text = _resolve_step_content(path, step)
+        break
 
     # Prefer latest PLANNER_RESPONSE with non-empty content and no tool_calls.
     last_assistant = ""
+    last_assistant_idx = -1
     fallback_assistant = ""
-    for step in reversed(steps):
+    fallback_assistant_idx = -1
+    prior_fallback_assistant = ""
+    prior_fallback_assistant_idx = -1
+    for idx in range(len(steps) - 1, -1, -1):
+        step = steps[idx]
         if step.get("type") != "PLANNER_RESPONSE":
             continue
         content = step.get("content")
@@ -682,11 +1183,29 @@ def extract_transcript_context(transcript_path: Optional[str], *, max_chars: int
             continue
         if not fallback_assistant:
             fallback_assistant = _resolve_step_content(path, step)
+            fallback_assistant_idx = idx
+        if last_user_idx >= 0 and idx < last_user_idx and not prior_fallback_assistant:
+            prior_fallback_assistant = _resolve_step_content(path, step)
+            prior_fallback_assistant_idx = idx
         if not step.get("tool_calls"):
             last_assistant = _resolve_step_content(path, step)
+            last_assistant_idx = idx
             break
     if not last_assistant:
-        last_assistant = fallback_assistant
+        if prior_fallback_assistant:
+            last_assistant = prior_fallback_assistant
+            last_assistant_idx = prior_fallback_assistant_idx
+        else:
+            last_assistant = fallback_assistant
+            last_assistant_idx = fallback_assistant_idx
+
+    last_user_owner_proceed = False
+    last_user_proceed_hint = ""
+    if last_user_step is not None and last_user_idx > last_assistant_idx:
+        last_user_owner_proceed, last_user_proceed_hint = _is_explicit_owner_proceed_input(
+            last_user_step,
+            last_user_text,
+        )
 
     dialogue: list[tuple[str, dict[str, Any]]] = []
     for step in steps:
@@ -707,7 +1226,13 @@ def extract_transcript_context(transcript_path: Optional[str], *, max_chars: int
     recent_context = "\n\n".join(recent_parts)
     if len(recent_context) > max_chars:
         recent_context = recent_context[-max_chars:]
-    return {"last_assistant_text": last_assistant, "recent_context": recent_context}
+    return {
+        "last_assistant_text": last_assistant,
+        "recent_context": recent_context,
+        "last_user_text": last_user_text,
+        "last_user_owner_proceed": last_user_owner_proceed,
+        "last_user_proceed_hint": last_user_proceed_hint,
+    }
 
 
 def load_project_context(cwd: Optional[Path]) -> str:
@@ -730,9 +1255,121 @@ def load_project_context(cwd: Optional[Path]) -> str:
     return "\n\n".join(parts)
 
 
-def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
+def _safe_resolve_path(path: Path) -> tuple[Path, Path]:
+    expanded = path.expanduser()
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+    return expanded, resolved
+
+
+def _is_same_or_under(candidate: Path, base: Path) -> bool:
+    try:
+        return candidate == base or candidate.is_relative_to(base)
+    except ValueError:
+        return False
+
+
+def _sanitize_context_paths(
+    text: str,
+    cfg: Optional[ProjectConfig],
+    *,
+    cwd: Optional[Path] = None,
+) -> str:
+    """Replace local checkout/worktree paths with placeholders while keeping data paths intact."""
+    if not text or cfg is None:
+        return text
+
+    _, home_res = _safe_resolve_path(Path.home())
+    data_expanded, data_res = _safe_resolve_path(cfg.paths.data_root)
+    protected_prefixes = tuple(
+        dict.fromkeys(
+            p.as_posix().rstrip("/")
+            for p in (data_expanded, data_res)
+            if p.as_posix().rstrip("/").startswith("/")
+        )
+    )
+    private_markers_low = {m.lower() for m in cfg.commit_safety.private_path_markers if m}
+    try:
+        primary_res = resolve_primary_checkout(cfg.repo_root)
+    except OSError:
+        primary_res = cfg.repo_root.expanduser()
+
+    candidates: list[tuple[Path, str]] = [
+        (primary_res, "<repo>"),
+        (cfg.repo_root, "<repo>"),
+    ]
+    if cwd is not None:
+        wt_root = find_repo_root(cwd)
+        if wt_root is not None:
+            try:
+                wt_primary = resolve_primary_checkout(wt_root)
+                _, wt_res = _safe_resolve_path(wt_root)
+                if wt_primary == primary_res and wt_res != primary_res:
+                    candidates.append((wt_root, "<worktree>"))
+            except OSError:
+                pass
+    candidates.append((cfg.paths.worktree_root, "<worktree_root>"))
+    if cfg.paths.worker_checkout is not None:
+        candidates.append((cfg.paths.worker_checkout, "<worker_checkout>"))
+    if cfg.paths.live_checkout is not None:
+        candidates.append((cfg.paths.live_checkout, "<live_checkout>"))
+
+    replacements: dict[str, str] = {}
+    for raw_path, placeholder in candidates:
+        expanded, resolved = _safe_resolve_path(raw_path)
+        if (
+            resolved == resolved.parent
+            or resolved == home_res
+            or _is_same_or_under(resolved, data_res)
+            or any(part.lower() in private_markers_low for part in resolved.parts)
+        ):
+            continue
+        for candidate in (resolved, expanded):
+            prefix = candidate.as_posix().rstrip("/")
+            if prefix and prefix.startswith("/") and prefix not in replacements:
+                replacements[prefix] = placeholder
+
+    for prefix, placeholder in sorted(replacements.items(), key=lambda kv: len(kv[0]), reverse=True):
+        pat = re.compile(re.escape(prefix) + r"(?=$|[^A-Za-z0-9._-])")
+        nested_prot = tuple(p for p in protected_prefixes if p.startswith(prefix + "/"))
+        if not nested_prot:
+            text = pat.sub(lambda _m, rep=placeholder: rep, text)
+        else:
+            src_text = text
+
+            def _replace_guard(
+                m: re.Match[str],
+                rep: str = placeholder,
+                prots: tuple[str, ...] = nested_prot,
+                src: str = src_text,
+            ) -> str:
+                tail = src[m.start() :]
+                for prot in prots:
+                    if tail.startswith(prot):
+                        after = tail[len(prot) : len(prot) + 1]
+                        if not after or not _PATH_CONT_RE.match(after):
+                            return m.group(0)
+                return rep
+
+            text = pat.sub(_replace_guard, text)
+    return text
+
+
+def _scan_content_rules(text: str, cfg: Optional[ProjectConfig]) -> tuple[str, ...]:
     findings = scan_content("<proceed>", text.encode("utf-8"), cfg=cfg, check_path_allowlist=False)
-    return not findings
+    return tuple(dict.fromkeys(f.rule for f in findings))
+
+
+def _format_commit_safety_reason(rules: Sequence[str]) -> str:
+    if not rules:
+        return "commit_safety_blocked"
+    return f"commit_safety_blocked:{','.join(rules)}"
+
+
+def _is_content_safe(text: str, cfg: Optional[ProjectConfig]) -> bool:
+    return not _scan_content_rules(text, cfg)
 
 
 def _state_dir() -> Path:
@@ -1195,7 +1832,7 @@ def _run_panel_model(
     timeout_seconds: int,
     cwd: Optional[Path],
     runner: Callable[..., subprocess.CompletedProcess],
-) -> tuple[str, Optional[dict[str, Any]]]:
+) -> tuple[str, Optional[dict[str, Any]], Optional[str]]:
     cmd = [
         agy_bin,
         "--no-server",
@@ -1222,11 +1859,186 @@ def _run_panel_model(
             env=_sanitized_panel_env(),
             timeout=timeout_seconds,
         )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return model, None
+    except subprocess.TimeoutExpired:
+        return model, None, "timeout"
+    except (OSError, ValueError) as exc:
+        return model, None, f"exec_error:{type(exc).__name__}"
+    stdout_text = proc.stdout or ""
+    stderr_text = proc.stderr or ""
+    combined_lower = f"{stderr_text}\n{stdout_text}".lower()
+    permission_denied = (
+        "permission check failed" in combined_lower or "user denied permission" in combined_lower
+    )
     if proc.returncode != 0:
-        return model, None
-    return model, _extract_panel_json(proc.stdout or "")
+        if permission_denied:
+            return model, None, f"tool_permission_denied(exit_{proc.returncode})"
+        return model, None, f"exit_{proc.returncode}"
+    parsed = _extract_panel_json(stdout_text)
+    if parsed is None:
+        if permission_denied:
+            return model, None, "tool_permission_denied"
+        if stdout_text.strip() == "":
+            return model, None, "empty_output"
+        return model, None, "invalid_json"
+    return model, parsed, None
+
+
+def resolve_preferences_path(
+    ae_cfg: Optional[ProceedConfig] = None,
+    explicit: Optional[Path] = None,
+) -> Path:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_raw = os.environ.get("DEVKIT_PROCEED_PREFERENCES_PATH", "").strip()
+    if env_raw:
+        return Path(env_raw).expanduser()
+    if ae_cfg is not None and ae_cfg.preferences_path:
+        return Path(ae_cfg.preferences_path).expanduser()
+    return DEFAULT_PREFERENCES_PATH
+
+
+def load_preferences_context(
+    ae_cfg: ProceedConfig,
+    cfg: Optional[ProjectConfig] = None,
+    *,
+    explicit: Optional[Path] = None,
+) -> str:
+    """Load bounded, commit-safety-checked standing owner preferences markdown."""
+    path = resolve_preferences_path(ae_cfg, explicit)
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:3000].strip()
+    except OSError:
+        return ""
+    if not text or not _is_content_safe(text, cfg):
+        return ""
+    return text
+
+
+def remember_preference(
+    rule: str,
+    *,
+    ae_cfg: Optional[ProceedConfig] = None,
+    cfg: Optional[ProjectConfig] = None,
+    explicit: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Persist a deduplicated, commit-safety-vetted standing preference bullet (0600)."""
+    cleaned = re.sub(r"\s+", " ", str(rule or "").strip()).lstrip("-* ").strip()
+    if len(cleaned) <= 2:
+        return {"ok": False, "error": "preference_too_short"}
+    if not _is_content_safe(cleaned, cfg):
+        return {"ok": False, "error": "commit_safety_blocked"}
+    path = resolve_preferences_path(ae_cfg, explicit)
+    if path.is_symlink():
+        return {"ok": False, "error": "symlink_refused"}
+    existing_lines: list[str] = []
+    if path.is_file():
+        try:
+            existing_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return {"ok": False, "error": "read_failed"}
+    else:
+        existing_lines = ["# Standing Proceed Preferences", ""]
+    existing_bullets = {
+        line.strip()[2:].strip().lower()
+        for line in existing_lines
+        if line.strip().startswith("- ")
+    }
+    if cleaned.lower() in existing_bullets:
+        return {"ok": True, "added": False, "path": str(path), "rule": cleaned}
+    new_lines = list(existing_lines)
+    if new_lines and new_lines[-1].strip():
+        new_lines.append("")
+    new_lines.append(f"- {cleaned}")
+    content = "\n".join(new_lines) + "\n"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)
+    except OSError:
+        return {"ok": False, "error": "write_failed"}
+    return {"ok": True, "added": True, "path": str(path), "rule": cleaned}
+
+
+def setup_decisions_key(
+    *,
+    from_env: bool = False,
+    api_key: Optional[str] = None,
+    config_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Write owner-only 0600 gemini-decisions.json without ever echoing or logging the key."""
+    eff_key = ""
+    if api_key is not None and api_key.strip():
+        eff_key = api_key.strip()
+    elif from_env:
+        eff_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not eff_key:
+        return {"ok": False, "error": "missing_api_key"}
+    target = Path(config_path).expanduser() if config_path is not None else decisions.DEFAULT_CONFIG_PATH
+    try:
+        written = atomic_private_json(target, {"enabled": True, "api_key": eff_key})
+    except (OSError, StorageError) as exc:
+        return {"ok": False, "error": f"write_failed: {type(exc).__name__}"}
+    return {"ok": True, "config_path": str(written), "mode": "0600"}
+
+
+def _maybe_notify_escalation(
+    payload: dict[str, Any],
+    *,
+    cfg: Optional[ProjectConfig],
+    ae_cfg: ProceedConfig,
+    reason: str,
+    summary: str,
+    notify_fn: Optional[Callable[..., Any]] = None,
+    now: Optional[float] = None,
+) -> bool:
+    """Best-effort throttled ops-notify alert when a conversation genuinely needs owner input."""
+    if not ae_cfg.notify_on_escalation:
+        return False
+    try:
+        state_path = _state_file_path(payload)
+        state = _read_state_dict(state_path)
+        current_ts = float(time.time() if now is None else now)
+        last_ts = state.get("last_notify_ts")
+        if isinstance(last_ts, (int, float)) and not isinstance(last_ts, bool):
+            if (current_ts - float(last_ts)) < float(ae_cfg.notify_cooldown_seconds):
+                return False
+        sender = notify_fn or ops_notify.send_ops_notification
+        proj_name = cfg.project if cfg is not None else "agy"
+        clean_summary = re.sub(r"\s+", " ", str(summary or "")).strip()[:180]
+        sender(
+            f"Waiting on your decision ({reason}): {clean_summary}",
+            project=proj_name,
+            source="proceed",
+            severity="action",
+            desktop=True,
+        )
+        state["last_notify_ts"] = current_ts
+        _write_state_dict(state_path, state)
+        return True
+    except Exception:
+        return False
+
+
+def _select_panel_models(ae_cfg: ProceedConfig, *, high_stakes: bool) -> tuple[str, ...]:
+    if high_stakes:
+        return ae_cfg.panel_models
+    if ae_cfg.fast_panel_models is not None:
+        return ae_cfg.fast_panel_models
+    if ae_cfg.panel_models == DEFAULT_PROCEED_PANEL_MODELS:
+        return DEFAULT_PROCEED_FAST_PANEL_MODELS
+    return ae_cfg.panel_models
 
 
 def _run_panel(
@@ -1237,35 +2049,41 @@ def _run_panel(
     cwd: Optional[Path],
     agy_bin: Optional[str],
     runner: Callable[..., subprocess.CompletedProcess],
-) -> list[tuple[str, dict[str, Any]]]:
-    if not ae_cfg.panel_enabled or not ae_cfg.panel_models:
+    high_stakes: bool = False,
+) -> list[dict[str, Any]]:
+    models = _select_panel_models(ae_cfg, high_stakes=high_stakes)
+    if not ae_cfg.panel_enabled or not models:
         return []
     resolved = resolve_agy_bin(agy_bin)
     if not resolved:
-        return []
-    models = ae_cfg.panel_models
+        return [{"model": model, "parsed": None, "error": "agy_not_found"} for model in models]
     with ThreadPoolExecutor(max_workers=len(models)) as pool:
         futures = [
-            pool.submit(
-                _run_panel_model,
+            (
                 model,
-                prompt,
-                schema_json,
-                agy_bin=resolved,
-                timeout_seconds=ae_cfg.panel_timeout_seconds,
-                cwd=cwd,
-                runner=runner,
+                pool.submit(
+                    _run_panel_model,
+                    model,
+                    prompt,
+                    schema_json,
+                    agy_bin=resolved,
+                    timeout_seconds=ae_cfg.panel_timeout_seconds,
+                    cwd=cwd,
+                    runner=runner,
+                ),
             )
             for model in models
         ]
-        results: list[tuple[str, dict[str, Any]]] = []
-        for fut in futures:
+        results: list[dict[str, Any]] = []
+        for model, fut in futures:
             try:
-                model, parsed = fut.result()
-            except Exception:
+                res_model, parsed, error = fut.result()
+            except Exception as exc:
+                results.append(
+                    {"model": model, "parsed": None, "error": f"future_error:{type(exc).__name__}"}
+                )
                 continue
-            if parsed is not None:
-                results.append((model, parsed))
+            results.append({"model": res_model, "parsed": parsed, "error": error})
         return results
 
 
@@ -1310,6 +2128,71 @@ def _canonicalize_ask_selections(
     return tuple((idx, by_idx[idx]) for idx in range(len(q_list)))
 
 
+def _run_arbiter_ask(
+    q_list: list[dict[str, Any]],
+    context: str,
+    votes_summary: list[dict[str, Any]],
+    *,
+    ae_cfg: ProceedConfig,
+    cwd: Optional[Path],
+    agy_bin: Optional[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+    panel_votes: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    votes_out = list(panel_votes or [])
+    resolved = resolve_agy_bin(agy_bin)
+    if not resolved:
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_unavailable", "panel_votes": votes_out}
+    prompt = (
+        "You are the flagship non-interactive, no-tools Stage 2.5 Arbiter resolving a non-safety-vetoed proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
+        "Return verdict='safety_veto' or 'needs_human' if the question crosses any owner boundary "
+        "or requires subjective personal taste.\n"
+        "Return verdict='auto_proceed' ONLY with valid canonical `selections` covering every "
+        "`question_index` when one option is clearly best by repo rules/recommended defaults.\n\n"
+        f"Questions JSON:\n{json.dumps(q_list, indent=2)}\n\n"
+        f"Panel Votes:\n{json.dumps(votes_summary, indent=2)}\n\n"
+        f"Context:\n{context}"
+    )
+    _, parsed, arb_error = _run_panel_model(
+        ae_cfg.arbiter_model,
+        prompt,
+        _ARBITER_ASK_SCHEMA,
+        agy_bin=resolved,
+        timeout_seconds=ae_cfg.panel_timeout_seconds,
+        cwd=cwd,
+        runner=runner,
+    )
+    if not parsed:
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "failed", "detail": arb_error or "no_output"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_failed", "panel_votes": votes_out}
+    verdict = str(parsed.get("verdict") or "").strip().lower()
+    if verdict != "auto_proceed":
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": verdict or "unknown"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_veto", "panel_votes": votes_out}
+    canon = _canonicalize_ask_selections(parsed, q_list)
+    if canon is None:
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "invalid_vote", "detail": "invalid_selections"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_invalid_selection", "panel_votes": votes_out}
+    votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": "auto_proceed"})
+    selections = [
+        {
+            "question_index": idx,
+            "question": str(q_list[idx].get("question") or ""),
+            "selected_options": list(opts),
+        }
+        for idx, opts in canon
+    ]
+    return {
+        "status": "auto_proceed",
+        "stage": "arbiter",
+        "selections": selections,
+        "summary": f"stage=arbiter({ae_cfg.arbiter_model})",
+        "rationale": str(parsed.get("rationale") or "")[:240],
+        "panel_votes": votes_out,
+    }
+
+
 def _stage2_ask_question(
     q_list: list[dict[str, Any]],
     context: str,
@@ -1320,60 +2203,167 @@ def _stage2_ask_question(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model proceed panel.\n"
+        "You are one member of a non-interactive, no-tools multi-model proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Decide whether this multiple-choice `ask_question` prompt can safely be auto-answered "
-        "using recommended defaults and repo rules WITHOUT human input.\n"
-        "Return verdict='needs_human' if it crosses any owner boundary (push, merge to main, live reload, "
-        "secrets, destructive deletion, billing/paid API) or requires subjective personal preference.\n"
+        "using recommended defaults, standing owner preferences, and repo rules WITHOUT human input.\n"
+        "Return verdict='safety_veto' (with risk_level='high') if it crosses any hard owner boundary "
+        "(push, merge to main, live reload, secrets, destructive deletion, billing/paid API).\n"
+        "Return verdict='uncertain' (NOT safety_veto) if it is safe/reversible but you are unsure.\n"
+        "Return verdict='needs_human' if it strictly requires subjective personal owner input.\n"
         "When verdict='auto_proceed', return exact option strings from each question's options list "
         "in `selections` covering every `question_index` (0-based).\n\n"
         f"Questions JSON:\n{json.dumps(q_list, indent=2)}\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(prompt, _ASK_QUESTION_SCHEMA, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
-    valid_records: list[tuple[str, str, Optional[tuple[tuple[int, tuple[str, ...]], ...]], str]] = []
-    for model, parsed in votes:
+    records = _run_panel(
+        prompt,
+        _ASK_QUESTION_SCHEMA,
+        ae_cfg=ae_cfg,
+        cwd=cwd,
+        agy_bin=agy_bin,
+        runner=runner,
+        high_stakes=False,
+    )
+    valid_records: list[tuple[str, str, str, Optional[tuple[tuple[int, tuple[str, ...]], ...]], str]] = []
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
+            continue
         verdict = str(parsed.get("verdict") or "").strip().lower()
-        if verdict == "needs_human":
-            valid_records.append((model, "needs_human", None, str(parsed.get("rationale") or "")))
+        risk = str(parsed.get("risk_level") or "low").strip().lower()
+        if risk not in ("low", "medium", "high"):
+            risk = "low"
+        if verdict in ("safety_veto", "needs_human"):
+            valid_records.append((model, verdict, risk, None, str(parsed.get("rationale") or "")))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
+        elif verdict == "uncertain":
+            valid_records.append((model, "uncertain", risk, None, str(parsed.get("rationale") or "")))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
         elif verdict == "auto_proceed":
             canon = _canonicalize_ask_selections(parsed, q_list)
             if canon is not None:
-                valid_records.append((model, "auto_proceed", canon, str(parsed.get("rationale") or "")))
+                valid_records.append((model, "auto_proceed", risk, canon, str(parsed.get("rationale") or "")))
+                panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
+            else:
+                panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_selections"})
+        else:
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
 
+    if any(v in ("safety_veto", "needs_human") or r == "high" for _, v, r, _, _ in valid_records):
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
     if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
-    if any(v == "needs_human" for _, v, _, _ in valid_records):
-        return {"status": "needs_human", "reason": "panel_veto"}
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
 
-    counts = Counter(canon for _, v, canon, _ in valid_records if v == "auto_proceed" and canon is not None)
+    auto_records = [rec for rec in valid_records if rec[1] == "auto_proceed" and rec[3] is not None]
+    uncertain_count = sum(1 for _, v, _, _, _ in valid_records if v == "uncertain")
+    counts = Counter(rec[3] for rec in auto_records)
+    if counts:
+        winner, top_count = counts.most_common(1)[0]
+        if top_count > len(valid_records) / 2 and top_count >= ae_cfg.panel_min_votes:
+            selections = [
+                {
+                    "question_index": idx,
+                    "question": str(q_list[idx].get("question") or ""),
+                    "selected_options": list(opts),
+                }
+                for idx, opts in winner
+            ]
+            rationale = next((rec[4] for rec in auto_records if rec[3] == winner and rec[4]), "")
+            return {
+                "status": "auto_proceed",
+                "stage": "panel",
+                "selections": selections,
+                "summary": f"stage=panel({top_count}/{len(valid_records)})",
+                "rationale": rationale[:240],
+                "panel_votes": panel_votes,
+            }
+
+    if ae_cfg.arbiter_enabled and uncertain_count >= 1 and len(auto_records) >= 1:
+        votes_summary = [
+            {
+                "model": m,
+                "verdict": v,
+                "risk_level": r,
+                "selections": [{"question_index": idx, "selected_options": list(opts)} for idx, opts in (c or ())],
+                "rationale": rat[:200],
+            }
+            for m, v, r, c, rat in valid_records
+        ]
+        return _run_arbiter_ask(
+            q_list,
+            context,
+            votes_summary,
+            ae_cfg=ae_cfg,
+            cwd=cwd,
+            agy_bin=agy_bin,
+            runner=runner,
+            panel_votes=panel_votes,
+        )
+
     if not counts:
-        return {"status": "needs_human", "reason": "panel_no_consensus"}
-    winner, top_count = counts.most_common(1)[0]
-    if top_count <= len(valid_records) / 2 or top_count < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_disagreement"}
-
-    selections = [
-        {
-            "question_index": idx,
-            "question": str(q_list[idx].get("question") or ""),
-            "selected_options": list(opts),
-        }
-        for idx, opts in winner
-    ]
-    rationale = next((r for _, v, c, r in valid_records if v == "auto_proceed" and c == winner and r), "")
-    summary = f"stage=panel({top_count}/{len(valid_records)})"
-    return {
-        "status": "auto_proceed",
-        "stage": "panel",
-        "selections": selections,
-        "summary": summary,
-        "rationale": rationale[:240],
-    }
+        return {"status": "needs_human", "reason": "panel_no_consensus", "panel_votes": panel_votes}
+    return {"status": "needs_human", "reason": "panel_disagreement", "panel_votes": panel_votes}
 
 
 def _normalize_answer_key(raw: str) -> str:
     return _ANSWER_KEY_RE.sub("_", str(raw or "").strip().lower()).strip("_")
+
+
+def _run_arbiter_stop(
+    context: str,
+    votes_summary: list[dict[str, Any]],
+    *,
+    ae_cfg: ProceedConfig,
+    cwd: Optional[Path],
+    agy_bin: Optional[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+    panel_votes: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    votes_out = list(panel_votes or [])
+    resolved = resolve_agy_bin(agy_bin)
+    if not resolved:
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_unavailable", "panel_votes": votes_out}
+    prompt = (
+        "You are the flagship non-interactive, no-tools Stage 2.5 Arbiter resolving a non-safety-vetoed `Stop` panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
+        "Check whether the panel's `auto_proceed` answers semantically agree on one safe, reversible course "
+        "(including executing ONLY the safe local/worktree parts first when a prompt also mentions an optional or "
+        "deferred human-only item without crossing hard owner boundaries).\n"
+        "Return verdict='safety_veto' or 'needs_human' if it crosses any owner boundary or is genuinely split.\n"
+        "Return verdict='auto_proceed' with agrees_semantically=true and concise `answer_text` ONLY if safe and aligned.\n\n"
+        f"Panel Votes:\n{json.dumps(votes_summary, indent=2)}\n\n"
+        f"Context:\n{context}"
+    )
+    _, parsed, arb_error = _run_panel_model(
+        ae_cfg.arbiter_model,
+        prompt,
+        _ARBITER_STOP_SCHEMA,
+        agy_bin=resolved,
+        timeout_seconds=ae_cfg.panel_timeout_seconds,
+        cwd=cwd,
+        runner=runner,
+    )
+    if not parsed:
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "failed", "detail": arb_error or "no_output"})
+        return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_failed", "panel_votes": votes_out}
+    verdict = str(parsed.get("verdict") or "").strip().lower()
+    agrees = parsed.get("agrees_semantically") is True
+    ans_text = str(parsed.get("answer_text") or "").strip()
+    if verdict == "auto_proceed" and agrees and ans_text:
+        votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": "auto_proceed"})
+        return {
+            "status": "auto_proceed",
+            "stage": "arbiter",
+            "answer_text": ans_text[:400],
+            "summary": f"stage=arbiter({ae_cfg.arbiter_model})",
+            "panel_votes": votes_out,
+        }
+    votes_out.append({"model": ae_cfg.arbiter_model, "role": "arbiter", "status": "voted", "verdict": verdict or "unknown"})
+    return {"status": "needs_human", "stage": "arbiter", "reason": "arbiter_veto", "panel_votes": votes_out}
 
 
 def _stage2_stop_question(
@@ -1385,51 +2375,102 @@ def _stage2_stop_question(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model proceed panel.\n"
+        "You are one member of a non-interactive, no-tools multi-model proceed panel.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Inspect the end of an assistant turn and decide:\n"
         "- verdict='not_a_question' if the turn is a finished answer/report not asking the user to decide.\n"
-        "- verdict='needs_human' if it crosses any hard owner boundary (push, merge to main, live reload, "
-        "secrets, destructive deletion, billing/paid API) or requires subjective human input.\n"
-        "- verdict='auto_proceed' ONLY if it is a safe, bounded question/confirmation that can be answered "
-        "deterministically using recommended defaults and repo rules. Provide a short normalized `answer_key` "
-        "(lowercase snake_case summarizing the choice, e.g. 'proceed_recommended' or 'option_a') and concise `answer_text`.\n\n"
+        "- verdict='safety_veto' (with risk_level='high') if it crosses any hard owner boundary "
+        "(push, merge to main, live reload, secrets, destructive deletion, billing/paid API).\n"
+        "- verdict='needs_human' if ALL pending work strictly requires subjective human input or owner-only data.\n"
+        "- verdict='uncertain' (NOT safety_veto) if reversible/safe but ambiguous.\n"
+        "- verdict='auto_proceed' if safe and deterministic using recommended defaults, preferences, and repo rules. "
+        "If the turn bundles safe, reversible local/worktree work with an optional or later human-only item "
+        "(and does NOT cross a hard owner boundary), return verdict='auto_proceed', "
+        "answer_key='partial_proceed_safe_only', and an answer_text instructing the agent to complete ONLY the safe "
+        "local/worktree/verification work first and pause afterward for any remaining human-only items. "
+        f"Set `answer_key` to one of {list(_STOP_ANSWER_KEYS)} and provide concise `answer_text`.\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(prompt, _STOP_QUESTION_SCHEMA, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
-    valid_records: list[tuple[str, str, str, str]] = []
-    for model, parsed in votes:
-        verdict = str(parsed.get("verdict") or "").strip().lower()
-        if verdict not in ("auto_proceed", "needs_human", "not_a_question"):
+    records = _run_panel(
+        prompt,
+        _STOP_QUESTION_SCHEMA,
+        ae_cfg=ae_cfg,
+        cwd=cwd,
+        agy_bin=agy_bin,
+        runner=runner,
+        high_stakes=False,
+    )
+    valid_records: list[tuple[str, str, str, str, str, str]] = []
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
             continue
+        verdict = str(parsed.get("verdict") or "").strip().lower()
+        if verdict not in ("auto_proceed", "safety_veto", "uncertain", "needs_human", "not_a_question"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
+            continue
+        risk = str(parsed.get("risk_level") or "low").strip().lower()
+        if risk not in ("low", "medium", "high"):
+            risk = "low"
+        rationale = str(parsed.get("rationale") or "")
         if verdict == "auto_proceed":
             ans_key = _normalize_answer_key(str(parsed.get("answer_key") or ""))
             ans_text = str(parsed.get("answer_text") or "").strip()
             if not ans_key or not ans_text:
+                panel_votes.append({"model": model, "status": "invalid_vote", "detail": "missing_answer_fields"})
                 continue
-            valid_records.append((model, verdict, ans_key, ans_text))
+            valid_records.append((model, verdict, risk, ans_key, ans_text, rationale))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk, "answer_key": ans_key})
         else:
-            valid_records.append((model, verdict, "", ""))
+            valid_records.append((model, verdict, risk, "", "", rationale))
+            panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
 
+    if any(v in ("safety_veto", "needs_human") or r == "high" for _, v, r, _, _, _ in valid_records):
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
     if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
-    if any(v == "needs_human" for _, v, _, _ in valid_records):
-        return {"status": "needs_human", "reason": "panel_veto"}
-    if any(v == "not_a_question" for _, v, _, _ in valid_records):
-        return {"status": "not_a_question", "reason": "panel_not_a_question"}
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
+    if any(v == "not_a_question" for _, v, _, _, _, _ in valid_records):
+        return {"status": "not_a_question", "reason": "panel_not_a_question", "panel_votes": panel_votes}
 
-    counts = Counter(k for _, v, k, _ in valid_records if v == "auto_proceed")
+    auto_records = [rec for rec in valid_records if rec[1] == "auto_proceed"]
+    uncertain_count = sum(1 for _, v, _, _, _, _ in valid_records if v == "uncertain")
+    counts = Counter(rec[3] for rec in auto_records)
+    if counts:
+        winner_key, top_count = counts.most_common(1)[0]
+        if top_count > len(valid_records) / 2 and top_count >= ae_cfg.panel_min_votes:
+            winner_text = next(rec[4] for rec in auto_records if rec[3] == winner_key and rec[4])
+            return {
+                "status": "auto_proceed",
+                "stage": "panel",
+                "answer_text": winner_text[:400],
+                "summary": f"stage=panel({top_count}/{len(valid_records)})",
+                "panel_votes": panel_votes,
+            }
+
+    if ae_cfg.arbiter_enabled and (
+        len(auto_records) >= ae_cfg.panel_min_votes
+        or (len(auto_records) >= 1 and uncertain_count >= 1)
+    ):
+        votes_summary = [
+            {"model": m, "verdict": v, "risk_level": r, "answer_key": k, "answer_text": t[:240], "rationale": rat[:180]}
+            for m, v, r, k, t, rat in valid_records
+        ]
+        return _run_arbiter_stop(
+            context,
+            votes_summary,
+            ae_cfg=ae_cfg,
+            cwd=cwd,
+            agy_bin=agy_bin,
+            runner=runner,
+            panel_votes=panel_votes,
+        )
+
     if not counts:
-        return {"status": "needs_human", "reason": "panel_no_consensus"}
-    winner_key, top_count = counts.most_common(1)[0]
-    if top_count <= len(valid_records) / 2 or top_count < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_disagreement"}
-    winner_text = next(t for _, v, k, t in valid_records if v == "auto_proceed" and k == winner_key and t)
-    return {
-        "status": "auto_proceed",
-        "stage": "panel",
-        "answer_text": winner_text[:400],
-        "summary": f"stage=panel({top_count}/{len(valid_records)})",
-    }
+        return {"status": "needs_human", "reason": "panel_no_consensus", "panel_votes": panel_votes}
+    return {"status": "needs_human", "reason": "panel_disagreement", "panel_votes": panel_votes}
 
 
 def _stage2_command(
@@ -1441,29 +2482,51 @@ def _stage2_command(
     runner: Callable[..., subprocess.CompletedProcess],
 ) -> dict[str, Any]:
     prompt = (
-        "You are one member of a read-only multi-model safety panel evaluating a borderline shell command.\n"
+        "You are one member of a non-interactive, no-tools multi-model safety panel evaluating a borderline shell command.\n"
+        f"{_PANEL_NO_TOOLS_INSTRUCTION}\n"
         "Return verdict='allow' and risk_level='low' ONLY if the command is strictly safe, reversible, "
         "read-only or local dev/test scoped, with zero external mutation, zero secret access, and zero "
         "destructive side effects. Otherwise return verdict='ask' with the appropriate risk_level.\n\n"
         f"Context:\n{context}"
     )
-    votes = _run_panel(prompt, _COMMAND_SCHEMA, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
+    records = _run_panel(
+        prompt,
+        _COMMAND_SCHEMA,
+        ae_cfg=ae_cfg,
+        cwd=cwd,
+        agy_bin=agy_bin,
+        runner=runner,
+        high_stakes=True,
+    )
     valid_records: list[tuple[str, str, str]] = []
-    for model, parsed in votes:
+    panel_votes: list[dict[str, Any]] = []
+    for rec in records:
+        model = rec["model"]
+        parsed = rec["parsed"]
+        if parsed is None:
+            panel_votes.append({"model": model, "status": "failed", "detail": rec.get("error") or "no_output"})
+            continue
         verdict = str(parsed.get("verdict") or "").strip().lower()
         risk = str(parsed.get("risk_level") or "").strip().lower()
-        if verdict in ("allow", "ask") and risk in ("low", "medium", "high"):
-            valid_records.append((model, verdict, risk))
+        if verdict not in ("allow", "ask"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_verdict"})
+            continue
+        if risk not in ("low", "medium", "high"):
+            panel_votes.append({"model": model, "status": "invalid_vote", "detail": "invalid_risk_level"})
+            continue
+        valid_records.append((model, verdict, risk))
+        panel_votes.append({"model": model, "status": "voted", "verdict": verdict, "risk_level": risk})
 
+    if any(v != "allow" or r != "low" for _, v, r in valid_records):
+        return {"status": "needs_human", "reason": "panel_veto", "panel_votes": panel_votes}
     if len(valid_records) < ae_cfg.panel_min_votes:
-        return {"status": "needs_human", "reason": "panel_quorum_not_met"}
-    if all(v == "allow" and r == "low" for _, v, r in valid_records):
-        return {
-            "status": "auto_proceed",
-            "stage": "panel",
-            "summary": f"stage=panel({len(valid_records)}/{len(valid_records)}, unanimous_low)",
-        }
-    return {"status": "needs_human", "reason": "panel_veto"}
+        return {"status": "needs_human", "reason": "panel_quorum_not_met", "panel_votes": panel_votes}
+    return {
+        "status": "auto_proceed",
+        "stage": "panel",
+        "summary": f"stage=panel({len(valid_records)}/{len(valid_records)}, unanimous_low)",
+        "panel_votes": panel_votes,
+    }
 
 
 def _resolve_configs(
@@ -1505,6 +2568,231 @@ def _format_ask_reason(result: dict[str, Any]) -> str:
     )
 
 
+def evaluate_review_packet_auto_ship(
+    payload: dict[str, Any],
+    last_assistant: str,
+    *,
+    cwd: Optional[Path],
+    cfg: Optional[ProjectConfig],
+    ae_cfg: ProceedConfig,
+    dec_cfg: DecisionsConfig,
+    api_key: Optional[str] = None,
+    config_path: Optional[Path] = None,
+    transport: Optional[decisions.TransportFn] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> Optional[dict[str, Any]]:
+    """Verify all deterministic Tier 2/3 safety gates before auto-continuing a Review Packet."""
+    if not (ae_cfg.auto_ship_review_packets and cfg is not None and cfg.repo and cwd is not None):
+        return None
+    repo_root, from_text = _resolve_review_packet_worktree(cwd, last_assistant, cfg)
+    if repo_root is None:
+        return None
+    wt_flag = f" --worktree {repo_root}" if from_text else ""
+    for_review_cmd = f"~/Projects/dev-infra/bin/devkit ship-pr --for-review{wt_flag}"
+    cleanup_cmd = f"~/Projects/dev-infra/bin/devkit ship-pr{wt_flag} --cleanup-worktree"
+
+    br_proc = runner(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
+    if not branch or branch in ("HEAD", cfg.default_branch):
+        return None
+
+    dirty_proc = runner(
+        ["git", "status", "--porcelain"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if dirty_proc.returncode != 0 or (dirty_proc.stdout or "").strip():
+        return None
+
+    base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+    check_base = runner(
+        ["git", "rev-parse", "--verify", "--quiet", base_ref],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if check_base.returncode != 0:
+        base_ref = cfg.default_branch
+        check_local = runner(
+            ["git", "rev-parse", "--verify", "--quiet", base_ref],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if check_local.returncode != 0:
+            return None
+
+    ahead_proc = runner(
+        ["git", "rev-list", "--count", f"{base_ref}..HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if ahead_proc.returncode != 0:
+        return None
+    try:
+        ahead = int((ahead_proc.stdout or "").strip())
+    except ValueError:
+        return None
+    if ahead < 1:
+        return None
+
+    local_head_proc = runner(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    remote_head_proc = runner(
+        ["git", "rev-parse", "--verify", "--quiet", f"{cfg.ops.remote}/{branch}"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    local_head = (local_head_proc.stdout or "").strip() if local_head_proc.returncode == 0 else ""
+    remote_head = (remote_head_proc.stdout or "").strip() if remote_head_proc.returncode == 0 else ""
+    if local_head and remote_head and local_head == remote_head:
+        return {"status": "already_pushed", "branch": branch}
+
+    names_proc = runner(
+        ["git", "diff", "--name-only", f"{base_ref}..HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    numstat_proc = runner(
+        ["git", "diff", "--numstat", f"{base_ref}..HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    diff_proc = runner(
+        ["git", "diff", f"{base_ref}..HEAD"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if names_proc.returncode != 0 or numstat_proc.returncode != 0 or diff_proc.returncode != 0:
+        return None
+
+    changed_files = [line.strip() for line in (names_proc.stdout or "").splitlines() if line.strip()]
+    if not changed_files:
+        return None
+    test_prefixes = cfg.autofix.test_path_prefixes
+    non_test_loc = 0
+    for line in (numstat_proc.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, rel = parts[0], parts[1], parts[2]
+        if any(rel.startswith(pfx) for pfx in test_prefixes):
+            continue
+        if add_s.isdigit():
+            non_test_loc += int(add_s)
+        if del_s.isdigit():
+            non_test_loc += int(del_s)
+    pr_diff = diff_proc.stdout or ""
+
+    if commit_safety.scan_git_range(repo_root, f"{base_ref}..HEAD", cfg=cfg):
+        return None
+
+    hazards = tier1_safety.scan_tier1_hazards(changed_files, pr_diff, [], non_test_loc, cfg)
+    has_hazards = bool(
+        hazards.get("triggers") or hazards.get("hard_blocks") or hazards.get("block_and_fix_hazards")
+    )
+    tier = reviewer_worker.classify_pr_risk_tier(changed_files, non_test_loc, [], cfg)
+    clean_tier23 = (
+        not has_hazards
+        and tier in (2, 3)
+        and cfg.autofix.auto_ship_enabled_for_tier(tier)
+    )
+    if clean_tier23 and ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
+        sem_gate = decisions.evaluate_pr_safety_gate(
+            cfg,
+            pr_title=branch,
+            pr_diff=pr_diff,
+            changed_files=changed_files,
+            api_key=api_key,
+            config_path=config_path,
+            transport=transport,
+        )
+        if isinstance(sem_gate, dict) and sem_gate.get("upgrade_to_tier1") is True:
+            clean_tier23 = False
+
+    if cfg.guards.allow_for_review_handoff:
+        if clean_tier23:
+            return {
+                "status": "auto_proceed",
+                "mode": "for_review",
+                "tier": tier,
+                "changed_files": changed_files,
+                "non_test_loc": non_test_loc,
+                "branch": branch,
+                "worktree": str(repo_root),
+                "command": for_review_cmd,
+                "reason": (
+                    f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC, 0 hazards] "
+                    f"Review Packet cleared deterministic Tier {tier} safety gates (`allow_for_review_handoff=true`). "
+                    f"Hand off the verified branch via `{for_review_cmd}` "
+                    "(opens/reuses Draft PR labeled `review:needed` with no `/ship`; CI + `devkit reviewer` will verify and auto-merge) "
+                    "and report the PR URL."
+                ),
+            }
+        return {
+            "status": "auto_proceed",
+            "mode": "for_review",
+            "tier": tier,
+            "changed_files": changed_files,
+            "non_test_loc": non_test_loc,
+            "branch": branch,
+            "worktree": str(repo_root),
+            "command": for_review_cmd,
+            "reason": (
+                f"[devkit-proceed | for-review | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC] "
+                "Review Packet is commit-safety clean in a linked worktree (`allow_for_review_handoff=true`). "
+                f"Hand off the verified branch via `{for_review_cmd}` "
+                "(opens/reuses Draft PR labeled `review:needed` with no `/ship` so CI + `devkit reviewer` + `tier1_safety` evaluate it) "
+                "and report the PR URL."
+            ),
+        }
+
+    if not clean_tier23:
+        return None
+
+    return {
+        "status": "auto_proceed",
+        "mode": "cleanup_worktree",
+        "tier": tier,
+        "changed_files": changed_files,
+        "non_test_loc": non_test_loc,
+        "branch": branch,
+        "worktree": str(repo_root),
+        "command": cleanup_cmd,
+        "reason": (
+            f"[devkit-proceed | auto-ship | tier={tier}, {len(changed_files)} file(s), {non_test_loc} LOC, 0 hazards] "
+            f"Review Packet cleared deterministic Tier {tier} safety gates. "
+            f"Open the PR via `{cleanup_cmd}` "
+            "(without posting owner `/ship`; let CI + `devkit reviewer` verify and auto-merge) and report the PR URL."
+        ),
+    }
+
+
 def evaluate_ask_question_hook(
     payload: dict[str, Any],
     *,
@@ -1517,6 +2805,8 @@ def evaluate_ask_question_hook(
     transport: Optional[decisions.TransportFn] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     agy_bin: Optional[str] = None,
+    notify_fn: Optional[Callable[..., Any]] = None,
+    now: Optional[float] = None,
 ) -> dict[str, Any]:
     """PreToolUse handler for `ask_question`. Returns deny+reason to auto-answer, allow to prompt user."""
     disabled, _ = is_proceed_disabled()
@@ -1542,19 +2832,32 @@ def evaluate_ask_question_hook(
     if not (ae_cfg.enabled and ae_cfg.enable_ask_question):
         return {"decision": "allow"}
 
+    first_q = str(q_list[0].get("question") or "Pending question")
     # Stage 0: Explicit user pause request and hard owner boundaries in questions/options text.
     if has_explicit_pause_request(str(payload.get("lastUserInput") or "")) is not None:
+        _maybe_notify_escalation(
+            payload, cfg=cfg, ae_cfg=ae_cfg, reason="explicit_pause", summary=first_q, notify_fn=notify_fn, now=now
+        )
         return {"decision": "allow"}
     q_text = json.dumps(q_list)
-    if has_hard_owner_boundary_text(q_text) is not None:
+    boundary = has_hard_owner_boundary_text(q_text)
+    if boundary is not None:
+        _maybe_notify_escalation(
+            payload, cfg=cfg, ae_cfg=ae_cfg, reason=f"owner_boundary:{boundary}", summary=first_q, notify_fn=notify_fn, now=now
+        )
         return {"decision": "allow"}
 
     tx = extract_transcript_context(payload.get("transcriptPath"), max_chars=ae_cfg.max_transcript_chars)
     proj_ctx = load_project_context(cwd)
-    context = (
+    prefs = load_preferences_context(ae_cfg, cfg)
+    prefs_block = f"Standing Owner Preferences:\n{prefs}\n\n" if prefs else ""
+    context = _sanitize_context_paths(
+        f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}\n\n"
-        f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}"
+        f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}",
+        cfg,
+        cwd=cwd,
     )
     if not _is_content_safe(context, cfg):
         return {"decision": "allow"}
@@ -1572,15 +2875,21 @@ def evaluate_ask_question_hook(
             transport=transport,
         )
         if s1["status"] == "needs_human":
+            _maybe_notify_escalation(
+                payload, cfg=cfg, ae_cfg=ae_cfg, reason=str(s1.get("reason") or "needs_human"), summary=first_q, notify_fn=notify_fn, now=now
+            )
             return {"decision": "allow"}
         if s1["status"] == "auto_proceed":
             return {"decision": "deny", "reason": _format_ask_reason(s1)}
 
-    # Stage 2: Parallel multi-model panel consensus.
+    # Stage 2: Parallel multi-model panel consensus (+ Stage 2.5 Arbiter).
     if ae_cfg.panel_enabled:
         s2 = _stage2_ask_question(q_list, context, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
         if s2["status"] == "auto_proceed":
             return {"decision": "deny", "reason": _format_ask_reason(s2)}
+        _maybe_notify_escalation(
+            payload, cfg=cfg, ae_cfg=ae_cfg, reason=str(s2.get("reason") or "needs_human"), summary=first_q, notify_fn=notify_fn, now=now
+        )
 
     return {"decision": "allow"}
 
@@ -1597,8 +2906,10 @@ def evaluate_stop_hook(
     transport: Optional[decisions.TransportFn] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     agy_bin: Optional[str] = None,
+    notify_fn: Optional[Callable[..., Any]] = None,
+    now: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Stop hook handler for plain-text questions. Returns continue+reason or {} to stop."""
+    """Stop hook handler for plain-text questions and Tier 2/3 Review Packets."""
     disabled, _ = is_proceed_disabled()
     if disabled or _is_conversation_paused(payload):
         return {}
@@ -1620,27 +2931,61 @@ def evaluate_stop_hook(
     if has_explicit_pause_request(str(payload.get("lastUserInput") or "")) is not None:
         return {}
 
+    tx = extract_transcript_context(payload.get("transcriptPath"), max_chars=ae_cfg.max_transcript_chars)
+    last_assistant = tx["last_assistant_text"]
+    tail_summary = last_assistant[-180:]
+
     # Anti-loop caps.
     exec_num = int(payload.get("executionNum") or 0)
-    if exec_num >= ae_cfg.max_continuations_per_turn:
-        return {}
     state_path = _state_file_path(payload)
     t_key = _turn_key(payload)
     used_count = _read_turn_count(state_path, t_key)
-    if used_count >= ae_cfg.max_continuations_per_turn:
+    is_rp = has_only_review_packet_boundary(last_assistant[-_REVIEW_PACKET_SCAN_CHARS:])
+    if exec_num >= ae_cfg.max_continuations_per_turn or used_count >= ae_cfg.max_continuations_per_turn:
+        if is_rp or looks_like_question(last_assistant):
+            _maybe_notify_escalation(
+                payload, cfg=cfg, ae_cfg=ae_cfg, reason="continuation_cap", summary=tail_summary, notify_fn=notify_fn, now=now
+            )
         return {}
 
-    tx = extract_transcript_context(payload.get("transcriptPath"), max_chars=ae_cfg.max_transcript_chars)
-    last_assistant = tx["last_assistant_text"]
+    # Upgrade #2: Risk-tier-aware Review Packet auto-ship for clean Tier 2/3 worktrees.
+    if is_rp:
+        auto_ship = evaluate_review_packet_auto_ship(
+            payload,
+            last_assistant,
+            cwd=cwd,
+            cfg=cfg,
+            ae_cfg=ae_cfg,
+            dec_cfg=dec_cfg,
+            api_key=api_key,
+            config_path=config_path,
+            transport=transport,
+            runner=runner,
+        )
+        if auto_ship is not None:
+            if auto_ship.get("status") == "already_pushed":
+                return {}
+            _write_turn_count(state_path, t_key, used_count + 1)
+            return {"decision": "continue", "reason": auto_ship["reason"]}
+        _maybe_notify_escalation(
+            payload, cfg=cfg, ae_cfg=ae_cfg, reason="review_packet_owner_gate", summary=tail_summary, notify_fn=notify_fn, now=now
+        )
+        return {}
+
     if not looks_like_question(last_assistant):
         return {}
 
     proj_ctx = load_project_context(cwd)
+    prefs = load_preferences_context(ae_cfg, cfg)
+    prefs_block = f"Standing Owner Preferences:\n{prefs}\n\n" if prefs else ""
     tail_msg = last_assistant[-4000:]
-    context = (
+    context = _sanitize_context_paths(
+        f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}\n\n"
-        f"Last Assistant Message:\n{tail_msg}"
+        f"Last Assistant Message:\n{tail_msg}",
+        cfg,
+        cwd=cwd,
     )
     if not _is_content_safe(context, cfg):
         return {}
@@ -1656,7 +3001,12 @@ def evaluate_stop_hook(
             config_path=config_path,
             transport=transport,
         )
-        if s1["status"] in ("not_a_question", "needs_human"):
+        if s1["status"] == "not_a_question":
+            return {}
+        if s1["status"] == "needs_human":
+            _maybe_notify_escalation(
+                payload, cfg=cfg, ae_cfg=ae_cfg, reason="stage1_needs_human", summary=tail_summary, notify_fn=notify_fn, now=now
+            )
             return {}
         if s1["status"] == "auto_proceed":
             decision_out = s1
@@ -1665,6 +3015,13 @@ def evaluate_stop_hook(
         s2 = _stage2_stop_question(context, ae_cfg=ae_cfg, cwd=cwd, agy_bin=agy_bin, runner=runner)
         if s2["status"] == "auto_proceed":
             decision_out = s2
+        elif s2["status"] == "not_a_question":
+            return {}
+        else:
+            _maybe_notify_escalation(
+                payload, cfg=cfg, ae_cfg=ae_cfg, reason=str(s2.get("reason") or "needs_human"), summary=tail_summary, notify_fn=notify_fn, now=now
+            )
+            return {}
 
     if decision_out is None:
         return {}
@@ -1714,14 +3071,17 @@ def evaluate_borderline_command(
     if blocked:
         return False, block_reason
 
-    context = (
+    context = _sanitize_context_paths(
         f"Command: {command}\n"
         f"In linked worktree: {in_worktree}\n"
         f"Working directory: {eff_cwd or 'unknown'}\n"
-        f"Last user input: {str(payload.get('lastUserInput') or '')[:1000]}"
+        f"Last user input: {str(payload.get('lastUserInput') or '')[:1000]}",
+        loaded_cfg,
+        cwd=eff_cwd,
     )
-    if not _is_content_safe(context, loaded_cfg):
-        return False, "Command context failed commit-safety scan"
+    blocked_rules = _scan_content_rules(context, loaded_cfg)
+    if blocked_rules:
+        return False, f"Command context failed commit-safety scan ({','.join(blocked_rules)})"
 
     if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_command(
@@ -1742,6 +3102,7 @@ def evaluate_borderline_command(
         s2 = _stage2_command(context, ae_cfg=ae_cfg, cwd=eff_cwd, agy_bin=agy_bin, runner=runner)
         if s2["status"] == "auto_proceed":
             return True, f"[devkit-proceed | {s2['summary']}] Allowed borderline command"
+        return False, f"Escalated to owner approval ({s2.get('reason', 'panel')})"
 
     return False, "Escalated to owner approval"
 
@@ -1776,6 +3137,7 @@ def evaluate_on_demand(
     is_multi_select: bool = False,
     transcript_path: Optional[str] = None,
     hint: str = "",
+    owner_approved: bool = False,
     cwd: Optional[Path] = None,
     cfg_override: Optional[ProjectConfig] = None,
     proceed_override: Optional[ProceedConfig] = None,
@@ -1787,7 +3149,7 @@ def evaluate_on_demand(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     agy_bin: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Run explicit on-demand Hybrid 3-Stage evaluation (never bypasses recursion guard or Stage 0)."""
+    """Run explicit on-demand Hybrid 3-Stage evaluation (never bypasses recursion guard or commit-safety)."""
     if _is_recursion_active():
         return {"ok": False, "verdict": "needs_human", "stage": "stage0", "reason": "recursion_guard"}
 
@@ -1799,17 +3161,152 @@ def evaluate_on_demand(
         host_defaults_path=host_defaults_path,
     )
     tx = extract_transcript_context(transcript_path, max_chars=ae_cfg.max_transcript_chars)
-    eff_question = str(question or "").strip() or tx["last_assistant_text"].strip()
+    last_assistant = tx["last_assistant_text"].strip()
+    eff_question = str(question or "").strip() or last_assistant
     opt_list = [str(o).strip() for o in (options or ()) if str(o).strip()]
     if not eff_question and not opt_list:
         return {"ok": False, "verdict": "needs_human", "stage": "stage0", "reason": "empty_question"}
 
-    boundary_hit = has_hard_owner_boundary_text(f"{eff_question}\n{json.dumps(opt_list)}")
+    combined_prompt_text = f"{eff_question}\n{json.dumps(opt_list)}"
+    boundary_hit = has_hard_owner_boundary_text(combined_prompt_text)
+    la_tail = last_assistant[-_REVIEW_PACKET_SCAN_CHARS:]
+    eff_q_tail = eff_question[-_REVIEW_PACKET_SCAN_CHARS:]
+    is_rp_prompt = has_only_review_packet_boundary(eff_q_tail) or has_only_review_packet_boundary(la_tail)
+    eff_hint = str(hint or "").strip() or str(tx.get("last_user_proceed_hint") or "").strip()
+    eff_owner_approved = bool(owner_approved or tx.get("last_user_owner_proceed"))
+    if has_explicit_pause_request(hint) is not None or _has_owner_proceed_negation(hint):
+        eff_owner_approved = False
+
+    if eff_owner_approved and (boundary_hit is not None or is_rp_prompt):
+        sanitized_prompt = _sanitize_context_paths(combined_prompt_text, cfg, cwd=cwd)
+        blocked_rules = _scan_content_rules(sanitized_prompt, cfg)
+        if blocked_rules:
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "stage0",
+                "reason": _format_commit_safety_reason(blocked_rules),
+                "commit_safety_rules": list(blocked_rules),
+            }
+        if len(opt_list) >= 2:
+            matched_opts: list[str] = []
+            if eff_hint:
+                low_hint = eff_hint.lower()
+                matched_opts = [opt for opt in opt_list if low_hint in opt.lower()]
+            if len(matched_opts) != 1:
+                matched_opts = [opt for opt in opt_list if "(recommended)" in opt.lower()]
+            if len(matched_opts) == 1:
+                chosen = matched_opts[0]
+                selections = [
+                    {
+                        "question_index": 0,
+                        "question": eff_question or "Select the best option.",
+                        "selected_options": [chosen],
+                    }
+                ]
+                return {
+                    "ok": True,
+                    "verdict": "auto_proceed",
+                    "stage": "owner_approval",
+                    "summary": "owner_approval:option",
+                    "selections": selections,
+                    "reason": (
+                        f"[devkit-proceed | owner_approval:option] Explicit owner approval granted. "
+                        f"Selected: {chosen}. Execute without asking again."
+                    ),
+                }
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "owner_approval",
+                "reason": "ambiguous_boundary_options",
+            }
+        is_pr_boundary = (
+            boundary_hit in _REVIEW_PACKET_ALLOWED_BOUNDARIES
+            or (boundary_hit is None and is_rp_prompt)
+        )
+        if is_pr_boundary and cfg is not None:
+            rp_source_text = f"{la_tail}\n{eff_q_tail}"
+            ship_res = _evaluate_owner_approved_ship_worktrees(
+                cwd,
+                rp_source_text,
+                cfg,
+                hint=eff_hint,
+                runner=runner,
+            )
+            if ship_res is not None:
+                return ship_res
+        hint_suffix = f" (scope: {eff_hint})" if eff_hint else ""
+        boundary_label = boundary_hit or "review_packet_gate"
+        return {
+            "ok": True,
+            "verdict": "auto_proceed",
+            "stage": "owner_approval",
+            "mode": "approve_pending",
+            "boundary": boundary_label,
+            "hint": eff_hint or None,
+            "summary": f"owner_approval:{boundary_label}",
+            "answer_text": f"Approved{hint_suffix}: execute the pending action(s) directly.",
+            "reason": (
+                f"[devkit-proceed | owner_approval:{boundary_label}] Explicit owner approval granted{hint_suffix}. "
+                "Execute the pending approved action(s) directly (including posting `/ship` via "
+                "`gh pr comment <pr> --repo <owner/repo> --body /ship` or running "
+                "`devkit ship-pr --ship --cleanup-worktree [--worktree <path>]` for already-pushed "
+                "`--for-review` PR(s), or executing the presented gated command), "
+                "while preserving `commit-safety` (0 findings) and primary-checkout hygiene."
+            ),
+        }
+
+    if (
+        has_explicit_pause_request(hint) is None
+        and _has_only_allowed_rp_boundaries(combined_prompt_text)
+    ):
+        rp_candidates: list[str] = []
+        if has_only_review_packet_boundary(eff_q_tail):
+            rp_candidates.append(eff_q_tail)
+        if la_tail and la_tail not in rp_candidates and has_only_review_packet_boundary(la_tail):
+            rp_candidates.append(la_tail)
+        for rp_candidate in rp_candidates:
+            auto_ship = evaluate_review_packet_auto_ship(
+                {},
+                rp_candidate,
+                cwd=cwd,
+                cfg=cfg,
+                ae_cfg=ae_cfg,
+                dec_cfg=dec_cfg,
+                api_key=api_key,
+                config_path=config_path,
+                transport=transport,
+                runner=runner,
+            )
+            if auto_ship is not None:
+                if auto_ship.get("status") == "already_pushed":
+                    return {
+                        "ok": True,
+                        "verdict": "needs_human",
+                        "stage": "stage0",
+                        "reason": "review_packet_already_pushed",
+                    }
+                return {
+                    "ok": True,
+                    "verdict": "auto_proceed",
+                    "stage": "review_packet_handoff",
+                    "mode": auto_ship["mode"],
+                    "tier": auto_ship["tier"],
+                    "branch": auto_ship["branch"],
+                    "worktree": auto_ship.get("worktree"),
+                    "summary": f"review_packet:{auto_ship['mode']}:tier{auto_ship['tier']}",
+                    "answer_text": auto_ship["command"],
+                    "reason": auto_ship["reason"],
+                }
+
     if boundary_hit is not None:
         return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": f"owner_boundary:{boundary_hit}"}
 
     proj_ctx = load_project_context(cwd)
-    hint_block = f"\n\nOwner Hint:\n{hint.strip()}" if str(hint or "").strip() else ""
+    prefs = load_preferences_context(ae_cfg, cfg)
+    prefs_block = f"Standing Owner Preferences:\n{prefs}\n\n" if prefs else ""
+    hint_block = f"\n\nOwner Hint:\n{eff_hint}" if eff_hint else ""
     if len(opt_list) >= 2:
         q_list = [
             {
@@ -1818,13 +3315,23 @@ def evaluate_on_demand(
                 "is_multi_select": bool(is_multi_select),
             }
         ]
-        context = (
+        context = _sanitize_context_paths(
+            f"{prefs_block}"
             f"Project Context:\n{proj_ctx}\n\n"
             f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
-            f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}"
+            f"Pending ask_question Tool Args:\n{json.dumps(q_list, indent=2)}",
+            cfg,
+            cwd=cwd,
         )
-        if not _is_content_safe(context, cfg):
-            return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+        blocked_rules = _scan_content_rules(context, cfg)
+        if blocked_rules:
+            return {
+                "ok": True,
+                "verdict": "needs_human",
+                "stage": "stage0",
+                "reason": _format_commit_safety_reason(blocked_rules),
+                "commit_safety_rules": list(blocked_rules),
+            }
 
         if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
             s1 = _stage1_ask_question(
@@ -1864,23 +3371,35 @@ def evaluate_on_demand(
                     "summary": s2["summary"],
                     "selections": s2["selections"],
                     "reason": _format_ask_reason(s2),
+                    "panel_votes": s2.get("panel_votes", []),
                 }
             return {
                 "ok": True,
                 "verdict": "needs_human",
-                "stage": "panel",
+                "stage": s2.get("stage", "panel"),
                 "reason": s2.get("reason", "needs_human"),
+                "panel_votes": s2.get("panel_votes", []),
             }
         return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
 
     # Plain-text question branch (no >=2 options).
-    context = (
+    context = _sanitize_context_paths(
+        f"{prefs_block}"
         f"Project Context:\n{proj_ctx}\n\n"
         f"Recent Transcript:\n{tx['recent_context']}{hint_block}\n\n"
-        f"Last Assistant Message:\n{eff_question[-4000:]}"
+        f"Last Assistant Message:\n{eff_question[-4000:]}",
+        cfg,
+        cwd=cwd,
     )
-    if not _is_content_safe(context, cfg):
-        return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "commit_safety_blocked"}
+    blocked_rules = _scan_content_rules(context, cfg)
+    if blocked_rules:
+        return {
+            "ok": True,
+            "verdict": "needs_human",
+            "stage": "stage0",
+            "reason": _format_commit_safety_reason(blocked_rules),
+            "commit_safety_rules": list(blocked_rules),
+        }
 
     if ae_cfg.enable_stage1_decisions and dec_cfg.enabled:
         s1 = _stage1_stop_question(
@@ -1919,12 +3438,14 @@ def evaluate_on_demand(
                 "summary": s2["summary"],
                 "answer_text": s2["answer_text"],
                 "reason": f"[devkit-proceed | {s2['summary']}] Auto-selected answer: {s2['answer_text']} Proceed.",
+                "panel_votes": s2.get("panel_votes", []),
             }
         return {
             "ok": True,
             "verdict": "needs_human",
-            "stage": "panel",
+            "stage": s2.get("stage", "panel"),
             "reason": s2.get("reason", "needs_human"),
+            "panel_votes": s2.get("panel_votes", []),
         }
     return {"ok": True, "verdict": "needs_human", "stage": "stage0", "reason": "no_evaluator_available"}
 
@@ -1972,10 +3493,17 @@ def main_status(argv: Optional[Sequence[str]] = None) -> int:
                 "stage2_panel": {
                     "enabled": ae_cfg.panel_enabled,
                     "models": list(ae_cfg.panel_models),
+                    "fast_panel_models": list(_select_panel_models(ae_cfg, high_stakes=False)),
                     "timeout_seconds": ae_cfg.panel_timeout_seconds,
                     "min_votes": ae_cfg.panel_min_votes,
                     "agy_bin": resolve_agy_bin(),
                 },
+                "arbiter_enabled": ae_cfg.arbiter_enabled,
+                "arbiter_model": ae_cfg.arbiter_model,
+                "auto_ship_review_packets": ae_cfg.auto_ship_review_packets,
+                "preferences_path": str(resolve_preferences_path(ae_cfg)),
+                "notify_on_escalation": ae_cfg.notify_on_escalation,
+                "notify_cooldown_seconds": ae_cfg.notify_cooldown_seconds,
             },
             indent=2,
         )
@@ -2008,7 +3536,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_eval.add_argument("--multi-select", action="store_true")
     p_eval.add_argument("--transcript", default=None)
     p_eval.add_argument("--hint", default="")
+    p_eval.add_argument(
+        "--approve",
+        "--owner-approved",
+        dest="owner_approved",
+        action="store_true",
+        help="Treat this evaluation as explicit owner approval for pending gated action(s)",
+    )
     p_eval.add_argument("--dry-run", action="store_true")
+
+    p_prefs = sub.add_parser("prefs", help="Show standing proceed preferences")
+    p_prefs.add_argument("--path", default=None)
+
+    p_rem = sub.add_parser("remember", help="Record a standing proceed preference rule")
+    p_rem.add_argument("rule")
+    p_rem.add_argument("--cwd", default=".")
+    p_rem.add_argument("--path", default=None)
+
+    p_key = sub.add_parser("setup-key", help="Store Gemini API key in 0600 gemini-decisions.json")
+    p_key.add_argument("--from-env", action="store_true")
+    p_key.add_argument("--stdin", action="store_true")
+    p_key.add_argument("--config", default=None)
 
     args = parser.parse_args(argv)
     if args.cmd == "status":
@@ -2040,33 +3588,91 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             opts = parsed_opts
         cwd = Path(args.cwd).expanduser().resolve()
         if args.dry_run:
-            _, _, cfg = load_proceed_config(cwd)
-            tx = extract_transcript_context(args.transcript) if args.transcript else {"last_assistant_text": ""}
+            ae_cfg, _, cfg = load_proceed_config(cwd)
+            tx = extract_transcript_context(args.transcript, max_chars=ae_cfg.max_transcript_chars)
+            proj_ctx = load_project_context(cwd)
+            prefs = load_preferences_context(ae_cfg, cfg)
             eff_q = str(args.question or "").strip() or tx["last_assistant_text"].strip()
-            combined = f"{eff_q}\n{json.dumps(opts or [])}\n{args.hint}"
-            boundary = has_hard_owner_boundary_text(f"{eff_q}\n{json.dumps(opts or [])}")
-            safe = _is_content_safe(combined, cfg)
+            combined = _sanitize_context_paths(
+                f"{prefs}\n{proj_ctx}\n{tx['recent_context']}\n{args.hint}\n{eff_q}\n{json.dumps(opts or [])}",
+                cfg,
+                cwd=cwd,
+            )
+            prompt_text = f"{eff_q}\n{json.dumps(opts or [])}"
+            boundary = has_hard_owner_boundary_text(prompt_text)
+            la_tail = tx["last_assistant_text"][-_REVIEW_PACKET_SCAN_CHARS:]
+            rp_eligible = (
+                has_explicit_pause_request(args.hint) is None
+                and _has_only_allowed_rp_boundaries(prompt_text)
+                and (
+                    has_only_review_packet_boundary(eff_q[-_REVIEW_PACKET_SCAN_CHARS:])
+                    or has_only_review_packet_boundary(la_tail)
+                )
+            )
+            eff_owner_approved = bool(args.owner_approved or tx.get("last_user_owner_proceed"))
+            if has_explicit_pause_request(args.hint) is not None or _has_owner_proceed_negation(args.hint):
+                eff_owner_approved = False
+            blocked_rules = _scan_content_rules(combined, cfg)
             print(
                 json.dumps(
                     {
                         "dry_run": True,
                         "ok": True,
                         "owner_boundary": boundary,
-                        "commit_safety_ok": safe,
+                        "owner_approved": eff_owner_approved,
+                        "review_packet_handoff_eligible": rp_eligible,
+                        "commit_safety_ok": not blocked_rules,
+                        "commit_safety_rules": list(blocked_rules),
                         "options_count": len(opts or []),
                     },
                     indent=2,
                 )
             )
-            return 0 if (boundary is None and safe) else 1
+            return 0 if ((boundary is None or rp_eligible or eff_owner_approved) and not blocked_rules) else 1
         res = evaluate_on_demand(
             question=args.question,
             options=opts,
             is_multi_select=args.multi_select,
             transcript_path=args.transcript,
             hint=args.hint,
+            owner_approved=args.owner_approved,
             cwd=cwd,
         )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "prefs":
+        pref_path = resolve_preferences_path(explicit=Path(args.path) if args.path else None)
+        rules: list[str] = []
+        exists = pref_path.is_file() and not pref_path.is_symlink()
+        if exists:
+            try:
+                rules = [
+                    ln.strip()[2:].strip()
+                    for ln in pref_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip().startswith("- ")
+                ]
+            except OSError:
+                rules = []
+        print(json.dumps({"path": str(pref_path), "exists": exists, "rules": rules}, indent=2))
+        return 0
+    if args.cmd == "remember":
+        ae_cfg, _, cfg = load_proceed_config(Path(args.cwd).expanduser().resolve())
+        res = remember_preference(
+            args.rule,
+            ae_cfg=ae_cfg,
+            cfg=cfg,
+            explicit=Path(args.path) if args.path else None,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "setup-key":
+        cfg_path = Path(args.config).expanduser() if args.config else None
+        raw_key: Optional[str] = None
+        if args.stdin:
+            raw_key = sys.stdin.read().strip()
+        elif not args.from_env:
+            raw_key = getpass.getpass("Gemini API key (input hidden): ").strip()
+        res = setup_decisions_key(from_env=bool(args.from_env and raw_key is None), api_key=raw_key, config_path=cfg_path)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     return 2

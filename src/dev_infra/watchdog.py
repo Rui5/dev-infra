@@ -162,6 +162,7 @@ def run_check(
                             fingerprint=f"watchdog:{cfg.project}:{reason}",
                             title=f"Watchdog {reason} for {cfg.project}",
                             detail=f"Health probe failed ({detail}); restarts in window={len(recent)}",
+                            notify=False,
                             runner=runner,
                         )
                     state["last_notified"] = ts
@@ -198,26 +199,43 @@ def run_check(
                         "ts": _now_iso(),
                     }
                 else:
+                    budget_exhausted = len(recent) >= cfg.ops.max_restarts_per_window
                     status = {
                         "project": cfg.project,
                         "state": "restart_failed",
                         "returncode": rc,
                         "detail": post_detail,
                         "recent_restarts": len(recent),
+                        "budget": cfg.ops.max_restarts_per_window,
+                        "retrying": not budget_exhausted,
+                        "notified": False,
                         "ts": _now_iso(),
                     }
-                    if ts - float(state.get("last_notified", 0.0)) >= cfg.ops.notification_cooldown_seconds:
+                    if (
+                        budget_exhausted
+                        and ts - float(state.get("last_notified", 0.0)) >= cfg.ops.notification_cooldown_seconds
+                    ):
                         send_ops_notification(
                             (
-                                "service restart timed out. Run devkit watchdog status for details."
+                                "service restart timed out (restart budget exhausted). Run devkit watchdog status for details."
                                 if timed_out
-                                else "service restart failed health probe. Run devkit watchdog status for details."
+                                else "service restart failed health probe (restart budget exhausted). Run devkit watchdog status for details."
                             ),
                             project=cfg.project,
                             source="watchdog",
                             severity="urgent",
                             runner=runner,
                         )
+                        if incident_hook is not None and cfg.ops.auto_file_incidents:
+                            incident_hook(
+                                cfg,
+                                source="watchdog",
+                                fingerprint=f"watchdog:{cfg.project}:restart_budget_exhausted",
+                                title=f"Watchdog restart_budget_exhausted for {cfg.project}",
+                                detail=f"Health probe failed ({post_detail}); restarts in window={len(recent)}",
+                                notify=False,
+                                runner=runner,
+                            )
                         state["last_notified"] = ts
                         status["notified"] = True
 

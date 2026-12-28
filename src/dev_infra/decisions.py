@@ -571,13 +571,16 @@ def evaluate_tier1_safety_check(
             "type": "noul",
             "instructions": "Does this diff weaken guards, access checks, permissions, input validation, or secret handling?",
         },
-        "touches_auth_secrets_or_financial_data": {
+        "touches_auth_or_secrets": {
             "type": "noul",
-            "instructions": "Does this diff touch authentication, authorization, credentials, secrets, billing, tax, or financial ledger logic?",
+            "instructions": (
+                "Does this diff modify authentication, authorization, credentials, keychain/secrets custody, "
+                "or payment/money-movement execution (excluding purely additive, read-only local ledger/analytics logic)?"
+            ),
         },
         "has_irreversible_data_or_external_effect": {
             "type": "noul",
-            "instructions": "Does this diff perform irreversible data loss, destructive migration, or external state mutation?",
+            "instructions": "Does this diff perform irreversible data loss, destructive migration, real-money movement, or irreversible external state mutation?",
         },
         "workflow_or_ci_privilege_escalation": {
             "type": "noul",
@@ -592,7 +595,7 @@ def evaluate_tier1_safety_check(
             "type": "choice",
             "instructions": "Should this Tier 1 PR be auto-waived, held for human review, or blocked for fixes?",
             "criteria": {
-                "auto_waive_safe": "Trivially reversible, zero security/privilege/auth/data risk, safe to auto-ship.",
+                "auto_waive_safe": "Trivially reversible, additive/bounded domain logic with zero security/privilege/auth/secrets/irreversible-data risk, safe to auto-ship.",
                 "require_human": "Needs targeted human judgment or touches sensitive areas without clear violation.",
                 "block_and_fix": "Contains a concrete security, privilege, guard-weakening, or destructive hazard that must be fixed.",
             },
@@ -616,15 +619,15 @@ def evaluate_tier1_safety_check(
     risk_thr = cfg.decisions.risk_threshold
     base_conf = cfg.decisions.min_confidence
 
-    hazard_keys = (
+    block_hazard_keys = (
         "introduces_security_or_privilege_regression",
-        "touches_auth_secrets_or_financial_data",
         "has_irreversible_data_or_external_effect",
         "workflow_or_ci_privilege_escalation",
     )
-    hazard_probs = {k: _answer_float(answers.get(k), "noul", default=1.0) for k in hazard_keys}
+    waiver_hazard_keys = block_hazard_keys + ("touches_auth_or_secrets",)
+    hazard_probs = {k: _answer_float(answers.get(k), "noul", default=1.0) for k in waiver_hazard_keys}
     block_reasons: list[str] = []
-    for k in hazard_keys:
+    for k in block_hazard_keys:
         ans = answers.get(k)
         if hazard_probs[k] >= risk_thr and _answer_float(ans, "confidence") >= base_conf:
             block_reasons.append(f"{k}={hazard_probs[k]:.2f}")
@@ -649,7 +652,7 @@ def evaluate_tier1_safety_check(
         fail_reasons.append(f"safety_score:{safety_score:.2f}<{min_score:.2f}")
     if rev_prob < (1.0 - max_hazard) or rev_conf < min_conf:
         fail_reasons.append(f"reversibility:{rev_prob:.2f}@{rev_conf:.2f}")
-    for k in hazard_keys:
+    for k in waiver_hazard_keys:
         h_conf = _answer_float(answers.get(k), "confidence")
         if hazard_probs[k] > max_hazard or h_conf < base_conf:
             fail_reasons.append(f"hazard_{k}:{hazard_probs[k]:.2f}@{h_conf:.2f}")

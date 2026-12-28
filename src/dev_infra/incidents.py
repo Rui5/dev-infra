@@ -30,6 +30,7 @@ def file_incident_issue(
     detail: str,
     failing_sha: Optional[str] = None,
     gh_bin: Optional[str] = None,
+    notify: bool = True,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Create or comment on a deduplicated incident issue with fail-closed secret scrubbing."""
@@ -88,15 +89,16 @@ def file_incident_issue(
     )
     url = (create_proc.stdout or "").strip().splitlines()[-1] if (create_proc.stdout or "").strip() else ""
     num = _extract_issue_number(url)
-    send_ops_notification(
-        f"Incident filed (#{num}): {safe_title}",
-        project=cfg.project,
-        source=source,
-        severity="urgent",
-        url=url or None,
-        repo=cfg.repo,
-        target_kind="issue",
-        target_number=num or None,
-        runner=runner,
-    )
+    if notify:
+        send_ops_notification(
+            f"Incident filed (#{num}): {safe_title}",
+            project=cfg.project,
+            source=source,
+            severity="urgent",
+            url=url or None,
+            repo=cfg.repo,
+            target_kind="issue",
+            target_number=num or None,
+            runner=runner,
+        )
     return {"action": "created", "issue_number": num, "url": url, "label": label}
