@@ -171,6 +171,60 @@ class FleetAndIncidentsTests(unittest.TestCase):
             self.assertEqual(r2["reason"], "restart_budget_exhausted")
             self.assertEqual(len(filed), 1)
             self.assertEqual(filed[0]["source"], "watchdog")
+            self.assertIs(filed[0]["notify"], False)
+
+    def test_file_incident_issue_notify_false_suppresses_duplicate_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "svc",
+                        "repo": "example-owner/svc",
+                        "paths": {"data_root": str(root / "svc-data")},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_project_config(repo)
+            notifs: list[dict] = []
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["issue", "list"]:
+                    return _ok("[]", cmd_list)
+                if cmd_list[1:3] == ["issue", "create"]:
+                    return _ok("https://github.com/example-owner/svc/issues/88\n", cmd_list)
+                return _ok("", cmd_list)
+
+            with patch("dev_infra.incidents.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})):
+                r1 = incidents.file_incident_issue(
+                    cfg,
+                    source="watchdog",
+                    fingerprint="watchdog:svc:dedupe-1",
+                    title="Watchdog alert",
+                    detail="already notified",
+                    gh_bin="gh",
+                    notify=False,
+                    runner=fake_runner,
+                )
+                self.assertEqual(r1["action"], "created")
+                self.assertEqual(notifs, [])
+
+                r2 = incidents.file_incident_issue(
+                    cfg,
+                    source="ci_heal",
+                    fingerprint="ci-main:CI:abc1234",
+                    title="CI alert",
+                    detail="standalone incident",
+                    gh_bin="gh",
+                    runner=fake_runner,
+                )
+                self.assertEqual(r2["action"], "created")
+                self.assertEqual(len(notifs), 1)
+                self.assertEqual(notifs[0]["severity"], "urgent")
 
     def test_watchdog_incident_labels_auto_design_and_run_verify_sets_pythonpath(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

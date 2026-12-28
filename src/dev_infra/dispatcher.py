@@ -420,7 +420,7 @@ def run_once(
                         "failed",
                         "needs_human",
                     ):
-                        if not (heal_out and heal_out.get("incident_filed")):
+                        if not (heal_out and (heal_out.get("incident_filed") or heal_out.get("retrying"))):
                             inc = incidents.file_incident_issue(
                                 cfg,
                                 source="ci_heal",
