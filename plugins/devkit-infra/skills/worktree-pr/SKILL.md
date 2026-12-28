@@ -40,10 +40,11 @@ Inside the linked worktree:
 
 ## Phase 3: Ship After Owner Approval (or Autonomous Tier 1–3 Gate)
 
-- **Default parallel PR flow (on `"approve"` / `"ship it"`):**
+- **Default parallel PR flow (on `"approve"` / `"ship it"` / `"proceed"` / `/proceed`):**
   ```sh
-  ~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree
+  ~/Projects/dev-infra/bin/devkit ship-pr --ship --cleanup-worktree [--worktree <path>]
   ```
+  For already-pushed `--for-review` PR(s) (single or multiple), running `devkit ship-pr --ship --cleanup-worktree [--worktree <path>]` reuses each open Draft PR and posts `/ship` to trigger serialized auto-merge (or post `/ship` directly via `gh pr comment <pr> --repo <owner/repo> --body /ship` if a worktree was already cleaned up).
 - **Autonomous fleet loop:** Run `devkit autopilot discover --register` once, then `devkit autopilot run --once` (or `devkit autopilot install --load` after owner approval) to automate PR review, CI/rebase self-healing, Tier 1-safe/2/3 auto-ship, deploy-watching, and health watchdogs.
 - **Direct local merge fallback (only when owner explicitly requests `"merge only"` / `"no push"`):**
   Follow the `land-branch` skill.
