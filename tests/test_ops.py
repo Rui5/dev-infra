@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from dev_infra import deploy_watcher, init_project, live_checkout, ops_notify, watchdog
 from dev_infra.fs import StorageError, write_exec_wrapper, write_launch_agent_plist
@@ -396,6 +397,196 @@ class OpsAndInitTests(unittest.TestCase):
             # Re-poll same failed SHA -> blocked by circuit breaker
             res2 = deploy_watcher.run_poll(repo, now=daytime, prober=lambda u, t: (True, "HTTP 200"))
             self.assertEqual(res2["state"], "blocked_sha")
+
+    def test_watchdog_retries_before_notifying_until_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            repo.mkdir()
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "svc",
+                        "repo": "example-owner/svc",
+                        "paths": {"data_root": str(root / "svc-data")},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9999/health",
+                            "start_command": ["python3", "-c", "print('started')"],
+                            "max_restarts_per_window": 3,
+                            "auto_file_incidents": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            notifs: list[dict] = []
+            incidents_filed: list[dict] = []
+
+            def hook(cfg, **kw):
+                incidents_filed.append(kw)
+                return {"action": "created", "issue_number": 55}
+
+            with patch("dev_infra.watchdog.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})):
+                r1 = watchdog.run_check(repo, now_ts=2000.0, prober=lambda u, t: (False, "down"), incident_hook=hook)
+                r2 = watchdog.run_check(repo, now_ts=2060.0, prober=lambda u, t: (False, "down"), incident_hook=hook)
+            self.assertEqual(r1["state"], "restart_failed")
+            self.assertTrue(r1["retrying"])
+            self.assertFalse(r1["notified"])
+            self.assertEqual(r2["state"], "restart_failed")
+            self.assertTrue(r2["retrying"])
+            self.assertFalse(r2["notified"])
+            self.assertEqual(notifs, [])
+            self.assertEqual(incidents_filed, [])
+
+            with patch("dev_infra.watchdog.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})):
+                r3 = watchdog.run_check(repo, now_ts=2120.0, prober=lambda u, t: (False, "down"), incident_hook=hook)
+            self.assertEqual(r3["state"], "restart_failed")
+            self.assertFalse(r3["retrying"])
+            self.assertTrue(r3["notified"])
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0]["severity"], "urgent")
+            self.assertEqual(len(incidents_filed), 1)
+            self.assertIs(incidents_filed[0]["notify"], False)
+
+            # Recovery on attempt 2 sends zero notifications total
+            repo2 = root / "svc2"
+            repo2.mkdir()
+            (repo2 / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "svc2",
+                        "paths": {"data_root": str(root / "svc2-data")},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9999/health",
+                            "start_command": ["python3", "-c", "print('started')"],
+                            "max_restarts_per_window": 3,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            notifs2: list[dict] = []
+            probes = iter([(False, "down"), (False, "still down"), (False, "down"), (True, "HTTP 200")])
+            with patch("dev_infra.watchdog.send_ops_notification", side_effect=lambda *a, **kw: notifs2.append({"msg": a[0], **kw})):
+                w1 = watchdog.run_check(repo2, now_ts=3000.0, prober=lambda u, t: next(probes))
+                w2 = watchdog.run_check(repo2, now_ts=3060.0, prober=lambda u, t: next(probes))
+            self.assertEqual(w1["state"], "restart_failed")
+            self.assertEqual(w2["state"], "restarted_healthy")
+            self.assertEqual(notifs2, [])
+
+    def test_deploy_watcher_retries_verify_before_blocking_and_notifying(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin.git"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+
+            repo = root / "app"
+            _git(root, "clone", str(origin), str(repo))
+            _git(repo, "checkout", "-b", "main")
+            _git(repo, "config", "user.name", "Synthetic")
+            _git(repo, "config", "user.email", "dev@example.invalid")
+            (repo / ".dev-infra.json").write_text(
+                json.dumps(
+                    {
+                        "project": "app",
+                        "repo": "example-owner/app",
+                        "paths": {
+                            "worktree_root": str(root / "app-work"),
+                            "data_root": str(root / "app-data"),
+                        },
+                        "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                        "ops": {
+                            "health_url": "http://127.0.0.1:9998/health",
+                            "start_command": ["python3", "-c", "print('reloaded')"],
+                            "app_reload_paths": ["src/"],
+                            "manual_reload_paths": ["configs/"],
+                            "auto_file_incidents": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "README.md").write_text("v1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "v1")
+            _git(repo, "push", "-u", "origin", "main")
+
+            pusher = root / "pusher"
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
+            _git(pusher, "config", "user.name", "Synthetic")
+            _git(pusher, "config", "user.email", "dev@example.invalid")
+            (pusher / "README.md").write_text("v2\n", encoding="utf-8")
+            _git(pusher, "add", "README.md")
+            _git(pusher, "commit", "-m", "v2")
+            _git(pusher, "push", "origin", "main")
+
+            daytime = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            notifs: list[dict] = []
+            incidents_filed: list[dict] = []
+
+            def hook(cfg, **kw):
+                incidents_filed.append(kw)
+                return {"action": "created", "issue_number": 77}
+
+            # Sub-case (a): fail once, succeed on poll 2 -> pulled with 0 alerts
+            verify_seq = iter([(False, "flake"), (True, "ok")])
+            with (
+                patch("dev_infra.deploy_watcher.run_verify", side_effect=lambda *a, **kw: next(verify_seq)),
+                patch("dev_infra.deploy_watcher.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                p1 = deploy_watcher.run_poll(repo, now=daytime, incident_hook=hook)
+                p2 = deploy_watcher.run_poll(repo, now=daytime, incident_hook=hook)
+            self.assertEqual(p1["state"], "deferred_retry")
+            self.assertEqual(p1["reason"], "verify_failed")
+            self.assertEqual(p1["attempt"], 1)
+            self.assertFalse(p1["notified"])
+            self.assertEqual(p2["state"], "pulled")
+            self.assertEqual(notifs, [])
+            self.assertEqual(incidents_filed, [])
+
+            # Sub-case (b): fail twice -> blocks SHA, sends 1 urgent alert, calls incident_hook(notify=False)
+            (pusher / "README.md").write_text("v3\n", encoding="utf-8")
+            _git(pusher, "add", "README.md")
+            _git(pusher, "commit", "-m", "v3")
+            _git(pusher, "push", "origin", "main")
+
+            with (
+                patch("dev_infra.deploy_watcher.run_verify", return_value=(False, "broken")),
+                patch("dev_infra.deploy_watcher.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                b1 = deploy_watcher.run_poll(repo, now=daytime, incident_hook=hook)
+                b2 = deploy_watcher.run_poll(repo, now=daytime, incident_hook=hook)
+                b3 = deploy_watcher.run_poll(repo, now=daytime, incident_hook=hook)
+            self.assertEqual(b1["state"], "deferred_retry")
+            self.assertEqual(b2["state"], "verify_failed")
+            self.assertEqual(b2["attempts"], 2)
+            self.assertEqual(b3["state"], "blocked_sha")
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0]["severity"], "urgent")
+            self.assertEqual(len(incidents_filed), 1)
+            self.assertIs(incidents_filed[0]["notify"], False)
+
+            # Rollback also calls incident_hook with notify=False
+            (pusher / "src").mkdir(exist_ok=True)
+            (pusher / "src/app.py").write_text("v = 4\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v4")
+            _git(pusher, "push", "origin", "main")
+            with (
+                patch("dev_infra.deploy_watcher.run_verify", return_value=(True, "ok")),
+                patch("dev_infra.deploy_watcher.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
+            ):
+                rb = deploy_watcher.run_poll(
+                    repo,
+                    now=daytime,
+                    prober=lambda u, t: (False, "HTTP 503"),
+                    incident_hook=hook,
+                    health_retry_delay=0.0,
+                )
+            self.assertEqual(rb["state"], "rolled_back")
+            self.assertEqual(len(notifs), 2)
+            self.assertEqual(len(incidents_filed), 2)
+            self.assertIs(incidents_filed[1]["notify"], False)
 
     def test_live_checkout_and_project_init(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

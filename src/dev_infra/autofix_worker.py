@@ -610,6 +610,11 @@ def run_once(
                     "mode": mode,
                 }
 
+            issue_key = str(issue_num)
+            issue_attempts = dict(state.get("issue_attempts") or {})
+            prev_issue_attempts = int(issue_attempts.get(issue_key, 0))
+            max_issue_attempts = max(2, 1 + max(0, int(cfg.autofix.max_fix_retries)))
+
             work_dir, ephemeral = _prepare_worker_dir(cfg, issue_num, mode, runner=runner)
             base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
             _edit_issue_labels(
@@ -627,7 +632,9 @@ def run_once(
                         f"Produce a read-only 1-page mini-design JSON {{status,title,markdown}} without editing files.\n\n"
                         f"Issue body:\n{issue.get('body', '')}"
                     )
-                    design_out = _invoke_phase(work_dir, cfg, "design", prompt, agy_bin=agy_bin, runner=runner)
+                    design_out = _invoke_phase(
+                        work_dir, cfg, "design", prompt, step_up=(prev_issue_attempts > 0), agy_bin=agy_bin, runner=runner
+                    )
                     validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="design", runner=runner)
                     md = str(design_out.get("markdown") or "").strip()
                     if not md or scan_content("<content>", md.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
@@ -784,6 +791,8 @@ def run_once(
                             "issue": issue_num,
                             "ts": _now_iso(),
                         }
+                    issue_attempts.pop(issue_key, None)
+                    state["issue_attempts"] = issue_attempts
                     state["consecutive_failures"] = 0
                 else:
                     is_feature = mode == "feature"
@@ -800,7 +809,9 @@ def run_once(
                         f"{red_instruction}"
                         f"Return JSON {{status,test_files,test_targets,failure_summary}}.\n\n{issue.get('body', '')}"
                     )
-                    red_out = _invoke_phase(work_dir, cfg, "red", red_prompt, agy_bin=agy_bin, runner=runner)
+                    red_out = _invoke_phase(
+                        work_dir, cfg, "red", red_prompt, step_up=(prev_issue_attempts > 0), agy_bin=agy_bin, runner=runner
+                    )
                     red_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="red", runner=runner)
                     if not red_info["changed_files"]:
                         raise SafetyViolation("red_no_tests_written")
@@ -855,7 +866,7 @@ def run_once(
                                 cfg,
                                 "green",
                                 green_prompt,
-                                step_up=(attempt > 0),
+                                step_up=(attempt > 0 or prev_issue_attempts > 0),
                                 agy_bin=agy_bin,
                                 runner=runner,
                             )
@@ -971,8 +982,36 @@ def run_once(
                         "mode": mode,
                         "ts": _now_iso(),
                     }
+                    issue_attempts.pop(issue_key, None)
+                    state["issue_attempts"] = issue_attempts
                     state["consecutive_failures"] = 0
             except Exception as exc:
+                attempt_count = prev_issue_attempts + 1
+                if not isinstance(exc, SafetyViolation) and attempt_count < max_issue_attempts:
+                    issue_attempts[issue_key] = attempt_count
+                    state["issue_attempts"] = issue_attempts
+                    _edit_issue_labels(
+                        gh,
+                        cfg.repo,
+                        issue_num,
+                        remove=[AUTO_IN_PROGRESS],
+                        cwd=work_dir,
+                        runner=runner,
+                    )
+                    status = {
+                        "project": cfg.project,
+                        "state": "deferred_retry",
+                        "issue": issue_num,
+                        "attempt": attempt_count,
+                        "max_attempts": max_issue_attempts,
+                        "error": _sanitize_error_comment(str(exc), cfg),
+                        "ts": _now_iso(),
+                    }
+                    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
+                issue_attempts.pop(issue_key, None)
+                state["issue_attempts"] = issue_attempts
                 _edit_issue_labels(
                     gh,
                     cfg.repo,
@@ -1070,6 +1109,12 @@ def run_pr_revision(
             if dry_run:
                 return {"project": cfg.project, "state": "dry_run", "pr": pr_num, "branch": branch}
 
+            head_sha = str(selected.get("headRefOid") or "")
+            rev_key = f"{pr_num}:{head_sha}"
+            rev_attempts = dict(state.get("revision_attempts") or {})
+            prev_rev_attempts = int(rev_attempts.get(rev_key, 0))
+            max_rev_attempts = max(2, 1 + max(0, int(cfg.autofix.max_fix_retries)))
+
             wt: Optional[Path] = None
             try:
                 view_proc = runner(
@@ -1084,7 +1129,7 @@ def run_pr_revision(
                 revise_instructions = _extract_owner_revise_instructions(comments, cfg)
                 open_findings = list(rev_state.get("open_findings") or [])
                 round_num = int(rev_state.get("round", 0))
-                step_up = round_num >= 2 and bool(open_findings)
+                step_up = (round_num >= 2 and bool(open_findings)) or (prev_rev_attempts > 0)
 
                 cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
                 wt = cfg.paths.worktree_root / f"revise-pr-{pr_num}"
@@ -1174,6 +1219,8 @@ def run_pr_revision(
                             strict=True,
                             runner=runner,
                         )
+                        rev_attempts.pop(rev_key, None)
+                        state["revision_attempts"] = rev_attempts
                         state["consecutive_failures"] = 0
                         atomic_private_json(state_path, state, repo_root=cfg.repo_root)
                         status = {"project": cfg.project, "state": "arbiter_waived", "pr": pr_num, "waived": sorted(disputed_ids), "ts": _now_iso()}
@@ -1220,6 +1267,9 @@ def run_pr_revision(
                             target_number=pr_num,
                             runner=runner,
                         )
+                        rev_attempts.pop(rev_key, None)
+                        state["revision_attempts"] = rev_attempts
+                        atomic_private_json(state_path, state, repo_root=cfg.repo_root)
                         status = {"project": cfg.project, "state": "needs_human", "pr": pr_num, "disputed": disputed, "ts": _now_iso()}
                         atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                         return status
@@ -1274,60 +1324,79 @@ def run_pr_revision(
                     strict=True,
                     runner=runner,
                 )
+                rev_attempts.pop(rev_key, None)
+                state["revision_attempts"] = rev_attempts
                 state["consecutive_failures"] = 0
                 status = {"project": cfg.project, "state": "revision_pushed", "pr": pr_num, "step_up": step_up, "ts": _now_iso()}
             except Exception as exc:
                 safe_err = _sanitize_error_comment(str(exc), cfg)
-                owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
-                mention = f"@{owner} " if owner else ""
-                runner(
-                    [
+                attempt_count = prev_rev_attempts + 1
+                if not isinstance(exc, SafetyViolation) and attempt_count < max_rev_attempts:
+                    rev_attempts[rev_key] = attempt_count
+                    state["revision_attempts"] = rev_attempts
+                    status = {
+                        "project": cfg.project,
+                        "state": "deferred_retry",
+                        "pr": pr_num,
+                        "sha": head_sha,
+                        "attempt": attempt_count,
+                        "max_attempts": max_rev_attempts,
+                        "error": safe_err,
+                        "ts": _now_iso(),
+                    }
+                else:
+                    rev_attempts.pop(rev_key, None)
+                    state["revision_attempts"] = rev_attempts
+                    owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
+                    mention = f"@{owner} " if owner else ""
+                    runner(
+                        [
+                            gh,
+                            "pr",
+                            "comment",
+                            str(pr_num),
+                            "--repo",
+                            cfg.repo,
+                            "--body",
+                            f"{mention}Revision failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
+                        ],
+                        cwd=cfg.repo_root,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    _edit_pr_labels(
                         gh,
-                        "pr",
-                        "comment",
-                        str(pr_num),
-                        "--repo",
                         cfg.repo,
-                        "--body",
-                        f"{mention}Revision failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
-                    ],
-                    cwd=cfg.repo_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                _edit_pr_labels(
-                    gh,
-                    cfg.repo,
-                    pr_num,
-                    add=[AUTO_NEEDS_HUMAN],
-                    remove=[REVIEW_CHANGES_REQUESTED],
-                    cwd=cfg.repo_root,
-                    strict=False,
-                    runner=runner,
-                )
-                state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
-                if state["consecutive_failures"] >= cfg.autofix.max_consecutive_failures:
-                    state["paused"] = True
-                status = {
-                    "project": cfg.project,
-                    "state": "failed",
-                    "pr": pr_num,
-                    "error": safe_err,
-                    "paused": bool(state.get("paused")),
-                    "ts": _now_iso(),
-                }
-                send_ops_notification(
-                    f"PR #{pr_num} revision failed: {safe_err}",
-                    project=cfg.project,
-                    source="coder",
-                    severity="action",
-                    url=pr_url,
-                    repo=cfg.repo,
-                    target_kind="pr",
-                    target_number=pr_num,
-                    runner=runner,
-                )
+                        pr_num,
+                        add=[AUTO_NEEDS_HUMAN],
+                        remove=[REVIEW_CHANGES_REQUESTED],
+                        cwd=cfg.repo_root,
+                        strict=False,
+                        runner=runner,
+                    )
+                    state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+                    if state["consecutive_failures"] >= cfg.autofix.max_consecutive_failures:
+                        state["paused"] = True
+                    status = {
+                        "project": cfg.project,
+                        "state": "failed",
+                        "pr": pr_num,
+                        "error": safe_err,
+                        "paused": bool(state.get("paused")),
+                        "ts": _now_iso(),
+                    }
+                    send_ops_notification(
+                        f"PR #{pr_num} revision failed: {safe_err}",
+                        project=cfg.project,
+                        source="coder",
+                        severity="action",
+                        url=pr_url,
+                        repo=cfg.repo,
+                        target_kind="pr",
+                        target_number=pr_num,
+                        runner=runner,
+                    )
             finally:
                 if wt is not None and wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
@@ -2033,22 +2102,39 @@ def run_main_ci_self_heal(
                 }
             except Exception as exc:
                 safe_err = _sanitize_error_comment(str(exc), cfg)
-                inc_detail = f"Main-CI self-heal attempt {attempts + 1} failed: {safe_err}"
-                if safe_summary:
-                    inc_detail = f"{inc_detail}\n\n{safe_summary}"
-                inc = _file_incident(inc_detail)
-                status = {
-                    "project": cfg.project,
-                    "state": "heal_failed",
-                    "branch": branch,
-                    "run_id": run_id,
-                    "failing_sha": failing_sha,
-                    "attempt": attempts + 1,
-                    "error": safe_err,
-                    "incident_filed": True,
-                    "incident": inc,
-                    "ts": _now_iso(),
-                }
+                max_attempts = max(1, int(cfg.autofix.max_ci_heal_attempts))
+                attempt_num = attempts + 1
+                if not isinstance(exc, SafetyViolation) and attempt_num < max_attempts:
+                    status = {
+                        "project": cfg.project,
+                        "state": "deferred_retry",
+                        "branch": branch,
+                        "run_id": run_id,
+                        "failing_sha": failing_sha,
+                        "attempt": attempt_num,
+                        "max_attempts": max_attempts,
+                        "error": safe_err,
+                        "incident_filed": False,
+                        "retrying": True,
+                        "ts": _now_iso(),
+                    }
+                else:
+                    inc_detail = f"Main-CI self-heal attempt {attempt_num} failed: {safe_err}"
+                    if safe_summary:
+                        inc_detail = f"{inc_detail}\n\n{safe_summary}"
+                    inc = _file_incident(inc_detail)
+                    status = {
+                        "project": cfg.project,
+                        "state": "heal_failed",
+                        "branch": branch,
+                        "run_id": run_id,
+                        "failing_sha": failing_sha,
+                        "attempt": attempt_num,
+                        "error": safe_err,
+                        "incident_filed": True,
+                        "incident": inc,
+                        "ts": _now_iso(),
+                    }
             finally:
                 if wt.exists():
                     runner(

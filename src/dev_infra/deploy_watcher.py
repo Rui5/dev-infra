@@ -122,6 +122,7 @@ def run_poll(
     prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
     incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    verify_retries: int = 2,
     health_retries: int = 3,
     health_retry_delay: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -238,21 +239,44 @@ def run_poll(
                 if verify_wt.exists():
                     _run_git(cfg.repo_root, ["worktree", "remove", "--force", str(verify_wt)], check=False, runner=runner)
 
+            verify_failures = dict(state.get("verify_failures") or {})
             if not ok:
+                fail_count = int(verify_failures.get(remote_sha, 0)) + 1
+                verify_failures[remote_sha] = fail_count
+                state["verify_failures"] = verify_failures
+                max_attempts = max(1, int(verify_retries))
+                fail_state = "build_failed" if not build_ok else "verify_failed"
+                if fail_count < max_attempts:
+                    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                    status = {
+                        "project": cfg.project,
+                        "state": "deferred_retry",
+                        "reason": fail_state,
+                        "sha": remote_sha,
+                        "attempt": fail_count,
+                        "max_attempts": max_attempts,
+                        "detail": verify_msg,
+                        "notified": False,
+                        "ts": _now_iso(),
+                    }
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
+                verify_failures.pop(remote_sha, None)
+                state["verify_failures"] = verify_failures
                 blocked.add(remote_sha)
                 state["blocked_shas"] = sorted(blocked)
                 atomic_private_json(state_path, state, repo_root=cfg.repo_root)
-                fail_state = "build_failed" if not build_ok else "verify_failed"
                 status = {
                     "project": cfg.project,
                     "state": fail_state,
                     "sha": remote_sha,
+                    "attempts": fail_count,
                     "detail": verify_msg,
                     "ts": _now_iso(),
                 }
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 send_ops_notification(
-                    f"remote update failed ({fail_state}) and was not deployed.",
+                    f"remote update failed ({fail_state}) after {fail_count} attempts and was not deployed.",
                     project=cfg.project,
                     source="deploy",
                     severity="urgent",
@@ -266,9 +290,15 @@ def run_poll(
                         title=f"Deploy {fail_state} for {remote_sha[:8]}",
                         detail=verify_msg,
                         failing_sha=remote_sha,
+                        notify=False,
                         runner=runner,
                     )
                 return status
+
+            if remote_sha in verify_failures:
+                verify_failures.pop(remote_sha, None)
+                state["verify_failures"] = verify_failures
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
 
             _run_git(cfg.repo_root, ["merge", "--ff-only", remote_sha], runner=runner)
 
@@ -438,6 +468,7 @@ def run_poll(
                     title=f"Deploy rolled back ({fail_reason}) for {remote_sha[:8]}",
                     detail=f"Rolled back to {local_sha[:8]}; health={health_detail}; restored_snapshots={restored_count}",
                     failing_sha=remote_sha,
+                    notify=False,
                     runner=runner,
                 )
             return status
