@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import autofix_worker, dispatcher, reviewer_worker
+from dev_infra import auto_heal, autofix_worker, dispatcher, reviewer_worker
 from dev_infra.config import load_project_config
 
 
@@ -1895,6 +1895,133 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 self.assertEqual(len(edits), 1)
                 self.assertIn("auto:needs-human", edits[0])
                 self.assertEqual(len(notifs), 1)
+
+    def test_should_reship_blocks_risk_high_and_sensitive_rebased_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            comments = [{"author": {"login": "owner1"}, "body": "/ship"}]
+
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    {"risk:high"},
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/mod.py"],
+                ),
+                (False, "risk_high_label"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/app/auth.py"],
+                    is_sensitive_fn=lambda p: p.endswith("auth.py"),
+                ),
+                (False, "sensitive_pr:src/app/auth.py"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/locked.py"],
+                    never_auto_ship_paths=["src/locked.py"],
+                ),
+                (False, "never_auto_ship_pr:src/locked.py"),
+            )
+            self.assertEqual(
+                auto_heal.should_reship_after_heal(
+                    comments,
+                    set(),
+                    cfg,
+                    mode="rebase",
+                    delta_files=[],
+                    clean_rebase=True,
+                    pr_files=["src/mod.py"],
+                    never_auto_ship_paths=["src/locked.py"],
+                    is_sensitive_fn=lambda p: p.endswith("auth.py"),
+                ),
+                (True, "clean_rebase_after_approval"),
+            )
+
+    def test_reviewer_escalates_safety_violation_immediately_on_first_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            _git(repo, "checkout", "-b", "feat/sec-viol")
+            (repo / "src/mod.py").write_text("VALUE = 3\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat: sec test")
+            _git(repo, "push", "-u", "origin", "feat/sec-viol")
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            _git(repo, "checkout", "main")
+
+            comments: list[str] = []
+            edits: list[list[str]] = []
+            notifs: list[dict] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[0] == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 8,
+                                        "title": "feat: sec test",
+                                        "headRefName": "feat/sec-viol",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/8",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker._invoke_phase", side_effect=autofix_worker.SafetyViolation("high_risk_path_touched")),
+                patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda msg, **kw: notifs.append({"msg": msg, **kw})),
+            ):
+                r1 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r1["state"], "failed")
+                self.assertEqual(len(comments), 1)
+                self.assertIn("auto:needs-human", comments[0])
+                self.assertEqual(len(edits), 1)
+                self.assertIn("auto:needs-human", edits[0])
+                self.assertEqual(len(notifs), 1)
+                self.assertEqual(notifs[0]["severity"], "action")
 
 
 if __name__ == "__main__":

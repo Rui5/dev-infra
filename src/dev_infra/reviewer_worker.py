@@ -18,6 +18,7 @@ from dev_infra.autofix_worker import (
     REVIEW_CHANGES_REQUESTED,
     REVIEW_NEEDED,
     REVIEW_PASSED,
+    SafetyViolation,
     TIER1_SAFE_LABEL,
     TIER2_LABEL,
     TIER3_LABEL,
@@ -879,7 +880,7 @@ def run_once(
                 infra_failures[fail_key] = fail_count
                 state["infra_failures"] = infra_failures
                 atomic_private_json(state_path, state, repo_root=cfg.repo_root)
-                if fail_count < MAX_REVIEWER_INFRA_RETRIES:
+                if not isinstance(exc, SafetyViolation) and fail_count < MAX_REVIEWER_INFRA_RETRIES:
                     status = {
                         "project": cfg.project,
                         "state": "deferred_retry",
