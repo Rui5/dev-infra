@@ -401,6 +401,7 @@ def should_reship_after_heal(
     mode: str,
     delta_files: Sequence[str],
     clean_rebase: bool,
+    pr_files: Sequence[str] = (),
     never_auto_ship_paths: Sequence[str] = (),
     is_sensitive_fn: Optional[Callable[[str], bool]] = None,
 ) -> tuple[bool, str]:
@@ -411,6 +412,8 @@ def should_reship_after_heal(
         return False, "needs_human_label"
     if "review:changes-requested" in labels:
         return False, "changes_requested_label"
+    if "risk:high" in labels:
+        return False, "risk_high_label"
 
     allowed = set(cfg.allowed_authors)
     if not allowed:
@@ -425,9 +428,19 @@ def should_reship_after_heal(
         return False, "no_authorized_ship_comment"
 
     if mode == "rebase":
-        if clean_rebase:
-            return True, "clean_rebase_after_approval"
-        return False, "rebase_not_clean"
+        if not clean_rebase:
+            return False, "rebase_not_clean"
+        for raw_path in pr_files or ():
+            norm = str(raw_path).strip().replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm:
+                continue
+            if never_auto_ship_paths and matches_any_path(norm, never_auto_ship_paths):
+                return False, f"never_auto_ship_pr:{norm}"
+            if is_sensitive_fn is not None and bool(is_sensitive_fn(norm)):
+                return False, f"sensitive_pr:{norm}"
+        return True, "clean_rebase_after_approval"
 
     if mode == "ci_fix":
         cleaned = [str(f).strip() for f in delta_files if str(f).strip()]

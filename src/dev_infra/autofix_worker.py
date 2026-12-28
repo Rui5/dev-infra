@@ -1456,7 +1456,7 @@ def run_pr_self_heal(
                     "--repo",
                     cfg.repo,
                     "--json",
-                    "number,title,headRefName,headRefOid,labels,author,url,comments",
+                    "number,title,headRefName,headRefOid,labels,author,url,comments,files",
                 ],
                 cwd=cfg.repo_root,
                 check=True,
@@ -1726,6 +1726,7 @@ def run_pr_self_heal(
                     mode=mode,
                     delta_files=delta_files,
                     clean_rebase=clean_rebase,
+                    pr_files=[str(f.get("path") or "") for f in (pr.get("files") or []) if isinstance(f, dict)],
                     never_auto_ship_paths=cfg.never_auto_ship_paths,
                     is_sensitive_fn=is_sensitive,
                 )
