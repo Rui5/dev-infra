@@ -346,6 +346,16 @@ class BackupSmokeDeployTests(unittest.TestCase):
             bad = smoke.run_smoke(repo)
             self.assertFalse(bad["ok"])
 
+            seen_timeouts: list[int] = []
+
+            def _spy_runner(cmd, **kw):
+                seen_timeouts.append(kw["timeout"])
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            spy_res = smoke.run_smoke(repo, runner=_spy_runner)
+            self.assertTrue(spy_res["ok"])
+            self.assertEqual(seen_timeouts, [120])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1744,6 +1744,41 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertTrue(mh3["incident_filed"])
             self.assertEqual(len(incidents_created), 2)
 
+    def test_build_agy_command_adds_worktree_and_primary_git_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            wt = base / "app-work/review-pr-42"
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
+            cfg = load_project_config(repo)
+
+            def _extract_add_dirs(cmd: list[str]) -> list[str]:
+                return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir" and i + 1 < len(cmd)]
+
+            cmd = autofix_worker.build_agy_command(cfg, "review", "prompt", work_dir=wt)
+            add_dirs = _extract_add_dirs(cmd)
+            self.assertIn(str(wt.resolve()), add_dirs)
+            self.assertIn(str((repo / ".git").resolve()), add_dirs)
+            self.assertNotIn(str(repo.resolve()), add_dirs)
+            self.assertIn("--sandbox", cmd)
+            self.assertNotIn("accept-edits", cmd)
+            settings = json.loads(cmd[cmd.index("--settings") + 1])
+            self.assertFalse(settings["allowNonWorkspaceAccess"])
+
+            seen_cmds: list[list[str]] = []
+
+            def _fake_runner(argv, **kw):
+                seen_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, '{"findings": [], "summary": "ok"}', "")
+
+            out = autofix_worker._invoke_phase(wt, cfg, "review", "prompt", runner=_fake_runner)
+            self.assertEqual(out["summary"], "ok")
+            invoked_dirs = _extract_add_dirs(seen_cmds[0])
+            self.assertIn(str(wt.resolve()), invoked_dirs)
+            self.assertIn(str((repo / ".git").resolve()), invoked_dirs)
+            self.assertNotIn(str(repo.resolve()), invoked_dirs)
+
 
 if __name__ == "__main__":
     unittest.main()

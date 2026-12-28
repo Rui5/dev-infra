@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from dev_infra import auto_heal, incidents
 from dev_infra.commit_safety import scan_content, scan_repository
-from dev_infra.config import ProjectConfig, load_project_config, matches_any_path
+from dev_infra.config import ProjectConfig, load_project_config, matches_any_path, resolve_primary_checkout
 from dev_infra.fs import (
     LockBusy,
     atomic_private_json,
@@ -280,6 +280,7 @@ def build_agy_command(
     *,
     step_up: bool = False,
     agy_bin: str = "agy",
+    work_dir: Optional[Path] = None,
 ) -> list[str]:
     """Construct a strictly sandboxed Antigravity CLI invocation for a worker phase."""
     settings = json.dumps(
@@ -329,6 +330,20 @@ def build_agy_command(
         cmd.extend(["--model", model])
     if effort:
         cmd.extend(["--effort", effort])
+    extra_dirs: list[str] = []
+    if work_dir is not None:
+        wt_resolved = Path(work_dir).resolve()
+        extra_dirs.append(str(wt_resolved))
+        primary_root = resolve_primary_checkout(wt_resolved)
+    else:
+        primary_root = resolve_primary_checkout(cfg.repo_root)
+    primary_git = (primary_root / ".git").resolve()
+    if primary_git.is_dir():
+        git_dir_str = str(primary_git)
+        if git_dir_str not in extra_dirs:
+            extra_dirs.append(git_dir_str)
+    for extra_dir in extra_dirs:
+        cmd.extend(["--add-dir", extra_dir])
     cmd.append(f"-p={prompt}")
     return cmd
 
@@ -430,7 +445,7 @@ def _invoke_phase(
     agy_bin: str = "agy",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
-    cmd = build_agy_command(cfg, phase, prompt, step_up=step_up, agy_bin=agy_bin)
+    cmd = build_agy_command(cfg, phase, prompt, step_up=step_up, agy_bin=agy_bin, work_dir=work_dir)
     timeout = cfg.autofix.phase_timeouts_seconds.get(phase, 600)
     last_exc: Optional[Exception] = None
     attempts = 1 + max(0, int(cfg.autofix.transient_retries))
