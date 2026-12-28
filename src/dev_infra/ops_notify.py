@@ -6,20 +6,23 @@ import argparse
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from typing import Any, Callable, Iterator, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from dev_infra.commit_safety import CLOUD_TOKEN_RE, EMAIL_RE, PRIVATE_KEY_RE, _is_synthetic_email
-from dev_infra.fs import read_private
+from dev_infra.fs import read_private, write_new
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config/dev-infra/ops-notify.json"
 VALID_SEVERITIES = frozenset({"urgent", "action", "info"})
+_SEVERITY_RANK = {"info": 0, "action": 1, "urgent": 2}
 _SAFE_ENV_KEYS = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR")
 _DEFAULT_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -93,6 +96,28 @@ def load_ops_notify_config(explicit: Optional[Path] = None) -> Optional[dict[str
         fmt = "text"
     thread_raw = raw.get("thread_id")
     thread_id = thread_raw if isinstance(thread_raw, int) and not isinstance(thread_raw, bool) and thread_raw > 0 else None
+    min_sev_raw = str(raw.get("external_min_severity") or "info").strip().lower()
+    external_min_severity = min_sev_raw if min_sev_raw in VALID_SEVERITIES else "info"
+    raw_sources = raw.get("suppress_external_sources") or []
+    suppress_sources = (
+        sorted({str(item).strip().lower() for item in raw_sources if isinstance(item, str) and str(item).strip()})
+        if isinstance(raw_sources, list)
+        else []
+    )
+    raw_dedupe = raw.get("dedupe_window_seconds", 0)
+    if isinstance(raw_dedupe, bool):
+        dedupe_window_seconds = 0
+    else:
+        try:
+            dedupe_window_seconds = max(0, min(86400, int(raw_dedupe)))
+        except (TypeError, ValueError):
+            dedupe_window_seconds = 0
+    raw_state_path = raw.get("state_path")
+    state_path = (
+        str(Path(raw_state_path).expanduser())
+        if isinstance(raw_state_path, str) and raw_state_path.strip()
+        else str(path.parent / "ops-notify-state.json")
+    )
     return {
         "enabled": True,
         "channel": channel.strip(),
@@ -103,8 +128,48 @@ def load_ops_notify_config(explicit: Optional[Path] = None) -> Optional[dict[str
         "quiet_hours_start": str(raw.get("quiet_hours_start") or "23:00"),
         "quiet_hours_end": str(raw.get("quiet_hours_end") or "08:00"),
         "timezone": str(raw.get("timezone") or "America/Los_Angeles"),
+        "external_min_severity": external_min_severity,
+        "suppress_external_sources": suppress_sources,
+        "dedupe_window_seconds": dedupe_window_seconds,
+        "state_path": state_path,
         "config_path": str(path),
     }
+
+
+def _load_dedupe_state(state_path: Path) -> dict[str, float]:
+    """Load dedupe timestamps fail-open so a corrupt state file never drops real alerts."""
+    try:
+        if state_path.is_symlink() or not state_path.is_file():
+            return {}
+        raw = json.loads(read_private(state_path))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = float(v)
+        return out
+    except Exception:
+        return {}
+
+
+def _save_dedupe_state(state_path: Path, entries: dict[str, float]) -> None:
+    """Atomically write 0600 dedupe state; never fail alert delivery on write errors."""
+    try:
+        if state_path.is_symlink():
+            return
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = (json.dumps(entries, sort_keys=True) + "\n").encode("utf-8")
+        tmp = state_path.parent / f".{state_path.name}.{secrets.token_hex(8)}.tmp"
+        write_new(tmp, raw)
+        try:
+            os.replace(tmp, state_path)
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+    except Exception:
+        return
 
 
 def _scrub_secret_text(text: str) -> str:
@@ -281,6 +346,7 @@ def send_ops_notification(
         "message": body,
         "desktop_sent": False,
         "external_sent": False,
+        "suppressed_reason": None,
         "channel": None,
     }
     if desktop_effective:
@@ -289,6 +355,38 @@ def send_ops_notification(
     if cfg is None:
         return result
     result["channel"] = cfg["channel"]
+    source_norm = (source or "").strip().lower()
+    dedupe_window = int(cfg.get("dedupe_window_seconds") or 0)
+    state_file = Path(cfg["state_path"]) if cfg.get("state_path") else None
+    current_ts = (now or datetime.now(timezone.utc)).timestamp()
+    dedupe_key = hashlib.sha256(
+        "|".join(
+            (
+                proj,
+                source_norm,
+                sev,
+                str(repo or ""),
+                str(target_kind or ""),
+                str(target_number or ""),
+                body.lower(),
+            )
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    entries: dict[str, float] = {}
+    if sev != "urgent":
+        min_sev = str(cfg.get("external_min_severity") or "info").strip().lower()
+        if _SEVERITY_RANK[sev] < _SEVERITY_RANK.get(min_sev, 0):
+            result["suppressed_reason"] = "below_min_severity"
+            return result
+        if source_norm and source_norm in (cfg.get("suppress_external_sources") or ()):
+            result["suppressed_reason"] = f"suppressed_source:{source_norm}"
+            return result
+        if dedupe_window > 0 and state_file is not None:
+            entries = _load_dedupe_state(state_file)
+            prev_ts = entries.get(dedupe_key)
+            if prev_ts is not None and (current_ts - prev_ts) < dedupe_window:
+                result["suppressed_reason"] = "deduped"
+                return result
     try:
         if cfg["format"] == "json":
             payload = build_structured_payload(
@@ -323,6 +421,11 @@ def send_ops_notification(
                 timeout=cfg["timeout_seconds"],
             )
         result["external_sent"] = proc.returncode == 0
+        if result["external_sent"] and sev != "urgent" and dedupe_window > 0 and state_file is not None:
+            horizon = max(dedupe_window * 4, 86400)
+            pruned = {k: v for k, v in entries.items() if (current_ts - v) < horizon}
+            pruned[dedupe_key] = current_ts
+            _save_dedupe_state(state_file, pruned)
     except (OSError, subprocess.SubprocessError):
         result["external_sent"] = False
     return result
@@ -359,6 +462,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "enabled": cfg is not None,
                     "channel": cfg["channel"] if cfg else None,
                     "format": cfg["format"] if cfg else None,
+                    "external_min_severity": cfg["external_min_severity"] if cfg else None,
+                    "suppress_external_sources": cfg["suppress_external_sources"] if cfg else [],
+                    "dedupe_window_seconds": cfg["dedupe_window_seconds"] if cfg else 0,
                 },
                 indent=2,
             )

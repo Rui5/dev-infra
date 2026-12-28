@@ -116,7 +116,7 @@ class AutofixConfig:
         default_factory=lambda: {
             "red": 600,
             "green": 900,
-            "review": 300,
+            "review": 480,
             "design": 450,
             "design_review": 300,
             "arbiter": 300,
