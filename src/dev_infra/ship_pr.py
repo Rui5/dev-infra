@@ -11,6 +11,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Optional, Sequence
 
+from dev_infra import auto_heal, smoke
 from dev_infra.commit_safety import scan_git_range
 from dev_infra.config import ProjectConfig, load_project_config, matches_any_path, resolve_primary_checkout
 from dev_infra.land_branch import run_verify
@@ -280,10 +281,22 @@ def ship_pr(
         summary["rebased"] = True
         summary["head_sha"] = _run(["git", "rev-parse", "HEAD"], cwd=wt, runner=runner).stdout.strip()
 
-    ok, verify_msg = run_verify(wt, cfg, tier=verify_tier, runner=runner)
+    ok, verify_msg = run_verify(
+        wt,
+        cfg,
+        tier=verify_tier,
+        env=auto_heal.hermetic_ci_env(),
+        runner=runner,
+    )
     if not ok:
         raise ValueError(f"Verification failed before push: {verify_msg}")
     summary["verify"] = verify_msg
+
+    if verify_tier != "none" and cfg.verify.smoke:
+        sm = smoke.run_smoke(wt, command_only=True, runner=runner)
+        if not sm.get("ok"):
+            raise ValueError(f"Smoke verification failed before push: {sm.get('detail', 'smoke failed')}")
+        summary["smoke"] = str(sm.get("detail") or "smoke passed")
 
     _run(["git", "push", "--force-with-lease", "-u", target_remote, branch], cwd=wt, runner=runner)
     summary["pushed"] = True

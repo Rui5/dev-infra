@@ -985,6 +985,12 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
                 patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda *a, **kw: notifs.append({"msg": a[0], **kw})),
             ):
+                first = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(first["state"], "deferred_retry")
+                self.assertNotIn(secret, first.get("error", ""))
+                self.assertEqual(comments, [])
+                self.assertEqual(pr_edits, [])
+                self.assertEqual(notifs, [])
                 res = reviewer_worker.run_once(repo, runner=fake_runner)
 
             self.assertEqual(res["state"], "failed")
@@ -1778,6 +1784,117 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertIn(str(wt.resolve()), invoked_dirs)
             self.assertIn(str((repo / ".git").resolve()), invoked_dirs)
             self.assertNotIn(str(repo.resolve()), invoked_dirs)
+
+    def test_dispatcher_heals_dirty_review_needed_before_reviewing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            seen: list[tuple[str, str]] = []
+
+            def fake_gh(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[1:3] == ["pr", "list"]:
+                    return _ok(
+                        json.dumps(
+                            [
+                                {
+                                    "number": 5,
+                                    "headRefName": "feat/conflict",
+                                    "headRefOid": "sha5",
+                                    "mergeStateStatus": "DIRTY",
+                                    "author": {"login": "owner1"},
+                                    "labels": [{"name": "review:needed"}],
+                                }
+                            ]
+                        ),
+                        cmd_list,
+                    )
+                return _ok("[]", cmd_list)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                res = dispatcher.run_once(
+                    repo,
+                    runner=fake_gh,
+                    reviewer_fn=lambda *a, **kw: (seen.append(("reviewer", "")) or {"state": "review_passed"}),
+                    self_heal_fn=lambda *a, **kw: (seen.append(("self_heal", kw.get("mode", ""))) or {"state": "healed"}),
+                )
+            self.assertEqual(res["dispatched"], "self_heal")
+            self.assertEqual(res["mode"], "rebase")
+            self.assertEqual(seen, [("self_heal", "rebase")])
+
+    def test_reviewer_defers_first_infra_failure_then_escalates_on_second(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            _, repo = self._setup_repo(base)
+            _git(repo, "checkout", "-b", "feat/rev-retry")
+            (repo / "src/mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat: bump value")
+            _git(repo, "push", "-u", "origin", "feat/rev-retry")
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            _git(repo, "checkout", "main")
+
+            comments: list[str] = []
+            edits: list[list[str]] = []
+            notifs: list[str] = []
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list[0] == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 7,
+                                        "title": "feat: bump value",
+                                        "headRefName": "feat/rev-retry",
+                                        "headRefOid": head_sha,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/7",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps({"comments": [], "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                        return _ok("", cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        edits.append(cmd_list)
+                        return _ok("", cmd_list)
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker._invoke_phase", side_effect=ValueError("empty_agent_output in phase review")),
+                patch("dev_infra.reviewer_worker.send_ops_notification", side_effect=lambda msg, **kw: notifs.append(msg)),
+            ):
+                r1 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r1["state"], "deferred_retry")
+                self.assertEqual(r1["attempt"], 1)
+                self.assertEqual(r1["max_attempts"], reviewer_worker.MAX_REVIEWER_INFRA_RETRIES)
+                self.assertEqual(comments, [])
+                self.assertEqual(edits, [])
+                self.assertEqual(notifs, [])
+
+                r2 = reviewer_worker.run_once(repo, runner=fake_runner)
+                self.assertEqual(r2["state"], "failed")
+                self.assertEqual(len(comments), 1)
+                self.assertIn("auto:needs-human", comments[0])
+                self.assertEqual(len(edits), 1)
+                self.assertIn("auto:needs-human", edits[0])
+                self.assertEqual(len(notifs), 1)
 
 
 if __name__ == "__main__":

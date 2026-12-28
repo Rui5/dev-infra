@@ -51,6 +51,7 @@ BLOCKING_CATEGORIES = frozenset(
         "regression",
     }
 )
+MAX_REVIEWER_INFRA_RETRIES = 2
 REVIEW_STATE_START = "<!-- devkit-review-state:start -->"
 REVIEW_STATE_END = "<!-- devkit-review-state:end -->"
 REVIEW_PASSED_MARKER_FMT = "<!-- devkit-review-passed: sha={sha} tier={tier} round={round} -->"
@@ -863,11 +864,34 @@ def run_once(
                 reviewed = dict(state.get("reviewed_shas") or {})
                 reviewed[str(pr_num)] = head_sha
                 state["reviewed_shas"] = reviewed
+                infra_failures = dict(state.get("infra_failures") or {})
+                infra_failures.pop(f"{pr_num}:{head_sha}", None)
+                state["infra_failures"] = infra_failures
                 atomic_private_json(state_path, state, repo_root=cfg.repo_root)
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 return status
             except Exception as exc:
                 safe_err = _sanitize_error_comment(str(exc), cfg)
+                fail_key = f"{pr_num}:{head_sha}"
+                state = _read_state(state_path)
+                infra_failures = dict(state.get("infra_failures") or {})
+                fail_count = int(infra_failures.get(fail_key, 0)) + 1
+                infra_failures[fail_key] = fail_count
+                state["infra_failures"] = infra_failures
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                if fail_count < MAX_REVIEWER_INFRA_RETRIES:
+                    status = {
+                        "project": cfg.project,
+                        "state": "deferred_retry",
+                        "pr": pr_num,
+                        "sha": head_sha,
+                        "attempt": fail_count,
+                        "max_attempts": MAX_REVIEWER_INFRA_RETRIES,
+                        "error": safe_err,
+                        "ts": _now_iso(),
+                    }
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
                 owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
                 mention = f"@{owner} " if owner else ""
                 runner(
@@ -968,7 +992,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.cmd == "reset":
         _, state_path, _, _ = state_paths(cfg)
-        atomic_private_json(state_path, {"reviewed_shas": {}}, repo_root=cfg.repo_root)
+        atomic_private_json(state_path, {"reviewed_shas": {}, "infra_failures": {}}, repo_root=cfg.repo_root)
         print(json.dumps({"project": cfg.project, "reset": True}, indent=2))
         return 0
     if args.cmd == "install":

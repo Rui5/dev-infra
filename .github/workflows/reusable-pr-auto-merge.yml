@@ -264,8 +264,11 @@ jobs:
             fi
 
             if [[ "$merge_state" == "DIRTY" ]]; then
-              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused: branch has merge conflicts with $BASE_BRANCH. Rebase and re-comment /ship."
-              exit 1
+              if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+                gh pr edit "$PR_NUMBER" --repo "$REPO_FULL" --remove-label "auto:needs-human" >/dev/null 2>&1 || true
+              fi
+              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: branch has merge conflicts with %s; handed off to `devkit dispatch` auto-heal.\n<!-- devkit-auto-merge-deferred: reason=dirty sha=%s -->' "$BASE_BRANCH" "$head_sha")"
+              exit 0
             fi
 
             if [[ "$merge_state" == "BEHIND" ]]; then
@@ -296,8 +299,8 @@ jobs:
                   fi
                 done
                 if [[ "$spawned" != "true" ]]; then
-                  gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge paused: branch was updated to \`${new_head_sha:-unknown}\` using \`GITHUB_TOKEN\`, which suppressed CI re-trigger for \`$REQUIRED_CHECK\`. Run \`devkit dispatch\`, push a commit, or configure the \`automation_token\` secret so CI can re-run."
-                  exit 1
+                  gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: branch was updated to `%s` using `GITHUB_TOKEN`, which suppressed CI re-trigger for `%s`. Run `devkit dispatch`, push a commit, or configure the `automation_token` secret so CI can re-run.\n<!-- devkit-auto-merge-deferred: reason=behind_ci_suppressed sha=%s -->' "${new_head_sha:-unknown}" "$REQUIRED_CHECK" "${new_head_sha:-unknown}")"
+                  exit 0
                 fi
                 continue
               fi
@@ -333,15 +336,15 @@ jobs:
                 break
               fi
               if [[ "$check_state" != "PENDING" ]]; then
-                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge halted: required check \`$REQUIRED_CHECK\` finished with \`$check_state\`."
-                exit 1
+                gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: required check `%s` finished with `%s`; waiting for `devkit dispatch` auto-heal.\n<!-- devkit-auto-merge-deferred: reason=check_failed state=%s sha=%s -->' "$REQUIRED_CHECK" "$check_state" "$check_state" "$head_sha")"
+                exit 0
               fi
               sleep 10
             done
 
             if [[ "$check_state" != "SUCCESS" ]]; then
-              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "Auto-merge timed out waiting for required check \`$REQUIRED_CHECK\` (last state: \`${check_state:-UNKNOWN}\`)."
-              exit 1
+              gh pr comment "$PR_NUMBER" --repo "$REPO_FULL" --body "$(printf 'Auto-merge deferred: timed out waiting for required check `%s` (last state: `%s`); `devkit dispatch` will retry once green.\n<!-- devkit-auto-merge-deferred: reason=check_timeout state=%s sha=%s -->' "$REQUIRED_CHECK" "${check_state:-UNKNOWN}" "${check_state:-UNKNOWN}" "$head_sha")"
+              exit 0
             fi
 
             if gh pr merge "$PR_NUMBER" --repo "$REPO_FULL" --squash --delete-branch --match-head-commit "$head_sha"; then
