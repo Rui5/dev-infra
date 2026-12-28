@@ -161,6 +161,8 @@ class HooksTests(unittest.TestCase):
             handoff_repo = Path(tmp) / "handoff"
             handoff_repo.mkdir()
             _git(handoff_repo, "init", "-b", "main")
+            _git(handoff_repo, "config", "user.name", "Synthetic")
+            _git(handoff_repo, "config", "user.email", "dev@example.invalid")
             (handoff_repo / ".dev-infra.json").write_text(
                 json.dumps({"project": "handoff", "guards": {"allow_for_review_handoff": True}}),
                 encoding="utf-8",
