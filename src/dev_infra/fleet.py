@@ -242,13 +242,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "defaults":
         if args.defaults_cmd == "show":
             path = resolve_host_defaults_path()
-            exists = bool(path is not None and (path.exists() or path.is_symlink()))
-            data = load_host_defaults(path) if path is not None and exists else {}
-            payload = {"path": str(path) if path is not None else None, "exists": exists, "defaults": data}
+            if path is None:
+                payload = {"path": None, "exists": False, "readable": True, "defaults": {}}
+                print(json.dumps(payload, indent=2))
+                return 0
+            readable = True
+            try:
+                exists = bool(path.exists() or path.is_symlink())
+            except PermissionError:
+                exists = False
+                readable = False
+            data: dict[str, dict[str, Any]] = {}
+            if exists:
+                try:
+                    data = load_host_defaults(path)
+                except ConfigError as exc:
+                    cause = exc.__cause__
+                    inner = cause.__cause__ if cause is not None else None
+                    if isinstance(cause, PermissionError) or isinstance(inner, PermissionError):
+                        readable = False
+                        data = {}
+                    else:
+                        raise
+            payload = {"path": str(path), "exists": exists, "readable": readable, "defaults": data}
             print(json.dumps(payload, indent=2))
             return 0
         target = resolve_host_defaults_path() or DEFAULT_HOST_DEFAULTS_PATH
-        if (target.exists() or target.is_symlink()) and not args.overwrite:
+        try:
+            target_exists = target.exists() or target.is_symlink()
+        except PermissionError as exc:
+            print(json.dumps({"path": str(target), "error": f"permission_denied: {exc}"}, indent=2))
+            return 1
+        if target_exists and not args.overwrite:
             print(json.dumps({"path": str(target), "error": "exists_use_overwrite"}, indent=2))
             return 1
         written = write_host_defaults(starter_host_defaults(), explicit=target)
