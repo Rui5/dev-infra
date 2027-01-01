@@ -252,6 +252,7 @@ def _try_recover_escalated(
     af_state_path = autofix_worker.state_paths(cfg)[1]
     af_state = autofix_worker._read_state(af_state_path)
     checked = dict(af_state.get("stale_ci_checked") or {})
+    infra_checked = dict(af_state.get("infra_recovered") or {})
     fetched_base, cur_base = False, ""
     for pr in prs:
         labels, pr_num = _labels_set(pr), int(pr.get("number", 0))
@@ -292,19 +293,63 @@ def _try_recover_escalated(
             restore = marker.get("restore_label") or ""
             if restore not in (autofix_worker.REVIEW_NEEDED, autofix_worker.REVIEW_CHANGES_REQUESTED):
                 continue
+            head_sha = str(pr.get("headRefOid") or "")
+            infra_key = f"{pr_num}:{head_sha}:{cur_infra}"
+            if infra_checked.get(infra_key):
+                continue
             if dry_run:
                 return {"project": cfg.project, "dispatched": "recover_infra", "pr": pr_num, "restore": restore, "dry_run": True}
-            autofix_worker._edit_pr_labels(gh, cfg.repo, pr_num, add=[restore], remove=[autofix_worker.AUTO_NEEDS_HUMAN], cwd=cfg.repo_root, runner=runner)
-            runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"Auto-retrying after `dev-infra` updated (`{marker['dev_infra_sha'][:7]}` → `{cur_infra[:7]}`); restored `{restore}`."], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            for sp, key in ((reviewer_worker.state_paths(cfg)[1], "infra_failures"), (autofix_worker.state_paths(cfg)[1], "revision_attempts")):
-                if sp.exists():
-                    try:
-                        st = json.loads(read_private(sp))
-                        m = dict(st.get(key) or {})
-                        st[key] = {k: v for k, v in m.items() if not str(k).startswith(f"{pr_num}:")}
-                        atomic_private_json(sp, st, repo_root=cfg.repo_root)
-                    except (OSError, ValueError):
-                        pass
+            try:
+                autofix_worker._edit_pr_labels(
+                    gh,
+                    cfg.repo,
+                    pr_num,
+                    add=[restore],
+                    remove=[autofix_worker.AUTO_NEEDS_HUMAN],
+                    cwd=cfg.repo_root,
+                    strict=True,
+                    runner=runner,
+                )
+            except (RuntimeError, subprocess.SubprocessError, OSError):
+                continue
+            rec_marker = auto_heal.render_escalation_marker(
+                "recovered", dev_infra_sha=cur_infra, sha=head_sha
+            )
+            runner(
+                [
+                    gh,
+                    "pr",
+                    "comment",
+                    str(pr_num),
+                    "--repo",
+                    cfg.repo,
+                    "--body",
+                    f"Auto-retrying after `dev-infra` updated (`{marker['dev_infra_sha'][:7]}` → `{cur_infra[:7]}`); restored `{restore}`.\n{rec_marker}",
+                ],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            rev_sp = reviewer_worker.state_paths(cfg)[1]
+            if rev_sp.exists():
+                try:
+                    st = json.loads(read_private(rev_sp))
+                    m = dict(st.get("infra_failures") or {})
+                    st["infra_failures"] = {k: v for k, v in m.items() if not str(k).startswith(f"{pr_num}:")}
+                    atomic_private_json(rev_sp, st, repo_root=cfg.repo_root)
+                except (OSError, ValueError):
+                    pass
+            try:
+                af_state = autofix_worker._read_state(af_state_path)
+                if "revision_attempts" in af_state or af_state.get("revision_attempts"):
+                    m = dict(af_state.get("revision_attempts") or {})
+                    af_state["revision_attempts"] = {k: v for k, v in m.items() if not str(k).startswith(f"{pr_num}:")}
+                infra_checked[infra_key] = True
+                af_state["infra_recovered"] = infra_checked
+                atomic_private_json(af_state_path, af_state, repo_root=cfg.repo_root)
+            except (OSError, ValueError):
+                pass
             return {"project": cfg.project, "dispatched": "recover_infra", "pr": pr_num, "restore": restore, "ts": _now_iso()}
     return None
 

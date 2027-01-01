@@ -718,6 +718,50 @@ class AutoHealTest(unittest.TestCase):
             ),
             parsed,
         )
+        # Missing, empty, or null author fails closed when allowed_authors is non-empty (F1)
+        for bad_comment in (
+            {"author": None, "body": marker},
+            {"author": {}, "body": marker},
+            {"author": {"login": ""}, "body": marker},
+            {"body": marker},
+        ):
+            self.assertIsNone(
+                auto_heal.parse_latest_escalation_marker(
+                    [bad_comment],
+                    allowed_authors=("owner1",),
+                    head_sha=sha2,
+                )
+            )
+            # Also does not override a legitimate earlier allowed-author marker
+            self.assertEqual(
+                auto_heal.parse_latest_escalation_marker(
+                    [
+                        {"author": {"login": "owner1"}, "body": marker},
+                        {**bad_comment, "body": "auto:needs-human"},
+                    ],
+                    allowed_authors=("owner1",),
+                    head_sha=sha2,
+                ),
+                parsed,
+            )
+        # Recovery marker is terminal and supersedes an older infra marker on same head_sha (F2)
+        infra_marker = auto_heal.render_escalation_marker(
+            "infra", dev_infra_sha=sha1, sha=sha2, restore_label="review:needed"
+        )
+        rec_marker = auto_heal.render_escalation_marker(
+            "recovered", dev_infra_sha="d" * 40, sha=sha2
+        )
+        self.assertIsNone(
+            auto_heal.parse_latest_escalation_marker(
+                [
+                    {"author": {"login": "owner1"}, "body": infra_marker},
+                    {"author": {"login": "owner1"}, "body": f"Auto-retrying\n{rec_marker}"},
+                    {"author": {"login": "owner1"}, "body": "Review loop halted: arbiter owner_question"},
+                ],
+                allowed_authors=("owner1",),
+                head_sha=sha2,
+            )
+        )
 
 
 if __name__ == "__main__":

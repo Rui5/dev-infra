@@ -120,10 +120,12 @@ class TransientError(RuntimeError):
 
 
 def _is_transient_error(exc: Exception) -> bool:
+    if auto_heal.is_quota_error(exc):
+        return False
     if isinstance(exc, (TransientError, TimeoutError, subprocess.TimeoutExpired)):
         return True
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("timeout", "timed out", "502", "503", "504", "rate limit", "connection reset", "temporarily unavailable"))
+    return any(tok in msg for tok in ("timeout", "timed out", "502", "503", "504", "connection reset", "temporarily unavailable"))
 
 
 def _edit_issue_labels(
@@ -2058,21 +2060,24 @@ def try_recover_stale_ci_pr(
     try:
         with exclusive_lock(lock_path, repo_root=cfg.repo_root):
             gh = resolve_gh_bin(gh_bin)
-            view = runner([gh, "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "headRefName,labels,comments,files"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
-            pr = json.loads(view.stdout or "{}")
-            labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
-            pr_files = [str(f.get("path") or "") for f in (pr.get("files") or []) if isinstance(f, dict)]
-            branch = str(pr.get("headRefName") or "")
-            if "risk:high" in labels or not branch or any(matches_any_path(p, cfg.never_auto_ship_paths) or is_sensitive(p) for p in pr_files):
-                return {"project": cfg.project, "state": "not_recovered", "reason": "protected_pr", "pr": pr_number}
-            base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
-            runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-            cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
-            wt = cfg.paths.worktree_root / f"recover-pr-{pr_number}"
-            if wt.exists():
-                runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            wt: Optional[Path] = None
             try:
+                view = runner([gh, "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "headRefName,labels,comments,files"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+                pr = json.loads(view.stdout or "{}")
+                if not isinstance(pr, dict):
+                    raise ValueError("invalid pr payload")
+                labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
+                pr_files = [str(f.get("path") or "") for f in (pr.get("files") or []) if isinstance(f, dict)]
+                branch = str(pr.get("headRefName") or "")
+                if "risk:high" in labels or not branch or any(matches_any_path(p, cfg.never_auto_ship_paths) or is_sensitive(p) for p in pr_files):
+                    return {"project": cfg.project, "state": "not_recovered", "reason": "protected_pr", "pr": pr_number}
+                base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+                runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+                wt = cfg.paths.worktree_root / f"recover-pr-{pr_number}"
+                if wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
                 runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
                 pre_sha = runner(["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip()
                 if not _try_rebase_resolves_ci(wt, cfg, base_ref, pre_sha, runner=runner):
@@ -2091,8 +2096,17 @@ def try_recover_stale_ci_pr(
                 status = {"project": cfg.project, "state": "recovered", "pr": pr_number, "reshipped": can_reship, "ts": _now_iso()}
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                 return status
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                return {
+                    "project": cfg.project,
+                    "state": "not_recovered",
+                    "reason": "recovery_error",
+                    "error": _sanitize_error_comment(str(exc), cfg),
+                    "pr": pr_number,
+                    "ts": _now_iso(),
+                }
             finally:
-                if wt.exists():
+                if wt is not None and wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
     except LockBusy:
         return {"project": cfg.project, "state": "busy", "pr": pr_number}

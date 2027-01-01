@@ -649,7 +649,7 @@ def parse_latest_escalation_marker(
             continue
         author_obj = comment.get("author")
         login = author_obj.get("login") if isinstance(author_obj, dict) else author_obj
-        if allowed and login and str(login) not in allowed:
+        if allowed and (not login or str(login) not in allowed):
             continue
         body = str(comment.get("body") or "")
         matches = list(_ESCALATION_MARKER_RE.finditer(body))
@@ -659,6 +659,8 @@ def parse_latest_escalation_marker(
             continue
         kv = {k.strip(): v.strip() for tok in matches[-1].group(1).split() if "=" in tok for k, _, v in [tok.partition("=")]}
         if head_sha and kv.get("sha") != head_sha:
+            return None
+        if kv.get("kind") == "recovered":
             return None
         if kv.get("kind"):
             return kv
