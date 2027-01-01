@@ -30,6 +30,7 @@ _NON_INHERITABLE_SUBKEYS: dict[str, frozenset[str]] = {
         {
             "launchd_prefix",
             "health_url",
+            "health_ca_file",
             "start_command",
             "stop_command",
             "build_command",
@@ -195,6 +196,7 @@ class OpsConfig:
     health_timeout_seconds: int = 3
     start_if_stopped: bool = True
     health_url: Optional[str] = None
+    health_ca_file: Optional[Path] = None
     start_command: Optional[tuple[str, ...]] = None
     stop_command: Optional[tuple[str, ...]] = None
     build_command: Optional[tuple[str, ...]] = None
@@ -1108,6 +1110,15 @@ def load_project_config(
         ),
         start_if_stopped=bool(raw_ops.get("start_if_stopped", True)),
         health_url=(str(raw_ops["health_url"]).strip() if raw_ops.get("health_url") else None),
+        health_ca_file=(
+            (
+                Path(str(raw_ops["health_ca_file"]).strip()).expanduser()
+                if Path(str(raw_ops["health_ca_file"]).strip()).expanduser().is_absolute()
+                else (paths.data_root / str(raw_ops["health_ca_file"]).strip())
+            )
+            if raw_ops.get("health_ca_file")
+            else None
+        ),
         start_command=_as_str_tuple(raw_ops.get("start_command"), "ops.start_command", allow_none=True),
         stop_command=_as_str_tuple(raw_ops.get("stop_command"), "ops.stop_command", allow_none=True),
         build_command=_as_str_tuple(raw_ops.get("build_command"), "ops.build_command", allow_none=True),

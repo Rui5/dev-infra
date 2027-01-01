@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import deploy_watcher, init_project, live_checkout, ops_notify, watchdog
+from dev_infra import config, deploy_watcher, init_project, live_checkout, ops_notify, watchdog
 from dev_infra.fs import StorageError, write_exec_wrapper, write_launch_agent_plist
 
 
@@ -800,6 +800,104 @@ class OpsAndInitTests(unittest.TestCase):
             r2 = watchdog.run_check(repo, now_ts=10050.0, prober=lambda u, t: (False, "down"))
             self.assertEqual(r2["state"], "attention_required")
             self.assertEqual(r2["reason"], "restart_budget_exhausted")
+
+    def test_resolve_health_ca_file_explicit_auto_and_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            data_root = root / "svc-data"
+            outside = root / "outside"
+            repo.mkdir()
+            (data_root / "config").mkdir(parents=True)
+            outside.mkdir()
+            cert = data_root / "config" / "localhost.crt"
+            cert.write_text("dummy-cert", encoding="utf-8")
+            ext_cert = outside / "ext.crt"
+            ext_cert.write_text("dummy-ext", encoding="utf-8")
+
+            def _write_cfg(ops: dict) -> config.ProjectConfig:
+                (repo / ".dev-infra.json").write_text(
+                    json.dumps(
+                        {
+                            "project": "svc",
+                            "paths": {"worktree_root": str(root / "work"), "data_root": str(data_root)},
+                            "ops": ops,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return config.load_project_config(repo)
+
+            # Auto-discover loopback HTTPS CA under data_root
+            cfg = _write_cfg({"health_url": "https://127.0.0.1:8443/health"})
+            self.assertEqual(watchdog.resolve_health_ca_file(cfg), cert)
+
+            # Reject non-loopback HTTPS host
+            cfg_remote = _write_cfg({"health_url": "https://example.invalid:8443/health"})
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg_remote))
+
+            # Explicit relative health_ca_file resolves against data_root
+            cfg_exp = _write_cfg({"health_url": "https://example.invalid/health", "health_ca_file": "config/localhost.crt"})
+            self.assertEqual(watchdog.resolve_health_ca_file(cfg_exp), cert)
+
+            # Reject symlinked explicit health_ca_file
+            sym_exp = data_root / "config" / "sym.crt"
+            sym_exp.symlink_to(ext_cert)
+            cfg_sym_exp = _write_cfg({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": "config/sym.crt"})
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg_sym_exp))
+
+            # Reject symlinked auto-discovered cert
+            cert.unlink()
+            cert.symlink_to(ext_cert)
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg))
+
+            # Reject parent-directory symlink traversal outside data_root
+            sym_exp.unlink()
+            cert.unlink()
+            (data_root / "config").rmdir()
+            (data_root / "config").symlink_to(outside)
+            (outside / "localhost.crt").write_text("dummy", encoding="utf-8")
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg))
+
+    def test_probe_health_url_uses_ca_file_and_catches_invalid_pem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_ca = Path(tmp).resolve() / "bad.crt"
+            bad_ca.write_text("not-a-valid-pem", encoding="utf-8")
+
+            ok, detail = watchdog.probe_health_url("https://127.0.0.1:8443/health", ca_file=bad_ca)
+            self.assertFalse(ok)
+            self.assertTrue(detail)
+
+            fake_ctx = object()
+            class _FakeResp:
+                status = 200
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            seen: dict = {}
+            class _FakeOpener:
+                def open(self, req, timeout=3.0):
+                    seen["url"] = req.full_url
+                    seen["timeout"] = timeout
+                    return _FakeResp()
+
+            def _fake_build_opener(*handlers):
+                seen["handlers"] = handlers
+                return _FakeOpener()
+
+            with (
+                patch("dev_infra.watchdog.ssl.create_default_context", return_value=fake_ctx) as mock_ctx,
+                patch("dev_infra.watchdog.urllib.request.build_opener", side_effect=_fake_build_opener),
+            ):
+                ok2, detail2 = watchdog.probe_health_url("https://127.0.0.1:8443/health", timeout=2.5, ca_file=bad_ca)
+            self.assertTrue(ok2)
+            self.assertEqual(detail2, "HTTP 200")
+            mock_ctx.assert_called_once_with(cafile=str(bad_ca))
+            self.assertEqual(seen["url"], "https://127.0.0.1:8443/health")
+            self.assertEqual(seen["timeout"], 2.5)
+            self.assertTrue(any(isinstance(h, watchdog.urllib.request.HTTPSHandler) and h._context is fake_ctx for h in seen["handlers"]))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from dev_infra import auto_heal
 from dev_infra.config import load_project_config
-from dev_infra.watchdog import probe_health_url
+from dev_infra.watchdog import probe_health_url, resolve_health_ca_file
 
 
 def run_smoke(
@@ -21,7 +21,7 @@ def run_smoke(
     *,
     timeout: int = 120,
     command_only: bool = False,
-    prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    prober: Optional[Callable[[str, float], tuple[bool, str]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Execute verify.smoke against an ephemeral synthetic data dir (or probe ops.health_url)."""
@@ -58,7 +58,10 @@ def run_smoke(
         return {"ok": True, "mode": "unconfigured", "duration_ms": 0, "detail": "no verify.smoke configured (command-only)"}
 
     if cfg.ops.health_url:
-        ok, detail = prober(cfg.ops.health_url, float(min(timeout, cfg.ops.health_timeout_seconds)))
+        active_prober = prober or (
+            lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
+        )
+        ok, detail = active_prober(cfg.ops.health_url, float(min(timeout, cfg.ops.health_timeout_seconds)))
         duration_ms = int((time.monotonic() - start) * 1000)
         return {"ok": ok, "mode": "health_url", "duration_ms": duration_ms, "detail": detail}
 

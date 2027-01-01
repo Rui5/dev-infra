@@ -370,6 +370,66 @@ class ScoutAndAutopilotTests(unittest.TestCase):
             self.assertTrue(un["removed_plist"])
             self.assertTrue(un["removed_wrapper"])
 
+    def test_sync_clean_dev_infra_checkout_states_and_dry_run_skips_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "origin.git"
+            seed = root / "seed"
+            clone = root / "dev-infra"
+            _git(root, "init", "--bare", "-b", "main", str(origin))
+            _git(root, "clone", str(origin), str(seed))
+            _git(seed, "config", "user.name", "Synthetic")
+            _git(seed, "config", "user.email", "dev@example.invalid")
+            (seed / "f.txt").write_text("v1\n", encoding="utf-8")
+            _git(seed, "add", "f.txt")
+            _git(seed, "commit", "-m", "v1")
+            _git(seed, "push", "-u", "origin", "main")
+            _git(root, "clone", str(origin), str(clone))
+            _git(clone, "config", "user.name", "Synthetic")
+            _git(clone, "config", "user.email", "dev@example.invalid")
+
+            # Advance origin/main to v2
+            (seed / "f.txt").write_text("v2\n", encoding="utf-8")
+            _git(seed, "commit", "-am", "v2")
+            _git(seed, "push", "origin", "main")
+            _git(clone, "fetch", "origin", "main")
+
+            # dry_run must NOT call git fetch
+            seen_cmds: list[list[str]] = []
+            real_run = subprocess.run
+            def _recording_runner(cmd, **kw):
+                seen_cmds.append([str(c) for c in cmd])
+                return real_run(cmd, **kw)
+
+            dry = autopilot.sync_clean_dev_infra_checkout(clone, dry_run=True, runner=_recording_runner)
+            self.assertEqual(dry["state"], "would_update")
+            self.assertFalse(any("fetch" in c for c in seen_cmds))
+
+            # dirty checkout skips
+            (clone / "dirty.txt").write_text("x\n", encoding="utf-8")
+            self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["reason"], "dirty")
+            (clone / "dirty.txt").unlink()
+
+            # off-main branch skips
+            _git(clone, "checkout", "-b", "feat/other")
+            self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["reason"], "not_on_main")
+            _git(clone, "checkout", "main")
+
+            # clean ff-only main updates
+            upd = autopilot.sync_clean_dev_infra_checkout(clone)
+            self.assertEqual(upd["state"], "updated")
+            self.assertEqual((clone / "f.txt").read_text(encoding="utf-8"), "v2\n")
+            self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["state"], "up_to_date")
+
+            # diverged main skips
+            (clone / "local.txt").write_text("local\n", encoding="utf-8")
+            _git(clone, "add", "local.txt")
+            _git(clone, "commit", "-m", "local")
+            (seed / "f.txt").write_text("v3\n", encoding="utf-8")
+            _git(seed, "commit", "-am", "v3")
+            _git(seed, "push", "origin", "main")
+            self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["reason"], "diverged")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,11 +6,13 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Optional, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from dev_infra.config import ProjectConfig, load_project_config
@@ -44,11 +46,40 @@ def is_quarantined(cfg: ProjectConfig) -> bool:
     )
 
 
-def probe_health_url(url: str, *, timeout: float = 3.0) -> tuple[bool, str]:
-    """Perform a loopback HTTP health probe ignoring system proxies."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_AUTO_CA_RELPATHS = ("config/localhost.crt", "tls/localhost.crt", "config/ca.crt", "tls/ca.crt")
+
+
+def resolve_health_ca_file(cfg: ProjectConfig) -> Optional[Path]:
+    """Return a non-symlink explicit or auto-discovered loopback HTTPS CA cert path."""
+    if cfg.ops.health_ca_file is not None:
+        p = Path(cfg.ops.health_ca_file)
+        return p if (not p.is_symlink() and p.is_file()) else None
+    if not cfg.ops.health_url:
+        return None
+    parsed = urllib.parse.urlparse(cfg.ops.health_url)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        return None
+    data_root_resolved = cfg.paths.data_root.resolve()
+    for rel in _AUTO_CA_RELPATHS:
+        cand = cfg.paths.data_root / rel
+        if not cand.is_symlink() and cand.is_file() and cand.resolve().is_relative_to(data_root_resolved):
+            return cand
+    return None
+
+
+def probe_health_url(
+    url: str, *, timeout: float = 3.0, ca_file: Optional[Path] = None
+) -> tuple[bool, str]:
+    """Perform a loopback HTTP/HTTPS health probe ignoring system proxies."""
     req = urllib.request.Request(url, method="GET")
     try:
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if url.lower().startswith("https://") and ca_file is not None:
+            handlers.append(
+                urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_file)))
+            )
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=timeout) as resp:
             code = int(getattr(resp, "status", 200))
             return (200 <= code < 300), f"HTTP {code}"
@@ -83,7 +114,7 @@ def run_check(
     *,
     dry_run: bool = False,
     now_ts: Optional[float] = None,
-    prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    prober: Optional[Callable[[str, float], tuple[bool, str]]] = None,
     incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -113,11 +144,14 @@ def run_check(
         atomic_private_json(status_path, status, repo_root=cfg.repo_root)
         return status
 
+    active_prober = prober or (
+        lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
+    )
     ts = time.time() if now_ts is None else now_ts
     try:
         with exclusive_lock(lock_path, repo_root=cfg.repo_root):
             state = _read_state(state_path)
-            ok, detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+            ok, detail = active_prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
             if ok:
                 status = {"project": cfg.project, "state": "healthy", "detail": detail, "ts": _now_iso()}
                 atomic_private_json(status_path, status, repo_root=cfg.repo_root)
@@ -189,7 +223,7 @@ def run_check(
                     post_ok = False
                     post_detail = f"start_command timed out after {cfg.ops.restart_timeout_seconds}s"
                 else:
-                    post_ok, post_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                    post_ok, post_detail = active_prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
                 if not timed_out and rc == 0 and post_ok:
                     status = {
                         "project": cfg.project,

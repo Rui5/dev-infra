@@ -29,7 +29,7 @@ from dev_infra.fs import (
 )
 from dev_infra.land_branch import run_verify
 from dev_infra.ops_notify import send_ops_notification
-from dev_infra.watchdog import is_quarantined, probe_health_url
+from dev_infra.watchdog import is_quarantined, probe_health_url, resolve_health_ca_file
 
 
 def _now_iso() -> str:
@@ -119,7 +119,7 @@ def run_poll(
     *,
     dry_run: bool = False,
     now: Optional[datetime] = None,
-    prober: Callable[[str, float], tuple[bool, str]] = lambda u, t: probe_health_url(u, timeout=t),
+    prober: Optional[Callable[[str, float], tuple[bool, str]]] = None,
     incident_hook: Optional[Callable[..., dict[str, Any]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     verify_retries: int = 2,
@@ -378,7 +378,10 @@ def run_poll(
             if fail_reason is None and cfg.ops.health_url:
                 attempts = max(1, int(health_retries))
                 for attempt in range(attempts):
-                    health_ok, health_detail = prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
+                    active_prober = prober or (
+                        lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
+                    )
+                    health_ok, health_detail = active_prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
                     if health_ok:
                         break
                     if attempt + 1 < attempts and health_retry_delay > 0:

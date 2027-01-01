@@ -131,6 +131,42 @@ def _default_dispatch(repo_root: Path, **kw: Any) -> dict[str, Any]:
     )
 
 
+def sync_clean_dev_infra_checkout(
+    repo_root: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Fast-forward a clean primary dev-infra main checkout when origin/main advances."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        return {"state": "skipped", "reason": "not_git_repo"}
+    br = runner(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, check=False, capture_output=True, text=True)
+    if br.returncode != 0 or (br.stdout or "").strip() != "main":
+        return {"state": "skipped", "reason": "not_on_main"}
+    st = runner(["git", "status", "--porcelain"], cwd=root, check=False, capture_output=True, text=True)
+    if st.returncode != 0 or (st.stdout or "").strip():
+        return {"state": "skipped", "reason": "dirty"}
+    if not dry_run:
+        runner(["git", "fetch", "origin", "main"], cwd=root, check=False, capture_output=True, text=True)
+    loc = runner(["git", "rev-parse", "HEAD"], cwd=root, check=False, capture_output=True, text=True)
+    rem = runner(["git", "rev-parse", "origin/main"], cwd=root, check=False, capture_output=True, text=True)
+    local_sha, remote_sha = (loc.stdout or "").strip(), (rem.stdout or "").strip()
+    if not local_sha or not remote_sha or loc.returncode != 0 or rem.returncode != 0:
+        return {"state": "skipped", "reason": "rev_parse_failed"}
+    if local_sha == remote_sha:
+        return {"state": "up_to_date", "sha": local_sha[:8]}
+    anc = runner(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=root, check=False, capture_output=True, text=True)
+    if anc.returncode != 0:
+        return {"state": "skipped", "reason": "diverged"}
+    if dry_run:
+        return {"state": "would_update", "from": local_sha[:8], "to": remote_sha[:8]}
+    mg = runner(["git", "merge", "--ff-only", "origin/main"], cwd=root, check=False, capture_output=True, text=True)
+    if mg.returncode != 0:
+        return {"state": "skipped", "reason": "ff_failed"}
+    return {"state": "updated", "from": local_sha[:8], "to": remote_sha[:8]}
+
+
 def run_fleet_cycle(
     *,
     registry_path: Optional[Path] = None,
@@ -141,6 +177,7 @@ def run_fleet_cycle(
     dispatch_fn: Callable[..., dict[str, Any]] = _default_dispatch,
     deploy_fn: Callable[..., dict[str, Any]] = deploy_watcher.run_poll,
     watchdog_fn: Callable[..., dict[str, Any]] = watchdog.run_check,
+    self_update_fn: Optional[Callable[..., dict[str, Any]]] = sync_clean_dev_infra_checkout,
     agents_dir: Optional[Path] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -156,6 +193,12 @@ def run_fleet_cycle(
 
     try:
         with exclusive_lock(lock_path):
+            self_upd: dict[str, Any] = {"state": "skipped", "reason": "disabled"}
+            if self_update_fn is not None:
+                try:
+                    self_upd = self_update_fn(dry_run=dry_run, runner=runner)
+                except Exception as exc:
+                    self_upd = {"state": "skipped", "reason": str(exc)[:120]}
             results: list[dict[str, Any]] = []
             for name in sorted(reg):
                 if project_filter and name != project_filter:
@@ -219,12 +262,14 @@ def run_fleet_cycle(
 
                 results.append(proj_res)
 
-            summary = {
+            summary: dict[str, Any] = {
                 "state": "dry_run" if dry_run else "ok",
                 "projects_checked": len(results),
                 "results": results,
                 "ts": _now_iso(),
             }
+            if self_upd.get("state") == "updated":
+                summary["self_update"] = self_upd
             if not dry_run:
                 atomic_private_json(status_path, summary)
             return summary
