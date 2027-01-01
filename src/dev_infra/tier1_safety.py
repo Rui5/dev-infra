@@ -65,6 +65,7 @@ _CONFIG_WEAKEN_RE = re.compile(
     r'enable_pre_ship_gate|enable_tier1_safety_check)"\s*:\s*false\b'
 )
 _SELF_ENABLE_WAIVER_RE = re.compile(r'"tier1_safe_auto_ship"\s*:\s*true\b')
+_SELF_ENABLE_SECONDARY_AUDIT_RE = re.compile(r'"tier1_fallback_secondary_audit"\s*:\s*true\b')
 _SELF_ENABLE_HANDOFF_RE = re.compile(r'"allow_for_review_handoff"\s*:\s*true\b')
 _PROTECTED_LIST_KEYS_RE = re.compile(r'"(high_risk_paths|never_auto_ship_paths)"\s*:')
 
@@ -372,6 +373,12 @@ def scan_tier1_hazards(
                         rel,
                         "self-enabling tier1_safe_auto_ship is blocked",
                     )
+                if _SELF_ENABLE_SECONDARY_AUDIT_RE.search(line):
+                    _add_hazard(
+                        "guard_or_config_weakening",
+                        rel,
+                        "self-enabling tier1_fallback_secondary_audit is blocked",
+                    )
                 if _SELF_ENABLE_HANDOFF_RE.search(line):
                     _add_hazard(
                         "guard_or_config_weakening",
@@ -441,6 +448,21 @@ def scan_tier1_hazards(
     }
 
 
+def select_secondary_audit_model(cfg: ProjectConfig) -> str:
+    """Choose a distinct cross-family model for Stage 5 secondary Tier 1 adversarial audit."""
+    if cfg.autofix.tier1_secondary_audit_model:
+        return cfg.autofix.tier1_secondary_audit_model
+    primary = (
+        cfg.autofix.arbiter_model
+        or cfg.autofix.reviewer_model
+        or cfg.autofix.phase_models.get("review")
+        or ""
+    ).lower()
+    if "claude" in primary:
+        return "gemini-4-neon-high"
+    return "claude-opus-5-5-high"
+
+
 def run_tier1_safety_audit(
     worktree: Path,
     cfg: ProjectConfig,
@@ -452,14 +474,17 @@ def run_tier1_safety_audit(
     det_analysis: dict[str, Any],
     pr_diff: str,
     base_ref: Optional[str] = None,
+    phase: str = "tier1_safe_audit",
+    model_override: Optional[str] = None,
     agy_bin: str = "agy",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
     """Run a strictly read-only adversarial safety audit on a Tier 1 PR."""
     prompt = (
-        f"[PR #{pr_num} | tier1_safe_audit]\n"
+        f"[PR #{pr_num} | {phase}]\n"
         "You are a strictly read-only security auditor evaluating a Tier 1 PR BEFORE human review.\n"
-        "Do NOT edit any files. Return JSON with keys:\n"
+        "Do NOT edit any files. Decide from the provided diff first; if inspecting files, stay strictly "
+        "within this worktree and never call read_file on .git or external paths. Return JSON with keys:\n"
         "{safety_verdict: 'safe_reversible'|'needs_human_review'|'unsafe_block', "
         "reversibility: 'trivial_revert'|'requires_rollback_steps'|'irreversible', "
         "risk_summary: str, specific_checks_verified: [str], "
@@ -473,7 +498,15 @@ def run_tier1_safety_audit(
         f"Diff (truncated):\n{pr_diff[:18000]}"
     )
     try:
-        raw = _invoke_phase(worktree, cfg, "tier1_safe_audit", prompt, agy_bin=agy_bin, runner=runner)
+        raw = _invoke_phase(
+            worktree,
+            cfg,
+            phase,
+            prompt,
+            model_override=model_override,
+            agy_bin=agy_bin,
+            runner=runner,
+        )
         if base_ref is not None:
             validate_diff_guardrails(worktree, cfg, base_ref=base_ref, phase="design", runner=runner)
     except Exception as exc:
@@ -523,6 +556,7 @@ def evaluate_tier1_pr(
     base_ref: Optional[str] = None,
     agy_bin: str = "agy",
     audit_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    secondary_audit_fn: Optional[Callable[..., dict[str, Any]]] = None,
     decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -577,6 +611,7 @@ def evaluate_tier1_pr(
     from dev_infra import decisions
 
     dec_impl = decisions_fn or decisions.evaluate_tier1_safety_check
+    dec_unconfigured = decisions_fn is None and decisions.load_api_key()[0] is None
     dec = dec_impl(
         cfg,
         pr_title=pr_title,
@@ -586,6 +621,56 @@ def evaluate_tier1_pr(
         det_hard_blocks=det["hard_blocks"],
         prd_text=prd_text,
     )
+
+    secondary_audit: Optional[dict[str, Any]] = None
+    secondary_audit_model: Optional[str] = None
+    can_run_secondary = (
+        dec is None
+        and cfg.autofix.tier1_safe_auto_ship
+        and det["waiver_eligible"]
+        and not det["block_and_fix_hazards"]
+        and audit.get("safety_verdict") == "safe_reversible"
+        and audit.get("reversibility") == "trivial_revert"
+        and not audit.get("blocking_security_issues")
+        and (
+            secondary_audit_fn is not None
+            or (dec_unconfigured and cfg.autofix.tier1_fallback_secondary_audit and worktree is not None)
+        )
+    )
+    if can_run_secondary:
+        secondary_audit_model = select_secondary_audit_model(cfg)
+        if secondary_audit_fn is not None:
+            secondary_audit = secondary_audit_fn(
+                worktree,
+                cfg,
+                pr_num=pr_num,
+                pr_title=pr_title,
+                changed_files=changed_files,
+                non_test_loc=non_test_loc,
+                det_analysis=det,
+                pr_diff=pr_diff,
+                base_ref=base_ref,
+                phase="tier1_safe_audit_secondary",
+                model_override=secondary_audit_model,
+                agy_bin=agy_bin,
+                runner=runner,
+            )
+        elif worktree is not None:
+            secondary_audit = run_tier1_safety_audit(
+                worktree,
+                cfg,
+                pr_num=pr_num,
+                pr_title=pr_title,
+                changed_files=changed_files,
+                non_test_loc=non_test_loc,
+                det_analysis=det,
+                pr_diff=pr_diff,
+                base_ref=base_ref,
+                phase="tier1_safe_audit_secondary",
+                model_override=secondary_audit_model,
+                agy_bin=agy_bin,
+                runner=runner,
+            )
 
     blocking_findings: list[dict[str, str]] = []
     for h in det["block_and_fix_hazards"]:
@@ -604,6 +689,26 @@ def evaluate_tier1_pr(
                 "summary": str(item.get("summary") or "Blocking security finding"),
             }
         )
+    if secondary_audit is not None:
+        sec_issues = secondary_audit.get("blocking_security_issues") or []
+        for item in sec_issues:
+            blocking_findings.append(
+                {
+                    "category": str(item.get("category") or "security_privacy"),
+                    "file": str(item.get("file") or ""),
+                    "summary": str(item.get("summary") or "Blocking security finding (secondary audit)"),
+                }
+            )
+        if secondary_audit.get("safety_verdict") == "unsafe_block" and not sec_issues:
+            blocking_findings.append(
+                {
+                    "category": "security_privacy",
+                    "file": "",
+                    "summary": str(
+                        secondary_audit.get("risk_summary") or "Secondary cross-family audit flagged unsafe diff"
+                    ),
+                }
+            )
     if dec is not None and dec.get("block_and_fix"):
         for reason in dec.get("block_reasons") or ["gemini-decision-2 flagged unsafe Tier 1 diff"]:
             blocking_findings.append(
@@ -618,12 +723,21 @@ def evaluate_tier1_pr(
         det["block_and_fix_hazards"]
         or audit.get("safety_verdict") == "unsafe_block"
         or bool(audit.get("blocking_security_issues"))
+        or (
+            secondary_audit is not None
+            and (
+                secondary_audit.get("safety_verdict") == "unsafe_block"
+                or bool(secondary_audit.get("blocking_security_issues"))
+            )
+        )
         or (dec is not None and bool(dec.get("block_and_fix")))
     ):
         return {
             "decision": "block_and_fix",
             "deterministic": det,
             "audit": audit,
+            "secondary_audit": secondary_audit,
+            "secondary_audit_model": secondary_audit_model,
             "decisions": dec,
             "blocking_findings": blocking_findings,
             "require_human_reasons": [],
@@ -639,7 +753,13 @@ def evaluate_tier1_pr(
     if audit.get("reversibility") != "trivial_revert":
         human_reasons.append(f"audit_reversibility:{audit.get('reversibility')}")
     if dec is None:
-        human_reasons.append("decisions_unavailable")
+        if secondary_audit is not None:
+            if secondary_audit.get("safety_verdict") != "safe_reversible":
+                human_reasons.append(f"secondary_audit_verdict:{secondary_audit.get('safety_verdict')}")
+            if secondary_audit.get("reversibility") != "trivial_revert":
+                human_reasons.append(f"secondary_audit_reversibility:{secondary_audit.get('reversibility')}")
+        else:
+            human_reasons.append("decisions_unavailable")
     elif not dec.get("safe_to_waive"):
         human_reasons.extend(dec.get("fail_reasons") or ["decisions_below_threshold"])
 
@@ -648,6 +768,8 @@ def evaluate_tier1_pr(
             "decision": "auto_waive_safe",
             "deterministic": det,
             "audit": audit,
+            "secondary_audit": secondary_audit,
+            "secondary_audit_model": secondary_audit_model,
             "decisions": dec,
             "blocking_findings": [],
             "require_human_reasons": [],
@@ -657,6 +779,8 @@ def evaluate_tier1_pr(
         "decision": "require_human",
         "deterministic": det,
         "audit": audit,
+        "secondary_audit": secondary_audit,
+        "secondary_audit_model": secondary_audit_model,
         "decisions": dec,
         "blocking_findings": [],
         "require_human_reasons": human_reasons,
@@ -682,8 +806,19 @@ def format_tier1_brief(analysis: dict[str, Any]) -> str:
         + (", ".join(f"`{b}`" for b in hard_blocks) if hard_blocks else "none")
     )
 
+    secondary_audit = analysis.get("secondary_audit")
+    secondary_model = analysis.get("secondary_audit_model") or "cross-family"
     if dec is None:
-        lines.append("- **gemini-decision-2:** unavailable (fail-closed -> human review)")
+        if isinstance(secondary_audit, dict):
+            sec_summary = str(secondary_audit.get("risk_summary") or "").strip()
+            sec_line = (
+                f"- **Stage 5 cross-family secondary audit (`{secondary_model}`):** "
+                f"`{secondary_audit.get('safety_verdict')}` / `{secondary_audit.get('reversibility')}`"
+                + (f" — {sec_summary}" if sec_summary else "")
+            )
+            lines.append(sec_line)
+        else:
+            lines.append("- **gemini-decision-2:** unavailable (fail-closed -> human review)")
     else:
         hazards = dec.get("hazard_probs") or {}
         hz_text = ", ".join(f"{k}={float(v):.2f}" for k, v in sorted(hazards.items()))

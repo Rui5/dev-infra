@@ -114,6 +114,9 @@ def _edit_pr_labels(
         raise RuntimeError(f"gh edit labels failed (PR #{pr_num}, exit {proc.returncode}): {detail}")
 
 
+_LOCAL_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]{1,64}(?:/[^\s'\",;:)\]]*)?")
+
+
 def _sanitize_error_comment(
     text: str,
     cfg: ProjectConfig,
@@ -121,7 +124,7 @@ def _sanitize_error_comment(
     max_len: int = 400,
     default: str = "unexpected error",
 ) -> str:
-    msg = (text or "").strip()[:max_len]
+    msg = _LOCAL_HOME_PATH_RE.sub("<local-path>", (text or "").strip())[:max_len]
     if not msg:
         return default
     if scan_content("<content>", msg.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
@@ -279,6 +282,8 @@ def build_agy_command(
     prompt: str,
     *,
     step_up: bool = False,
+    model_override: Optional[str] = None,
+    effort_override: Optional[str] = None,
     agy_bin: str = "agy",
     work_dir: Optional[Path] = None,
 ) -> list[str]:
@@ -319,12 +324,17 @@ def build_agy_command(
     elif phase == "scout":
         model = cfg.autofix.scout_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.scout_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
-    elif phase in ("arbiter", "tier1_safe_audit"):
+    elif phase in ("arbiter", "tier1_safe_audit", "tier1_safe_audit_secondary"):
         model = cfg.autofix.arbiter_model or cfg.autofix.reviewer_model or cfg.autofix.phase_models.get("review")
         effort = cfg.autofix.arbiter_effort or cfg.autofix.reviewer_effort or cfg.autofix.phase_efforts.get("review")
     else:
         model = cfg.autofix.phase_models.get(phase)
         effort = cfg.autofix.phase_efforts.get(phase)
+
+    if model_override:
+        model = model_override
+    if effort_override:
+        effort = effort_override
 
     if model:
         cmd.extend(["--model", model])
@@ -432,6 +442,7 @@ def validate_diff_guardrails(
 
 def _sanitized_agy_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["DEVKIT_PROCEED"] = "0"
     return env
 
 
@@ -442,10 +453,21 @@ def _invoke_phase(
     prompt: str,
     *,
     step_up: bool = False,
+    model_override: Optional[str] = None,
+    effort_override: Optional[str] = None,
     agy_bin: str = "agy",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
-    cmd = build_agy_command(cfg, phase, prompt, step_up=step_up, agy_bin=agy_bin, work_dir=work_dir)
+    cmd = build_agy_command(
+        cfg,
+        phase,
+        prompt,
+        step_up=step_up,
+        model_override=model_override,
+        effort_override=effort_override,
+        agy_bin=agy_bin,
+        work_dir=work_dir,
+    )
     timeout = cfg.autofix.phase_timeouts_seconds.get(phase, 600)
     last_exc: Optional[Exception] = None
     attempts = 1 + max(0, int(cfg.autofix.transient_retries))
@@ -896,6 +918,8 @@ def run_once(
                         review_prompt = (
                             f"[Issue #{issue_num} | review] {issue_title}\n\n"
                             f"Adversarially review the diff against {base_ref} without editing files. "
+                            f"Stay within this worktree and use direct git commands without pipes or redirections; "
+                            f"never call read_file on .git or external paths. "
                             f"Return JSON {{verdict,summary,findings}}."
                         )
                         review_out = _invoke_phase(work_dir, cfg, "review", review_prompt, agy_bin=agy_bin, runner=runner)

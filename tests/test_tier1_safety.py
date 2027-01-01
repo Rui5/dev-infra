@@ -221,7 +221,7 @@ class Tier1SafetyTests(unittest.TestCase):
             res_run = tier1_safety.scan_tier1_hazards([".github/workflows/ci.yml"], run_diff, [], 2, cfg)
             self.assertIn("ci_privilege_escalation", [h["code"] for h in res_run["block_and_fix_hazards"]])
 
-            # .dev-infra.json self-weakening + self-enabling tier1_safe_auto_ship/allow_for_review_handoff + removing high_risk_paths
+            # .dev-infra.json self-weakening + self-enabling tier1_safe_auto_ship/secondary_audit/allow_for_review_handoff + removing high_risk_paths
             cfg_diff = (
                 "diff --git a/.dev-infra.json b/.dev-infra.json\n"
                 "--- a/.dev-infra.json\n"
@@ -229,6 +229,7 @@ class Tier1SafetyTests(unittest.TestCase):
                 "@@ -1,5 +1,5 @@\n"
                 '+  "protect_main_checkout": false,\n'
                 '+  "tier1_safe_auto_ship": true,\n'
+                '+  "tier1_fallback_secondary_audit": true,\n'
                 '+  "allow_for_review_handoff": true,\n'
                 '-  "high_risk_paths": ["AGENTS.md", "configs/"],\n'
                 '+  "high_risk_paths": ["AGENTS.md"],\n'
@@ -237,6 +238,7 @@ class Tier1SafetyTests(unittest.TestCase):
             cfg_details = " ".join(h["detail"] for h in res_cfg["block_and_fix_hazards"])
             self.assertIn("protect_main_checkout", cfg_details)
             self.assertIn("self-enabling tier1_safe_auto_ship", cfg_details)
+            self.assertIn("self-enabling tier1_fallback_secondary_audit", cfg_details)
             self.assertIn("self-enabling allow_for_review_handoff", cfg_details)
             self.assertIn("removed entries", cfg_details)
 
@@ -644,6 +646,133 @@ class Tier1SafetyTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["dry_run"])
             self.assertIn("deterministic", payload)
+
+    def test_stage5_secondary_cross_family_audit_fallback(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._setup_repo(Path(tmp).resolve(), tier1_safe_auto_ship=True, dec_enabled=True)
+            cfg = load_project_config(repo)
+            self.assertEqual(tier1_safety.select_secondary_audit_model(cfg), "claude-opus-5-5-high")
+            claude_cfg = replace(cfg, autofix=replace(cfg.autofix, reviewer_model="claude-opus-5-5-high"))
+            self.assertEqual(tier1_safety.select_secondary_audit_model(claude_cfg), "gemini-4-neon-high")
+
+            safe_audit = {
+                "safety_verdict": "safe_reversible",
+                "reversibility": "trivial_revert",
+                "risk_summary": "Bounded reversible change.",
+                "specific_checks_verified": ["no privilege escalation"],
+                "human_focus_questions": [],
+                "blocking_security_issues": [],
+            }
+            sec_calls: list[dict] = []
+
+            def _make_sec(verdict: str, summary: str = "Secondary ok"):
+                def _fn(wt, c, **kw):
+                    sec_calls.append({"phase": kw.get("phase"), "model": kw.get("model_override")})
+                    return {
+                        "safety_verdict": verdict,
+                        "reversibility": "trivial_revert",
+                        "risk_summary": summary,
+                        "specific_checks_verified": ["cross-family check"],
+                        "human_focus_questions": [],
+                        "blocking_security_issues": [],
+                    }
+                return _fn
+
+            # 1) Unconfigured decisions key + both audits safe_reversible/trivial_revert -> auto_waive_safe
+            with patch("dev_infra.decisions.load_api_key", return_value=(None, "unconfigured")):
+                res_ok = tier1_safety.evaluate_tier1_pr(
+                    repo,
+                    cfg,
+                    pr_num=40,
+                    pr_title="docs: clarify AGENTS.md",
+                    changed_files=["AGENTS.md"],
+                    non_test_loc=3,
+                    labels=[],
+                    pr_diff="+note\n",
+                    audit_fn=lambda *a, **kw: safe_audit,
+                    secondary_audit_fn=_make_sec("safe_reversible"),
+                )
+            self.assertEqual(res_ok["decision"], "auto_waive_safe")
+            self.assertEqual(res_ok["secondary_audit_model"], "claude-opus-5-5-high")
+            self.assertEqual(sec_calls, [{"phase": "tier1_safe_audit_secondary", "model": "claude-opus-5-5-high"}])
+            self.assertIn("Stage 5 cross-family secondary audit", tier1_safety.format_tier1_brief(res_ok))
+
+            # 2) Secondary returns needs_human_review -> require_human
+            with patch("dev_infra.decisions.load_api_key", return_value=(None, "unconfigured")):
+                res_nh = tier1_safety.evaluate_tier1_pr(
+                    repo,
+                    cfg,
+                    pr_num=41,
+                    pr_title="docs: clarify AGENTS.md",
+                    changed_files=["AGENTS.md"],
+                    non_test_loc=3,
+                    labels=[],
+                    pr_diff="+note\n",
+                    audit_fn=lambda *a, **kw: safe_audit,
+                    secondary_audit_fn=_make_sec("needs_human_review", "Unclear impact"),
+                )
+            self.assertEqual(res_nh["decision"], "require_human")
+            self.assertIn("secondary_audit_verdict:needs_human_review", res_nh["require_human_reasons"])
+
+            # 3) Secondary returns unsafe_block -> block_and_fix
+            with patch("dev_infra.decisions.load_api_key", return_value=(None, "unconfigured")):
+                res_blk = tier1_safety.evaluate_tier1_pr(
+                    repo,
+                    cfg,
+                    pr_num=42,
+                    pr_title="feat: ledger tweak",
+                    changed_files=["src/house_cfo/ledger.py"],
+                    non_test_loc=5,
+                    labels=[],
+                    pr_diff="+x = 1\n",
+                    audit_fn=lambda *a, **kw: safe_audit,
+                    secondary_audit_fn=_make_sec("unsafe_block", "Potential balance drift"),
+                )
+            self.assertEqual(res_blk["decision"], "block_and_fix")
+            self.assertEqual(res_blk["blocking_findings"][0]["summary"], "Potential balance drift")
+
+            # 4) never_auto_ship_paths / sensitive code -> require_human WITHOUT calling secondary audit
+            sec_calls.clear()
+            for protected in ("src/house_cfo/auth.py", "src/dev_infra/fs.py"):
+                with patch("dev_infra.decisions.load_api_key", return_value=(None, "unconfigured")):
+                    res_prot = tier1_safety.evaluate_tier1_pr(
+                        repo,
+                        cfg,
+                        pr_num=43,
+                        pr_title="chore: protected",
+                        changed_files=[protected],
+                        non_test_loc=1,
+                        labels=[],
+                        pr_diff="+x = 1\n",
+                        audit_fn=lambda *a, **kw: safe_audit,
+                        secondary_audit_fn=_make_sec("safe_reversible"),
+                    )
+                self.assertEqual(res_prot["decision"], "require_human", msg=protected)
+                self.assertIn(f"never_auto_ship_path:{protected}", res_prot["require_human_reasons"])
+            self.assertEqual(sec_calls, [])
+
+            # 5) Configured API key whose API call fails (returns None) -> fail closed to decisions_unavailable
+            sec_calls.clear()
+            with (
+                patch("dev_infra.decisions.load_api_key", return_value=("synthetic-key", "env")),
+                patch("dev_infra.decisions.evaluate_tier1_safety_check", return_value=None),
+                patch("dev_infra.tier1_safety.run_tier1_safety_audit", side_effect=AssertionError("should not run secondary")),
+            ):
+                res_api_fail = tier1_safety.evaluate_tier1_pr(
+                    repo,
+                    cfg,
+                    pr_num=44,
+                    pr_title="docs: tweak",
+                    changed_files=["AGENTS.md"],
+                    non_test_loc=2,
+                    labels=[],
+                    pr_diff="+note\n",
+                    audit_fn=lambda *a, **kw: safe_audit,
+                )
+            self.assertEqual(res_api_fail["decision"], "require_human")
+            self.assertIn("decisions_unavailable", res_api_fail["require_human_reasons"])
 
 
 if __name__ == "__main__":
