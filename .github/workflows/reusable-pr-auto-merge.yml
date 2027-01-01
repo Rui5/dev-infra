@@ -18,6 +18,9 @@ on:
       roadmap_workflow:
         type: string
         default: ""
+      post_merge_workflow:
+        type: string
+        default: ""
       enable_tier1_safe_auto_ship:
         type: boolean
         default: false
@@ -82,6 +85,7 @@ jobs:
       REQUIRED_CHECK: ${{ inputs.required_check }}
       ROADMAP_PATH: ${{ inputs.roadmap_path }}
       ROADMAP_WORKFLOW: ${{ inputs.roadmap_workflow }}
+      POST_MERGE_WORKFLOW: ${{ inputs.post_merge_workflow }}
       HIGH_RISK_PATHS_JSON: ${{ inputs.high_risk_paths_json }}
       NEVER_AUTO_SHIP_JSON: ${{ inputs.never_auto_ship_paths_json }}
       TEST_PREFIXES_JSON: ${{ inputs.test_path_prefixes_json }}
@@ -110,11 +114,25 @@ jobs:
             _has_auto_ship_tier() {
               PR_CHECK="$1" python3 -c 'import json,os; ls={l["name"] if isinstance(l,dict) else str(l) for l in json.loads(os.environ["PR_CHECK"]).get("labels",[])}; t1=os.environ.get("ENABLE_TIER1_SAFE","false").strip().lower()=="true"; t2=os.environ.get("ENABLE_TIER2","false").strip().lower()=="true"; t3=os.environ.get("ENABLE_TIER3","true").strip().lower()=="true"; print("yes" if (("tier:3" in ls and (t3 or t2)) or ("tier:2" in ls and t2) or ("tier:1-safe" in ls and t1)) else "no")'
             }
+            _pr_skip_if_inactive() {
+              local state rev
+              read -r state rev <<< "$(PR_CHECK="$1" python3 -c 'import json,os; d=json.loads(os.environ["PR_CHECK"]); ls={l["name"] if isinstance(l,dict) else str(l) for l in d.get("labels",[])}; print(str(d.get("state") or "UNKNOWN"), "yes" if "review:passed" in ls else "no")')"
+              if [[ "$state" != "OPEN" ]]; then
+                echo "Skipping auto-merge: PR #$PR_NUMBER is already $state."
+                exit 0
+              fi
+              if [[ "$rev" != "yes" ]]; then
+                echo "Skipping auto-merge: PR #$PR_NUMBER no longer has review:passed label."
+                exit 0
+              fi
+            }
             pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+            _pr_skip_if_inactive "$pr_json"
             has_tier="$(_has_auto_ship_tier "$pr_json")"
             if [[ "$has_tier" != "yes" ]]; then
               sleep 3
               pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+              _pr_skip_if_inactive "$pr_json"
               has_tier="$(_has_auto_ship_tier "$pr_json")"
             fi
             if [[ "$has_tier" != "yes" ]]; then
@@ -250,7 +268,8 @@ jobs:
           pr = json.loads(os.environ["PR_JSON"])
           expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
           if pr.get("state") != "OPEN":
-              sys.exit(f"PR is not OPEN (state={pr.get('state')})")
+              print(f"SKIP_NOT_OPEN {pr.get('state') or 'UNKNOWN'}")
+              sys.exit(0)
           if pr.get("baseRefName") != os.environ["BASE_BRANCH"]:
               sys.exit(f"PR baseRefName must be {os.environ['BASE_BRANCH']}")
           owner = (pr.get("headRepositoryOwner") or {}).get("login")
@@ -319,6 +338,11 @@ jobs:
           PY
             )"
             read -r is_draft head_sha merge_state touches_roadmap needs_human_gate <<< "$pr_meta"
+
+            if [[ "$is_draft" == "SKIP_NOT_OPEN" ]]; then
+              echo "Skipping auto-merge: PR #$PR_NUMBER is already $head_sha."
+              exit 0
+            fi
 
             if [[ "$is_draft" == "true" ]]; then
               gh pr ready "$PR_NUMBER" --repo "$REPO_FULL"
@@ -427,4 +451,8 @@ jobs:
 
           if [[ "$touches_roadmap" == "true" && -n "$ROADMAP_WORKFLOW" ]]; then
             gh workflow run "$ROADMAP_WORKFLOW" --repo "$REPO_FULL" --ref "$BASE_BRANCH" -f mode=both || true
+          fi
+
+          if [[ -n "${POST_MERGE_WORKFLOW:-}" ]]; then
+            gh workflow run "$POST_MERGE_WORKFLOW" --repo "$REPO_FULL" --ref "$BASE_BRANCH" || true
           fi

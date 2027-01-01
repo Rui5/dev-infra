@@ -25,6 +25,7 @@ jobs:
     with:
       allowed_actor: Rui5
       required_check: tier0-ci
+      post_merge_workflow: float-v1-tag.yml
       enable_tier1_safe_auto_ship: true
       enable_tier2_auto_ship: true
       enable_tier3_auto_ship: true

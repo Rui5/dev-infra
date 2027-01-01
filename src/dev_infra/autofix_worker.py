@@ -49,6 +49,65 @@ TIER3_LABEL = "tier:3"
 AUTO_SCOUT = "auto:scout"
 AUTO_SKIP = "auto:skip"
 WRITE_PHASES = frozenset({"red", "green", "ci_fix"})
+_HEADLESS_WRITE_RULES = (
+    "Headless sandbox rules: NEVER set BypassSandbox=true or request unsandboxed commands "
+    "(headless print mode auto-denies and aborts the session). "
+    "Do NOT run git add, git commit, or git push; leave verified edits in the working tree "
+    "so the outer harness runs commit-safety, full verification, commit, and push outside the sandbox. "
+    "Run targeted tests with TZ=UTC (and PYTHONPATH=src if src/ exists); if unrelated loopback/socket "
+    "tests fail due to sandbox network restrictions, do not bypass the sandbox. "
+    "End with a single raw JSON object matching the requested schema."
+)
+_PREFERRED_JSON_KEYS = frozenset(
+    {
+        "status",
+        "verdict",
+        "summary",
+        "responses",
+        "resolution",
+        "findings",
+        "checklist_updates",
+        "new_regressions",
+        "proposals",
+        "safety_verdict",
+        "reversibility",
+        "risk_summary",
+        "blocking_security_issues",
+        "specific_checks_verified",
+        "human_focus_questions",
+        "child_slices",
+        "test_files",
+        "markdown",
+    }
+)
+
+
+def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
+    """Extract the final valid JSON object from fenced blocks or free-form model output."""
+    if not raw:
+        return None
+    decoder = json.JSONDecoder()
+    candidates: list[dict[str, Any]] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        brace = raw.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(raw, brace)
+        except ValueError:
+            idx = brace + 1
+            continue
+        if isinstance(obj, dict):
+            candidates.append(obj)
+            idx = end
+        else:
+            idx = brace + 1
+    if not candidates:
+        return None
+    preferred = [c for c in candidates if _PREFERRED_JSON_KEYS.intersection(c)]
+    return preferred[-1] if preferred else candidates[-1]
 
 
 class SafetyViolation(ValueError):
@@ -494,11 +553,12 @@ def _invoke_phase(
                 err_tail = (proc.stderr or "").strip()[-240:]
                 suffix = f": {err_tail}" if err_tail else ""
                 raise ValueError(f"empty_agent_output in phase {phase}{suffix}")
-            start = raw.find("{")
-            end = raw.rfind("}")
-            if start < 0 or end <= start:
-                raise ValueError(f"invalid_json in phase {phase}")
-            return json.loads(raw[start : end + 1])
+            parsed = _extract_json_object(raw)
+            if parsed is None:
+                err_tail = (proc.stderr or "").strip()[-240:]
+                suffix = f": {err_tail}" if err_tail else ""
+                raise ValueError(f"invalid_json in phase {phase}{suffix}")
+            return parsed
         except subprocess.TimeoutExpired as exc:
             last_exc = TransientError(f"phase_{phase}_timeout: timed out after {timeout}s")
             if attempt + 1 >= attempts:
@@ -829,7 +889,8 @@ def run_once(
                     red_prompt = (
                         f"[Issue #{issue_num} | red] {issue_title}\n\n"
                         f"{red_instruction}"
-                        f"Return JSON {{status,test_files,test_targets,failure_summary}}.\n\n{issue.get('body', '')}"
+                        f"Return JSON {{status,test_files,test_targets,failure_summary}}.\n"
+                        f"{_HEADLESS_WRITE_RULES}\n\n{issue.get('body', '')}"
                     )
                     red_out = _invoke_phase(
                         work_dir, cfg, "red", red_prompt, step_up=(prev_issue_attempts > 0), agy_bin=agy_bin, runner=runner
@@ -858,7 +919,9 @@ def run_once(
                     frozen = hash_files(work_dir, freeze_targets)
                     frozen_bytes = {rel: (work_dir / rel).read_bytes() for rel in frozen}
                     if cfg.verify.tier1 or cfg.verify.tier0:
-                        red_ok, _ = run_verify(work_dir, cfg, tier="1", runner=runner)
+                        red_ok, _ = run_verify(
+                            work_dir, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                        )
                         if red_ok:
                             raise SafetyViolation("red_tests_must_fail_before_green")
 
@@ -880,7 +943,7 @@ def run_once(
                             f"[Issue #{issue_num} | green] {issue_title}\n\n"
                             f"{'Implement the feature' if is_feature else 'Fix the bug'} without modifying frozen test files {sorted(frozen)}."
                             f"{feedback}\n"
-                            f"Return JSON {{status,summary,changed_files}}."
+                            f"Return JSON {{status,summary,changed_files}}.\n{_HEADLESS_WRITE_RULES}"
                         )
                         try:
                             green_out = _invoke_phase(
@@ -894,7 +957,9 @@ def run_once(
                             )
                             verify_frozen_hashes(work_dir, frozen)
                             green_info = validate_diff_guardrails(work_dir, cfg, base_ref=base_ref, phase="green", runner=runner)
-                            ok, verify_msg = run_verify(work_dir, cfg, tier="1", runner=runner)
+                            ok, verify_msg = run_verify(
+                                work_dir, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                            )
                             if not ok:
                                 raise ValueError(f"tier1_verify_failed: {verify_msg}")
                             if cfg.verify.smoke:
@@ -1167,7 +1232,8 @@ def run_pr_revision(
                 prompt = (
                     f"[PR #{pr_num} | green | revision round {round_num}]\n"
                     f"Address ONLY the open blocking findings: {json.dumps(open_findings)}.{revise_block} "
-                    f"Return JSON {{status,responses:[{{id,resolution:'fixed'|'disputed',detail}}],summary}}."
+                    f"Return JSON {{status,responses:[{{id,resolution:'fixed'|'disputed',detail}}],summary}}.\n"
+                    f"{_HEADLESS_WRITE_RULES}"
                 )
                 out = _invoke_phase(wt, cfg, "green", prompt, step_up=step_up, agy_bin=agy_bin, runner=runner)
                 responses = out.get("responses") or []
@@ -1202,7 +1268,9 @@ def run_pr_revision(
                         dirty_proc = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
                         if dirty_proc.stdout.strip():
                             green_info = validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
-                            ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                            ok, verify_msg = run_verify(
+                                wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                            )
                             if not ok:
                                 raise ValueError(f"tier1_verify_failed: {verify_msg}")
                             if cfg.verify.smoke:
@@ -1256,7 +1324,8 @@ def run_pr_revision(
                             f"[PR #{pr_num} | green | arbiter directive]\n"
                             f"Arbiter directed coder_fix: {directive}\n"
                             f"Open findings: {json.dumps(open_findings)}.{revise_block}\n"
-                            f"Return JSON {{status,responses:[{{id,resolution:'fixed',detail}}],summary}}."
+                            f"Return JSON {{status,responses:[{{id,resolution:'fixed',detail}}],summary}}.\n"
+                            f"{_HEADLESS_WRITE_RULES}"
                         )
                         out = _invoke_phase(wt, cfg, "green", directive_prompt, step_up=True, agy_bin=agy_bin, runner=runner)
                     else:
@@ -1299,7 +1368,9 @@ def run_pr_revision(
                         return status
 
                 green_info = validate_diff_guardrails(wt, cfg, base_ref=base_ref, phase="green", runner=runner)
-                ok, verify_msg = run_verify(wt, cfg, tier="1", runner=runner)
+                ok, verify_msg = run_verify(
+                    wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                )
                 if not ok:
                     raise ValueError(f"tier1_verify_failed: {verify_msg}")
                 if cfg.verify.smoke:
@@ -1519,6 +1590,45 @@ def triage_untriaged_issues(
     return triaged
 
 
+def _try_rebase_resolves_ci(
+    wt: Path,
+    cfg: ProjectConfig,
+    base_ref: str,
+    pre_heal_sha: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> bool:
+    """Return True if rebasing onto base_ref resolves a locally reproduced UTC CI failure."""
+    behind_proc = runner(
+        ["git", "rev-list", "--count", f"HEAD..{base_ref}"],
+        cwd=wt, check=False, capture_output=True, text=True,
+    )
+    behind_raw = (behind_proc.stdout or "").strip() if behind_proc.returncode == 0 else "0"
+    if not (behind_raw.isdigit() and int(behind_raw) > 0):
+        return False
+    env = auto_heal.hermetic_ci_env()
+    pre_ok, _ = run_verify(wt, cfg, tier="1", env=env, runner=runner)
+    if pre_ok and cfg.verify.smoke:
+        from dev_infra import smoke
+
+        pre_ok = bool(smoke.run_smoke(wt, command_only=True, runner=runner).get("ok"))
+    if pre_ok:
+        return False
+    reb = runner(["git", "rebase", base_ref], cwd=wt, check=False, capture_output=True, text=True)
+    if reb.returncode != 0:
+        runner(["git", "rebase", "--abort"], cwd=wt, check=False, capture_output=True, text=True)
+        return False
+    post_ok, _ = run_verify(wt, cfg, tier="1", env=env, runner=runner)
+    if post_ok and cfg.verify.smoke:
+        from dev_infra import smoke
+
+        post_ok = bool(smoke.run_smoke(wt, command_only=True, runner=runner).get("ok"))
+    if post_ok:
+        return True
+    runner(["git", "reset", "--hard", pre_heal_sha], cwd=wt, check=True, capture_output=True, text=True)
+    return False
+
+
 def run_pr_self_heal(
     repo: Path,
     *,
@@ -1631,6 +1741,8 @@ def run_pr_self_heal(
                     ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
                 ).stdout.strip()
                 clean_rebase = False
+                rebase_resolved_ci = False
+                reship_mode = mode
                 delta_files: list[str] = []
 
                 if mode == "rebase":
@@ -1699,7 +1811,7 @@ def run_pr_self_heal(
                             f"A no-commit merge of {base_ref} left conflict markers in ONLY these files: "
                             f"{json.dumps(conflicted_files)}.\n"
                             f"Edit ONLY those files to resolve every conflict marker cleanly and pass tests. "
-                            f"Do NOT run any git commands. Return JSON {{status,summary}}."
+                            f"Do NOT run any git commands. Return JSON {{status,summary}}.\n{_HEADLESS_WRITE_RULES}"
                         )
                         out = _invoke_phase(wt, cfg, "ci_fix", prompt, step_up=True, agy_bin=agy_bin, runner=runner)
                         post_agy_head = runner(
@@ -1768,6 +1880,14 @@ def run_pr_self_heal(
                     else:
                         clean_rebase = True
                         comment_text = f"Auto-heal: cleanly rebased onto `{base_ref}`."
+                elif _try_rebase_resolves_ci(wt, cfg, base_ref, pre_heal_sha, runner=runner):
+                    rebase_resolved_ci = True
+                    clean_rebase = True
+                    reship_mode = "rebase"
+                    comment_text = (
+                        f"Auto-heal: cleanly rebased onto `{base_ref}`, resolving failing CI "
+                        "(reproduced pre-rebase and verified green post-rebase under TZ=UTC)."
+                    )
                 else:
                     safe_summary = ci_summary.strip()[:3500]
                     if scan_content("<content>", safe_summary.encode("utf-8"), cfg=cfg, check_path_allowlist=False):
@@ -1776,7 +1896,7 @@ def run_pr_self_heal(
                         f"[PR #{pr_number} | ci_fix]\n"
                         f"Fix the failing CI check without modifying high-risk paths or weakening tests.\n"
                         f"Failure summary:\n{safe_summary}\n\n"
-                        f"Return JSON {{status,summary}}."
+                        f"Return JSON {{status,summary}}.\n{_HEADLESS_WRITE_RULES}"
                     )
                     out = _invoke_phase(wt, cfg, "ci_fix", prompt, step_up=(attempts > 0), agy_bin=agy_bin, runner=runner)
                     dirty_chk = runner(["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True)
@@ -1809,22 +1929,23 @@ def run_pr_self_heal(
                         raise SafetyViolation(f"never_auto_ship_path_touched: {protected_delta}")
                     comment_text = f"Auto-heal (CI fix attempt {attempts + 1}): {out.get('summary', 'applied fix')}"
 
-                ok, verify_msg = run_verify(
-                    wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
-                )
-                if not ok:
-                    raise ValueError(f"tier1_verify_failed: {verify_msg}")
-                if cfg.verify.smoke:
-                    from dev_infra import smoke
-                    sm = smoke.run_smoke(wt, runner=runner)
-                    if not sm.get("ok"):
-                        raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
+                if not rebase_resolved_ci:
+                    ok, verify_msg = run_verify(
+                        wt, cfg, tier="1", env=auto_heal.hermetic_ci_env(), runner=runner
+                    )
+                    if not ok:
+                        raise ValueError(f"tier1_verify_failed: {verify_msg}")
+                    if cfg.verify.smoke:
+                        from dev_infra import smoke
+                        sm = smoke.run_smoke(wt, runner=runner)
+                        if not sm.get("ok"):
+                            raise ValueError(f"smoke_failed: {sm.get('detail', '')}")
 
                 can_reship, reship_reason = auto_heal.should_reship_after_heal(
                     pr.get("comments") or [],
                     labels,
                     cfg,
-                    mode=mode,
+                    mode=reship_mode,
                     delta_files=delta_files,
                     clean_rebase=clean_rebase,
                     pr_files=[str(f.get("path") or "") for f in (pr.get("files") or []) if isinstance(f, dict)],
@@ -1870,6 +1991,7 @@ def run_pr_self_heal(
                     "mode": mode,
                     "attempt": attempts + 1,
                     "clean_rebase": clean_rebase,
+                    "rebase_resolved_ci": rebase_resolved_ci,
                     "reshipped": can_reship,
                     "reship_reason": reship_reason,
                     "ts": _now_iso(),
@@ -2007,7 +2129,7 @@ def run_main_ci_self_heal(
                     f"Fix the failing CI workflow on `{cfg.default_branch}` (run `{run_id}`) "
                     f"without modifying high-risk paths or weakening tests.\n"
                     f"Failure summary:\n{safe_summary}\n\n"
-                    f"Return JSON {{status,summary}}."
+                    f"Return JSON {{status,summary}}.\n{_HEADLESS_WRITE_RULES}"
                 )
                 out = _invoke_phase(
                     wt, cfg, "ci_fix", prompt, step_up=(attempts > 0), agy_bin=agy_bin, runner=runner

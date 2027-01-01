@@ -841,6 +841,11 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
             enable_t2: str = "true",
             enable_t3: str = "true",
             files: list[dict] = (),
+            pr_state: str = "OPEN",
+            event_name: str = "pull_request",
+            comment_body: str = "",
+            post_merge_workflow: str = "",
+            head_owner: str = "example-owner",
         ) -> tuple[int, str, list[str]]:
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
@@ -865,13 +870,13 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "    open(os.environ['FAKE_STATE'], 'w').write(str(n + 1))\n"
                     "    labels = seq[min(n, len(seq) - 1)]\n"
                     "    print(json.dumps({\n"
-                    "        'state': 'OPEN',\n"
+                    "        'state': os.environ['FAKE_PR_STATE'],\n"
                     "        'isDraft': False,\n"
                     "        'baseRefName': 'main',\n"
                     "        'headRefOid': 'cafebabe1234',\n"
                     "        'headRefName': 'feat/x',\n"
                     "        'headRepository': {'name': 'app'},\n"
-                    "        'headRepositoryOwner': {'login': 'example-owner'},\n"
+                    "        'headRepositoryOwner': {'login': os.environ['FAKE_HEAD_OWNER']},\n"
                     "        'mergeStateStatus': 'CLEAN',\n"
                     "        'files': json.loads(os.environ['FAKE_FILES']),\n"
                     "        'labels': labels,\n"
@@ -895,6 +900,8 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "FAKE_LABELS_SEQ": json.dumps(labels_seq),
                     "FAKE_COMMENTS": json.dumps(list(comments)),
                     "FAKE_FILES": json.dumps(list(files)),
+                    "FAKE_PR_STATE": pr_state,
+                    "FAKE_HEAD_OWNER": head_owner,
                     "HIGH_RISK_PATHS_JSON": json.dumps(["AGENTS.md", "configs/"]),
                     "NEVER_AUTO_SHIP_JSON": "[]",
                     "TEST_PREFIXES_JSON": json.dumps(["tests/"]),
@@ -905,14 +912,15 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                     "TIER2_MAX_LOC": "600",
                     "TIER3_MAX_LOC": "300",
                     "ALLOWED_ACTOR": "example-owner",
-                    "EVENT_NAME": "pull_request",
-                    "COMMENT_BODY": "",
+                    "EVENT_NAME": event_name,
+                    "COMMENT_BODY": comment_body,
                     "PR_NUMBER": "42",
                     "REPO_FULL": "example-owner/app",
                     "BASE_BRANCH": "main",
                     "REQUIRED_CHECK": "tier0-ci",
                     "ROADMAP_PATH": "docs/ROADMAP.md",
                     "ROADMAP_WORKFLOW": "",
+                    "POST_MERGE_WORKFLOW": post_merge_workflow,
                     "HAS_AUTOMATION_TOKEN": "false",
                 }
                 proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
@@ -937,7 +945,7 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self.assertIn("Skipping auto-merge", out2)
         self.assertFalse(any(c.startswith(("pr ready", "pr merge")) for c in calls2))
 
-        # 3. Label propagation race recovery (tier:3 appears on retry) -> merges
+        # 3. Label propagation race recovery (tier:3 appears on retry) -> merges and dispatches post_merge_workflow
         rc3, out3, calls3 = run_pr_event(
             labels_seq=[
                 [{"name": "review:passed"}],
@@ -950,9 +958,11 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
                 }
             ],
             files=[{"path": "src/a.py", "additions": 5, "deletions": 1}],
+            post_merge_workflow="float-v1-tag.yml",
         )
         self.assertEqual(rc3, 0, msg=out3)
         self.assertTrue(any(c.startswith("pr merge 42") for c in calls3), msg=str(calls3))
+        self.assertIn("workflow run float-v1-tag.yml --repo example-owner/app --ref main", calls3)
 
         # 4. Tamper-resistance preserved: forbidden label on tier:3 fails closed
         rc4, out4, calls4 = run_pr_event(
@@ -972,6 +982,37 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         self.assertNotEqual(rc5, 0)
         self.assertIn("Missing matching devkit-review-passed marker", out5)
         self.assertFalse(any(c.startswith("pr merge") for c in calls5))
+
+        # 6. Already-MERGED PR exits 0 cleanly on both pull_request and /ship issue_comment
+        rc6, out6, calls6 = run_pr_event(labels_seq=[[{"name": "review:passed"}, {"name": "tier:3"}]], pr_state="MERGED")
+        self.assertEqual(rc6, 0, msg=out6)
+        self.assertIn("already MERGED", out6)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls6))
+
+        rc7, out7, calls7 = run_pr_event(
+            labels_seq=[[{"name": "review:passed"}]],
+            pr_state="MERGED",
+            event_name="issue_comment",
+            comment_body="/ship",
+        )
+        self.assertEqual(rc7, 0, msg=out7)
+        self.assertIn("already MERGED", out7)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls7))
+
+        # 7. Missing review:passed on pull_request event exits 0 cleanly
+        rc8, out8, calls8 = run_pr_event(labels_seq=[[{"name": "tier:3"}]])
+        self.assertEqual(rc8, 0, msg=out8)
+        self.assertIn("no longer has review:passed", out8)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls8))
+
+        # 8. Tamper-resistance preserved: fork PR fails closed
+        rc9, out9, calls9 = run_pr_event(
+            labels_seq=[[{"name": "review:passed"}, {"name": "tier:3"}]],
+            head_owner="attacker",
+        )
+        self.assertNotEqual(rc9, 0)
+        self.assertIn("Refusing fork PR", out9)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls9))
 
 
 if __name__ == "__main__":

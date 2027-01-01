@@ -236,6 +236,7 @@ class FleetSyncTests(unittest.TestCase):
             self.assertIn("python3 scripts/custom.py && python3 -m unittest", desired[".github/workflows/tier0-ci.yml"])
             self.assertIn("enable_tier2_auto_ship: true", desired[".github/workflows/pr-auto-merge.yml"])
             self.assertIn("enable_tier3_auto_ship: true", desired[".github/workflows/pr-auto-merge.yml"])
+            self.assertNotIn("post_merge_workflow:", desired[".github/workflows/pr-auto-merge.yml"])
 
             # Self-infra repo preserves tier0-ci.yml and uses local ./.github/workflows/
             self_repo = self._init_repo(
@@ -255,6 +256,7 @@ class FleetSyncTests(unittest.TestCase):
             self_desired = fleet_sync.desired_managed_files(self_cfg, infra_ref="Rui5/dev-infra@v1")
             self.assertNotIn(".github/workflows/tier0-ci.yml", self_desired)
             self.assertIn("./.github/workflows/reusable-pr-auto-merge.yml", self_desired[".github/workflows/pr-auto-merge.yml"])
+            self.assertIn("post_merge_workflow: float-v1-tag.yml", self_desired[".github/workflows/pr-auto-merge.yml"])
             self.assertIn("./.github/workflows/reusable-pr-commands.yml", self_desired[".github/workflows/pr-commands.yml"])
 
             # sync.enabled: false opts out; sync.skip_files omits specific paths

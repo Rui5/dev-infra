@@ -45,13 +45,14 @@ _OMITTED_CI_LOG_MSG = "CI log excerpt omitted by commit-safety scan."
 
 
 def hermetic_ci_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
-    """Return an env copy reproducing hermetic Ubuntu GHA git/python settings."""
+    """Return an env copy reproducing hermetic Ubuntu GHA git/python/UTC settings."""
     env = dict(os.environ if base_env is None else base_env)
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_COUNT"] = "1"
     env["GIT_CONFIG_KEY_0"] = "user.useConfigOnly"
     env["GIT_CONFIG_VALUE_0"] = "true"
+    env["TZ"] = "UTC"
     env.pop("PYTHONPATH", None)
     return env
 
