@@ -58,26 +58,34 @@ _HEADLESS_WRITE_RULES = (
     "tests fail due to sandbox network restrictions, do not bypass the sandbox. "
     "End with a single raw JSON object matching the requested schema."
 )
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
-_PREFERRED_JSON_KEYS = frozenset({"status", "verdict", "summary", "responses", "resolution"})
+_PREFERRED_JSON_KEYS = frozenset(
+    {
+        "status",
+        "verdict",
+        "summary",
+        "responses",
+        "resolution",
+        "findings",
+        "checklist_updates",
+        "new_regressions",
+        "proposals",
+        "safety_verdict",
+        "reversibility",
+        "risk_summary",
+        "blocking_security_issues",
+        "specific_checks_verified",
+        "human_focus_questions",
+        "child_slices",
+        "test_files",
+        "markdown",
+    }
+)
 
 
 def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
     """Extract the final valid JSON object from fenced blocks or free-form model output."""
     if not raw:
         return None
-    fences = list(_JSON_FENCE_RE.finditer(raw))
-    for match in reversed(fences):
-        snippet = match.group(1).strip()
-        if not snippet.startswith("{"):
-            continue
-        try:
-            obj = json.loads(snippet)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-
     decoder = json.JSONDecoder()
     candidates: list[dict[str, Any]] = []
     idx = 0

@@ -2628,6 +2628,55 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             autofix_worker._extract_json_object('{"a": 1} {"b": 2}'),
             {"b": 2},
         )
+        # F1: earlier fenced snippet must not shadow a trailing raw JSON payload.
+        f1_raw = (
+            'Config:\n```json\n{"project": "app"}\n```\n'
+            '{"findings": [{"category": "security_privacy", "summary": "bypass"}], "summary": "blocked"}'
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object(f1_raw),
+            {"findings": [{"category": "security_privacy", "summary": "bypass"}], "summary": "blocked"},
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object(
+                'Quoted:\n```json\n{"status": "ok", "summary": "quoted"}\n```\n'
+                '{"status": "ok", "summary": "final"}'
+            ),
+            {"status": "ok", "summary": "final"},
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object(
+                'Before {"status": "ok", "summary": "earlier"}\n'
+                '```json\n{"findings": [], "summary": "final"}\n```'
+            ),
+            {"findings": [], "summary": "final"},
+        )
+        # F2: tier1_safe_audit and other caller schemas must be recognized as preferred keys.
+        f2_raw = (
+            'Diff snippet {"status": "ok", "summary": "done"}.\n'
+            '{"safety_verdict": "unsafe_block", "reversibility": "irreversible", '
+            '"risk_summary": "bad", "blocking_security_issues": [{"summary": "x"}]}'
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object(f2_raw),
+            {
+                "safety_verdict": "unsafe_block",
+                "reversibility": "irreversible",
+                "risk_summary": "bad",
+                "blocking_security_issues": [{"summary": "x"}],
+            },
+        )
+        for payload in (
+            {"checklist_updates": {"F1": "resolved"}, "new_regressions": []},
+            {"proposals": [{"title": "Add test"}]},
+            {"findings": [{"category": "correctness_bug", "summary": "bug"}]},
+        ):
+            self.assertEqual(
+                autofix_worker._extract_json_object(
+                    'Diff snippet {"status": "ok"}.\n' + json.dumps(payload)
+                ),
+                payload,
+            )
         self.assertIsNone(autofix_worker._extract_json_object("plain prose with no json"))
 
         with tempfile.TemporaryDirectory() as tmp:
