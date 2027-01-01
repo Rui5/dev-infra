@@ -825,6 +825,154 @@ class AutonomyAndWorkflowsTests(unittest.TestCase):
         for ignored in ("do not /ship", "/approve-design", "/ship later", ""):
             self.assertEqual(run_filter(ignored), "Ignoring non-ship PR comment.", msg=f"body={ignored!r}")
 
+    def test_reusable_pr_auto_merge_pull_request_non_autoship_noop_and_tamper_gate(self) -> None:
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-pr-auto-merge.yml"
+        text = wf.read_text(encoding="utf-8")
+        run_marker = "        run: |\n"
+        script = textwrap.dedent(text[text.index(run_marker) + len(run_marker) :])
+        syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+
+        def run_pr_event(
+            *,
+            labels_seq: list[list[dict]],
+            comments: list[dict] = (),
+            enable_t1: str = "true",
+            enable_t2: str = "true",
+            enable_t3: str = "true",
+            files: list[dict] = (),
+        ) -> tuple[int, str, list[str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                bin_dir = base / "bin"
+                bin_dir.mkdir()
+                log_file = base / "gh.log"
+                state_file = base / "state.txt"
+                state_file.write_text("0", encoding="utf-8")
+                gh_stub = bin_dir / "gh"
+                gh_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as f:\n"
+                    "    f.write(' '.join(a.replace('\\n', ' ') for a in args) + '\\n')\n"
+                    "if args[:2] == ['pr', 'view']:\n"
+                    "    if '--json' in args and args[args.index('--json') + 1] == 'comments':\n"
+                    "        print(json.dumps({'comments': json.loads(os.environ['FAKE_COMMENTS'])}))\n"
+                    "        sys.exit(0)\n"
+                    "    seq = json.loads(os.environ['FAKE_LABELS_SEQ'])\n"
+                    "    n = int(open(os.environ['FAKE_STATE']).read())\n"
+                    "    open(os.environ['FAKE_STATE'], 'w').write(str(n + 1))\n"
+                    "    labels = seq[min(n, len(seq) - 1)]\n"
+                    "    print(json.dumps({\n"
+                    "        'state': 'OPEN',\n"
+                    "        'isDraft': False,\n"
+                    "        'baseRefName': 'main',\n"
+                    "        'headRefOid': 'cafebabe1234',\n"
+                    "        'headRefName': 'feat/x',\n"
+                    "        'headRepository': {'name': 'app'},\n"
+                    "        'headRepositoryOwner': {'login': 'example-owner'},\n"
+                    "        'mergeStateStatus': 'CLEAN',\n"
+                    "        'files': json.loads(os.environ['FAKE_FILES']),\n"
+                    "        'labels': labels,\n"
+                    "    }))\n"
+                    "    sys.exit(0)\n"
+                    "if args[0] == 'api':\n"
+                    "    print(json.dumps({'check_runs': [{'id': 1, 'name': 'tier0-ci', 'status': 'completed', 'conclusion': 'success'}]}))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                os.chmod(gh_stub, 0o755)
+                sleep_stub = bin_dir / "sleep"
+                sleep_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(sleep_stub, 0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "FAKE_GH_LOG": str(log_file),
+                    "FAKE_STATE": str(state_file),
+                    "FAKE_LABELS_SEQ": json.dumps(labels_seq),
+                    "FAKE_COMMENTS": json.dumps(list(comments)),
+                    "FAKE_FILES": json.dumps(list(files)),
+                    "HIGH_RISK_PATHS_JSON": json.dumps(["AGENTS.md", "configs/"]),
+                    "NEVER_AUTO_SHIP_JSON": "[]",
+                    "TEST_PREFIXES_JSON": json.dumps(["tests/"]),
+                    "ENABLE_TIER1_SAFE": enable_t1,
+                    "ENABLE_TIER2": enable_t2,
+                    "ENABLE_TIER3": enable_t3,
+                    "TIER1_WAIVER_MAX_LOC": "1500",
+                    "TIER2_MAX_LOC": "600",
+                    "TIER3_MAX_LOC": "300",
+                    "ALLOWED_ACTOR": "example-owner",
+                    "EVENT_NAME": "pull_request",
+                    "COMMENT_BODY": "",
+                    "PR_NUMBER": "42",
+                    "REPO_FULL": "example-owner/app",
+                    "BASE_BRANCH": "main",
+                    "REQUIRED_CHECK": "tier0-ci",
+                    "ROADMAP_PATH": "docs/ROADMAP.md",
+                    "ROADMAP_WORKFLOW": "",
+                    "HAS_AUTOMATION_TOKEN": "false",
+                }
+                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
+                calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.is_file() else []
+                return proc.returncode, proc.stdout + proc.stderr, calls
+
+        # 1. Tier 1 require_human (review:passed only) -> clean no-op exit 0 after retry
+        rc1, out1, calls1 = run_pr_event(labels_seq=[[{"name": "review:passed"}]])
+        self.assertEqual(rc1, 0, msg=out1)
+        self.assertIn("Skipping auto-merge", out1)
+        self.assertEqual(sum(1 for c in calls1 if c.startswith("pr view 42") and "--json comments" not in c), 2)
+        self.assertFalse(any(c.startswith(("pr ready", "pr merge")) for c in calls1))
+
+        # 2. Disabled tier label (tier:2 when only tier:3 enabled) -> clean no-op exit 0
+        rc2, out2, calls2 = run_pr_event(
+            labels_seq=[[{"name": "review:passed"}, {"name": "tier:2"}]],
+            enable_t1="false",
+            enable_t2="false",
+            enable_t3="true",
+        )
+        self.assertEqual(rc2, 0, msg=out2)
+        self.assertIn("Skipping auto-merge", out2)
+        self.assertFalse(any(c.startswith(("pr ready", "pr merge")) for c in calls2))
+
+        # 3. Label propagation race recovery (tier:3 appears on retry) -> merges
+        rc3, out3, calls3 = run_pr_event(
+            labels_seq=[
+                [{"name": "review:passed"}],
+                [{"name": "review:passed"}, {"name": "tier:3"}],
+            ],
+            comments=[
+                {
+                    "author": {"login": "example-owner"},
+                    "body": "<!-- devkit-review-passed: sha=cafebabe1234 tier=3 round=1 -->",
+                }
+            ],
+            files=[{"path": "src/a.py", "additions": 5, "deletions": 1}],
+        )
+        self.assertEqual(rc3, 0, msg=out3)
+        self.assertTrue(any(c.startswith("pr merge 42") for c in calls3), msg=str(calls3))
+
+        # 4. Tamper-resistance preserved: forbidden label on tier:3 fails closed
+        rc4, out4, calls4 = run_pr_event(
+            labels_seq=[[{"name": "review:passed"}, {"name": "tier:3"}, {"name": "risk:high"}]],
+            enable_t3="true",
+        )
+        self.assertNotEqual(rc4, 0)
+        self.assertIn("Forbidden label present: risk:high", out4)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls4))
+
+        # 5. Tamper-resistance preserved: missing marker on tier:1-safe fails closed
+        rc5, out5, calls5 = run_pr_event(
+            labels_seq=[[{"name": "review:passed"}, {"name": "tier:1-safe"}]],
+            comments=[],
+            enable_t1="true",
+        )
+        self.assertNotEqual(rc5, 0)
+        self.assertIn("Missing matching devkit-review-passed marker", out5)
+        self.assertFalse(any(c.startswith("pr merge") for c in calls5))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,11 +107,19 @@ jobs:
           fi
 
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            _has_auto_ship_tier() {
+              PR_CHECK="$1" python3 -c 'import json,os; ls={l["name"] if isinstance(l,dict) else str(l) for l in json.loads(os.environ["PR_CHECK"]).get("labels",[])}; t1=os.environ.get("ENABLE_TIER1_SAFE","false").strip().lower()=="true"; t2=os.environ.get("ENABLE_TIER2","false").strip().lower()=="true"; t3=os.environ.get("ENABLE_TIER3","true").strip().lower()=="true"; print("yes" if (("tier:3" in ls and (t3 or t2)) or ("tier:2" in ls and t2) or ("tier:1-safe" in ls and t1)) else "no")'
+            }
             pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
-            has_tier="$(PR_CHECK="$pr_json" python3 -c 'import json,os; ls={l["name"] if isinstance(l,dict) else str(l) for l in json.loads(os.environ["PR_CHECK"]).get("labels",[])}; print("yes" if ("tier:1-safe" in ls or "tier:2" in ls or "tier:3" in ls) else "no")')"
+            has_tier="$(_has_auto_ship_tier "$pr_json")"
             if [[ "$has_tier" != "yes" ]]; then
               sleep 3
               pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json state,baseRefName,headRefOid,headRepository,headRepositoryOwner,labels,files)"
+              has_tier="$(_has_auto_ship_tier "$pr_json")"
+            fi
+            if [[ "$has_tier" != "yes" ]]; then
+              echo "Skipping auto-merge: PR #$PR_NUMBER has review:passed without an auto-ship-enabled tier label; awaiting owner /ship."
+              exit 0
             fi
             comments_json="$(gh pr view "$PR_NUMBER" --repo "$REPO_FULL" --json comments | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("comments", [])))')"
             TIER3_PR_JSON="$pr_json" TIER3_COMMENTS_JSON="$comments_json" HIGH_RISK_JSON="$HIGH_RISK_PATHS_JSON" TEST_PREFIXES_JSON="$TEST_PREFIXES_JSON" TIER3_MAX_LOC="$TIER3_MAX_LOC" python3 - <<'PY'
