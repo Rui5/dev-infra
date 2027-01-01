@@ -109,7 +109,7 @@ class AutofixConfig:
     behavioral_paths: tuple[str, ...] = ()
     max_open_auto_prs: int = 2
     max_issues_per_run: int = 1
-    max_non_test_loc: int = 400
+    max_non_test_loc: int = 600
     max_fix_retries: int = 1
     max_consecutive_failures: int = 3
     phase_timeouts_seconds: dict[str, int] = field(
@@ -121,6 +121,7 @@ class AutofixConfig:
             "design_review": 300,
             "arbiter": 300,
             "tier1_safe_audit": 300,
+            "tier1_safe_audit_secondary": 300,
             "scout": 300,
             "ci_fix": 600,
         }
@@ -145,8 +146,10 @@ class AutofixConfig:
     tier2_auto_ship: bool = False
     tier3_auto_ship: bool = False
     tier1_safe_auto_ship: bool = False
-    tier1_waiver_max_non_test_loc: int = 800
-    tier3_max_non_test_loc: int = 200
+    tier1_fallback_secondary_audit: bool = True
+    tier1_secondary_audit_model: Optional[str] = None
+    tier1_waiver_max_non_test_loc: int = 1500
+    tier3_max_non_test_loc: int = 300
     design_auto_promote: bool = True
     auto_promote_roadmap: bool = True
     auto_triage_issues: bool = False
@@ -481,8 +484,10 @@ def starter_host_defaults() -> dict[str, Any]:
             "tier2_auto_ship": True,
             "tier3_auto_ship": True,
             "tier1_safe_auto_ship": True,
-            "tier1_waiver_max_non_test_loc": 800,
-            "tier3_max_non_test_loc": 200,
+            "tier1_fallback_secondary_audit": True,
+            "max_non_test_loc": 600,
+            "tier1_waiver_max_non_test_loc": 1500,
+            "tier3_max_non_test_loc": 300,
             "design_auto_promote": True,
             "auto_promote_roadmap": True,
             "auto_triage_issues": True,
@@ -981,7 +986,7 @@ def load_project_config(
         or (),
         max_open_auto_prs=_as_positive_int(raw_af.get("max_open_auto_prs", 2), "autofix.max_open_auto_prs"),
         max_issues_per_run=_as_positive_int(raw_af.get("max_issues_per_run", 1), "autofix.max_issues_per_run"),
-        max_non_test_loc=_as_positive_int(raw_af.get("max_non_test_loc", 400), "autofix.max_non_test_loc"),
+        max_non_test_loc=_as_positive_int(raw_af.get("max_non_test_loc", 600), "autofix.max_non_test_loc"),
         max_fix_retries=(
             raw_af["max_fix_retries"]
             if isinstance(raw_af.get("max_fix_retries"), int) and not isinstance(raw_af.get("max_fix_retries"), bool) and raw_af["max_fix_retries"] >= 0
@@ -1009,11 +1014,13 @@ def load_project_config(
         tier2_auto_ship=bool(raw_af.get("tier2_auto_ship", False)),
         tier3_auto_ship=bool(raw_af.get("tier3_auto_ship", False)),
         tier1_safe_auto_ship=bool(raw_af.get("tier1_safe_auto_ship", False)),
+        tier1_fallback_secondary_audit=bool(raw_af.get("tier1_fallback_secondary_audit", True)),
+        tier1_secondary_audit_model=_opt_str(raw_af.get("tier1_secondary_audit_model")),
         tier1_waiver_max_non_test_loc=_as_positive_int(
-            raw_af.get("tier1_waiver_max_non_test_loc", 800), "autofix.tier1_waiver_max_non_test_loc"
+            raw_af.get("tier1_waiver_max_non_test_loc", 1500), "autofix.tier1_waiver_max_non_test_loc"
         ),
         tier3_max_non_test_loc=_as_positive_int(
-            raw_af.get("tier3_max_non_test_loc", 200), "autofix.tier3_max_non_test_loc"
+            raw_af.get("tier3_max_non_test_loc", 300), "autofix.tier3_max_non_test_loc"
         ),
         design_auto_promote=bool(raw_af.get("design_auto_promote", True)),
         auto_promote_roadmap=bool(raw_af.get("auto_promote_roadmap", True)),

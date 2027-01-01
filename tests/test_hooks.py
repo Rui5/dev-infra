@@ -116,6 +116,24 @@ class HooksTests(unittest.TestCase):
             self.assertFalse(command_guard.is_low_risk_command("git push origin main", cfg=cfg)[0])
             self.assertFalse(command_guard.is_low_risk_command("rm -rf /tmp/x", cfg=cfg)[0])
 
+            # Quote-aware git grep regexes allowed; substitution and dangerous flags rejected
+            for allowed_grep in (
+                'git grep -E "foo|bar"',
+                "git grep -n 'a|b' -- src/",
+            ):
+                self.assertTrue(command_guard.is_low_risk_command(allowed_grep, cfg=cfg, in_worktree=False)[0], msg=allowed_grep)
+                self.assertTrue(command_guard.is_low_risk_command(allowed_grep, cfg=cfg, in_worktree=True)[0], msg=allowed_grep)
+            for bad_grep in (
+                'git grep "$(id)"',
+                'git grep "`id`"',
+                "git grep -O foo",
+                "git grep --open-files-in-pager=less foo",
+                "git grep --no-index foo",
+                "git grep --file=/etc/hosts",
+                "git grep -f /etc/hosts",
+            ):
+                self.assertFalse(command_guard.is_low_risk_command(bad_grep, cfg=cfg, in_worktree=True)[0], msg=bad_grep)
+
             # Env prefix PYTHONPATH=src allowed; git worktree add inside worktree_root allowed
             self.assertTrue(
                 command_guard.is_low_risk_command("PYTHONPATH=src python3 -m unittest discover -s tests", cfg=cfg)[0]

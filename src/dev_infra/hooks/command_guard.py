@@ -13,7 +13,9 @@ from dev_infra.config import CONFIG_FILENAME, ProjectConfig, find_repo_root, loa
 from dev_infra.ship_pr import is_allowed_for_review_handoff
 
 _ALWAYS_BLOCKED_METACHARS = frozenset("|<>(){}`$\n")
+_DOUBLE_QUOTE_BLOCKED = frozenset("`$\n")
 _SHELL_METACHARS = frozenset(";&|<>(){}`$\n")
+_DANGEROUS_GIT_GREP_FLAGS = frozenset({"-O", "--open-files-in-pager", "--no-index", "--ext-grep", "-f", "--file"})
 _SAFE_READ_BINS = frozenset({"ls", "pwd", "wc", "head", "tail", "grep", "git", "which", "cat", "stat", "file"})
 _WORKTREE_DEV_BINS = frozenset({"pytest", "ruff", "mypy"})
 _SAFE_GIT_READ_SUBS = frozenset(
@@ -75,10 +77,8 @@ def _strip_safe_env_prefixes(tokens: list[str]) -> Optional[list[str]]:
     return tokens[idx:]
 
 
-def _split_chained_segments(text: str) -> Optional[list[str]]:
-    """Split on unquoted && and ; while rejecting standalone &, ||, pipes, redirections, subshells."""
-    if any(ch in _ALWAYS_BLOCKED_METACHARS for ch in text):
-        return None
+def _split_chained_segments(text: str, *, allow_chain: bool = True) -> Optional[list[str]]:
+    """Split on unquoted && and ; while enforcing quote-aware metacharacter checks."""
     segments: list[str] = []
     buf: list[str] = []
     quote: Optional[str] = None
@@ -86,22 +86,39 @@ def _split_chained_segments(text: str) -> Optional[list[str]]:
     n = len(text)
     while i < n:
         ch = text[i]
-        if quote is not None:
+        if quote == "'":
+            if ch == "\n":
+                return None
             buf.append(ch)
-            if ch == quote:
+            if ch == "'":
                 quote = None
-            elif ch == "\\" and quote == '"' and i + 1 < n:
-                i += 1
-                buf.append(text[i])
             i += 1
             continue
+        if quote == '"':
+            if ch in _DOUBLE_QUOTE_BLOCKED:
+                return None
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt in _DOUBLE_QUOTE_BLOCKED:
+                    return None
+                buf.append(ch)
+                buf.append(nxt)
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in _ALWAYS_BLOCKED_METACHARS:
+            return None
         if ch in ("'", '"'):
             quote = ch
             buf.append(ch)
             i += 1
             continue
         if ch == "&":
-            if i + 1 < n and text[i + 1] == "&":
+            if allow_chain and i + 1 < n and text[i + 1] == "&":
                 seg = "".join(buf).strip()
                 if not seg:
                     return None
@@ -111,6 +128,8 @@ def _split_chained_segments(text: str) -> Optional[list[str]]:
                 continue
             return None
         if ch == ";":
+            if not allow_chain:
+                return None
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
@@ -216,6 +235,11 @@ def _validate_single_command(
                 return False, "Mutating git branch flags require approval"
             if sub == "tag" and any(a in ("-d", "--delete", "-a", "-s", "-f") for a in rest):
                 return False, "Mutating git tag flags require approval"
+            if sub == "grep" and any(
+                a in _DANGEROUS_GIT_GREP_FLAGS or a.startswith(("--open-files-in-pager=", "--file=", "-O"))
+                for a in rest
+            ):
+                return False, "Dangerous git grep flags require approval"
             return True, f"Read-only git {sub}"
         if allow_wt and sub in _WORKTREE_GIT_WRITE_SUBS:
             if sub == "rebase" and any(a in ("--exec", "-x") for a in rest):
@@ -325,9 +349,10 @@ def is_low_risk_command(
             last_reason = reason
         return True, last_reason
 
-    if any(ch in _SHELL_METACHARS for ch in text):
+    segments = _split_chained_segments(text, allow_chain=False)
+    if segments is None or len(segments) != 1:
         return False, "Shell metacharacters require explicit approval"
-    return _validate_single_command(text, cfg=cfg, in_worktree=False, cwd=cwd)
+    return _validate_single_command(segments[0], cfg=cfg, in_worktree=False, cwd=cwd)
 
 
 def evaluate_hook(

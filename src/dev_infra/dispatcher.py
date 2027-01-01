@@ -192,15 +192,6 @@ def try_auto_merge_pr(
 
     if full.get("isDraft"):
         runner([gh, "pr", "ready", str(pr_num), "--repo", cfg.repo], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
-    if full.get("mergeStateStatus") == "BEHIND":
-        runner(
-            [gh, "api", "-X", "PUT", f"repos/{cfg.repo}/pulls/{pr_num}/update-branch", "-f", f"expected_head_sha={head_sha}"],
-            cwd=cfg.repo_root,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        return {"merged": False, "state": "updating_branch", "pr": pr_num, "tier": tier_label}
 
     merge_proc = runner(
         [gh, "pr", "merge", str(pr_num), "--repo", cfg.repo, "--squash", "--delete-branch", "--match-head-commit", head_sha],
@@ -210,6 +201,15 @@ def try_auto_merge_pr(
         text=True,
     )
     if merge_proc.returncode != 0:
+        if full.get("mergeStateStatus") == "BEHIND":
+            runner(
+                [gh, "api", "-X", "PUT", f"repos/{cfg.repo}/pulls/{pr_num}/update-branch", "-f", f"expected_head_sha={head_sha}"],
+                cwd=cfg.repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            return {"merged": False, "state": "updating_branch", "pr": pr_num, "tier": tier_label}
         return {"merged": False, "state": "merge_failed", "pr": pr_num, "detail": (merge_proc.stderr or merge_proc.stdout).strip()[-240:]}
 
     send_ops_notification(
@@ -334,6 +334,12 @@ def run_once(
                     and _is_authorized_pr(pr, cfg)
                     and reviewed_map.get(str(pr_num)) != sha
                 ):
+                    if pr.get("mergeStateStatus") == "UNSTABLE" and cfg.autofix.auto_heal_pr_ci and self_heal_fn is not None:
+                        chk_state, _ = _inspect_pr_checks(
+                            gh, cfg.repo, sha, "tier0-ci", cfg.repo_root, runner, cfg=cfg
+                        )
+                        if chk_state == "FAILURE":
+                            continue
                     if dry_run:
                         return {"project": cfg.project, "dispatched": "reviewer", "pr": pr_num, "dry_run": True}
                     out = reviewer_fn(repo, pr_override=pr_num, gh_bin=gh_bin, runner=runner)

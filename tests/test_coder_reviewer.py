@@ -2342,6 +2342,272 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             self.assertEqual(msg, "phase_review_timeout: timed out after 480s")
             self.assertEqual(autofix_worker._sanitize_error_comment(msg, cfg), msg)
 
+    def test_reviewer_repairs_labels_embeds_diff_and_dispatcher_unblocks_auto_merge(self) -> None:
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+
+            # 1) _sanitized_agy_env sets DEVKIT_PROCEED=0 and _sanitize_error_comment scrubs local home paths
+            env = autofix_worker._sanitized_agy_env()
+            self.assertEqual(env.get("DEVKIT_PROCEED"), "0")
+            self.assertEqual(
+                autofix_worker._sanitize_error_comment("/Users/alice/Projects/app/src/x.py: boom", cfg),
+                "<local-path>: boom",
+            )
+
+            # Prepare feature branch on origin
+            _git(repo, "checkout", "-b", "feat/repair-pr")
+            (repo / "src/mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "feat: update mod")
+            _git(repo, "push", "-u", "origin", "feat/repair-pr")
+            head_sha = real_run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "checkout", "main")
+
+            # 2) Partial label failure with matching devkit-review-passed comment -> review_passed_repaired
+            state_obj = {
+                "round": 1,
+                "last_reviewed_sha": head_sha,
+                "open_findings": [],
+                "resolved_history": [],
+                "reopened_counts": {},
+                "stall_rounds": 0,
+                "last_open_count": 0,
+            }
+            passed_comment = [
+                {
+                    "author": {"login": "owner1"},
+                    "body": (
+                        f"<!-- devkit-review-passed: sha={head_sha} tier=3 round=1 -->\n"
+                        f"{reviewer_worker.render_review_state(state_obj)}"
+                    ),
+                }
+            ]
+            edits: list[list[str]] = []
+
+            def _make_gh(comments, labels):
+                def _runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    if Path(cmd_list[0]).name == "gh":
+                        if cmd_list[1:3] == ["pr", "list"]:
+                            return _ok(
+                                json.dumps(
+                                    [
+                                        {
+                                            "number": 9,
+                                            "title": "feat: repair",
+                                            "headRefName": "feat/repair-pr",
+                                            "headRefOid": head_sha,
+                                            "labels": [{"name": lbl} for lbl in labels],
+                                            "author": {"login": "owner1"},
+                                            "isDraft": True,
+                                            "url": "https://github.com/example-owner/app/pull/9",
+                                        }
+                                    ]
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "view"]:
+                            return _ok(
+                                json.dumps({"comments": comments, "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}]}),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "edit"]:
+                            edits.append(cmd_list)
+                            return _ok("", cmd_list)
+                        return _ok("", cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                return _runner
+
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_rep = reviewer_worker.run_once(repo, runner=_make_gh(passed_comment, ["review:needed", "tier:3"]))
+            self.assertEqual(res_rep["state"], "review_passed_repaired")
+            self.assertEqual(res_rep["tier"], "3")
+            self.assertEqual(len(edits), 2)
+            self.assertIn("tier:3", edits[0])
+            self.assertIn("review:passed", edits[1])
+            self.assertIn("review:needed", edits[1])
+            _, rev_state_path, _, _ = reviewer_worker.state_paths(cfg)
+            self.assertEqual(json.loads(rev_state_path.read_text(encoding="utf-8"))["reviewed_shas"]["9"], head_sha)
+
+            # 3) open_findings + stale review:needed -> changes_requested_repaired
+            edits.clear()
+            open_state = {
+                "round": 1,
+                "last_reviewed_sha": head_sha,
+                "open_findings": [{"id": "F1", "category": "correctness_bug", "summary": "fix"}],
+                "resolved_history": [],
+                "reopened_counts": {},
+                "stall_rounds": 0,
+                "last_open_count": 1,
+            }
+            open_comment = [{"author": {"login": "owner1"}, "body": reviewer_worker.render_review_state(open_state)}]
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_cr = reviewer_worker.run_once(repo, runner=_make_gh(open_comment, ["review:needed"]))
+            self.assertEqual(res_cr["state"], "changes_requested_repaired")
+            self.assertIn("review:changes-requested", edits[0])
+            self.assertIn("review:needed", edits[0])
+
+            # 4) Plain skipped_unchanged_sha still persists reviewed_shas
+            rev_state_path.write_text(json.dumps({"reviewed_shas": {}}), encoding="utf-8")
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_skip = reviewer_worker.run_once(repo, runner=_make_gh(passed_comment, ["review:passed", "tier:3"]))
+            # review:needed is not present so _select_pr_for_review skips; test via pr_override or review:needed + already review:passed
+            self.assertEqual(res_skip["state"], "idle")
+            with patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"):
+                res_skip2 = reviewer_worker.run_once(
+                    repo,
+                    runner=_make_gh(
+                        [{"author": {"login": "owner1"}, "body": reviewer_worker.render_review_state(state_obj)}],
+                        ["review:needed"],
+                    ),
+                )
+            self.assertEqual(res_skip2["state"], "skipped_unchanged_sha")
+            self.assertEqual(json.loads(rev_state_path.read_text(encoding="utf-8"))["reviewed_shas"]["9"], head_sha)
+
+            # 5) Reviewer embeds changed_files and bounded diff in round-1 AND round-2+ prompts
+            seen_prompts: list[str] = []
+
+            def _capture_invoke(wt, c, phase, prompt, **kw):
+                seen_prompts.append(prompt)
+                if "round 1" in prompt:
+                    return {"findings": [], "summary": "ok"}
+                return {"checklist_updates": {"F1": "resolved"}, "new_regressions": [], "summary": "ok"}
+
+            old_state = dict(open_state, last_reviewed_sha="0" * 40)
+            for comments_case in ([], [{"author": {"login": "owner1"}, "body": reviewer_worker.render_review_state(old_state)}]):
+                with (
+                    patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                    patch("dev_infra.reviewer_worker._invoke_phase", side_effect=_capture_invoke),
+                    patch("dev_infra.reviewer_worker.send_ops_notification"),
+                ):
+                    reviewer_worker.run_once(repo, runner=_make_gh(comments_case, ["review:needed"]))
+            self.assertEqual(len(seen_prompts), 2)
+            for p in seen_prompts:
+                self.assertIn("Changed files (1): ['src/mod.py']", p)
+                self.assertIn("VALUE = 42", p)
+                self.assertIn("without pipes or redirections", p)
+
+            # 6) dispatcher.try_auto_merge_pr tries gh pr merge FIRST on BEHIND + SUCCESS; falls back to update-branch on failure
+            merge_calls: list[list[str]] = []
+
+            def _make_behind_runner(merge_rc: int):
+                def _runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                    cmd_list = [str(c) for c in cmd]
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "state": "OPEN",
+                                    "baseRefName": "main",
+                                    "headRefOid": head_sha,
+                                    "headRepositoryOwner": {"login": "example-owner"},
+                                    "headRepository": {"name": "app"},
+                                    "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                    "files": [{"path": "src/mod.py", "additions": 2, "deletions": 1}],
+                                    "comments": passed_comment,
+                                    "isDraft": False,
+                                    "mergeStateStatus": "BEHIND",
+                                    "url": "https://github.com/example-owner/app/pull/9",
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "merge"]:
+                        merge_calls.append(cmd_list)
+                        return subprocess.CompletedProcess(cmd_list, merge_rc, "", "cannot merge" if merge_rc else "")
+                    if cmd_list[1] == "api" and any("update-branch" in c for c in cmd_list):
+                        merge_calls.append(cmd_list)
+                        return _ok("{}", cmd_list)
+                    if cmd_list[1] == "api":
+                        return _ok(
+                            json.dumps({"check_runs": [{"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": "success"}]}),
+                            cmd_list,
+                        )
+                    return _ok("", cmd_list)
+
+                return _runner
+
+            pr_stub = {"number": 9, "headRefOid": head_sha, "labels": [{"name": "review:passed"}, {"name": "tier:3"}]}
+            with patch("dev_infra.dispatcher.send_ops_notification"):
+                m_ok = dispatcher.try_auto_merge_pr(cfg, pr_stub, gh_bin="gh", runner=_make_behind_runner(0))
+            self.assertTrue(m_ok["merged"])
+            self.assertEqual(len(merge_calls), 1)
+            self.assertEqual(merge_calls[0][1:3], ["pr", "merge"])
+
+            merge_calls.clear()
+            m_fb = dispatcher.try_auto_merge_pr(cfg, pr_stub, gh_bin="gh", runner=_make_behind_runner(1))
+            self.assertEqual(m_fb["state"], "updating_branch")
+            self.assertEqual(len(merge_calls), 2)
+            self.assertEqual(merge_calls[0][1:3], ["pr", "merge"])
+            self.assertIn("update-branch", " ".join(merge_calls[1]))
+
+            # 7) dispatcher.run_once defers UNSTABLE review:needed PR with failing CI to self_heal(ci_fix), but reviews when checks pass
+            def _make_unstable_runner(check_conclusion: str):
+                def _runner(cmd, cwd=None, check=False, capture_output=True, text=True):
+                    cmd_list = [str(c) for c in cmd]
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 12,
+                                        "headRefName": "feat/unstable",
+                                        "headRefOid": "b" * 40,
+                                        "labels": [{"name": "review:needed"}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "mergeStateStatus": "UNSTABLE",
+                                        "baseRefName": "main",
+                                        "headRepository": {"name": "app"},
+                                        "headRepositoryOwner": {"login": "example-owner"},
+                                        "url": "https://github.com/example-owner/app/pull/12",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1] == "api" and "check-runs" in cmd_list[2]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "check_runs": [
+                                        {"id": 1, "name": "tier0-ci", "status": "completed", "conclusion": check_conclusion}
+                                    ]
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["issue", "list"]:
+                        return _ok("[]", cmd_list)
+                    return _ok("{}", cmd_list)
+
+                return _runner
+
+            rev_state_path.write_text(json.dumps({"reviewed_shas": {}}), encoding="utf-8")
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                d_fail = dispatcher.run_once(
+                    repo,
+                    dry_run=True,
+                    self_heal_fn=lambda *a, **kw: {"state": "healed"},
+                    runner=_make_unstable_runner("failure"),
+                )
+            self.assertEqual(d_fail["dispatched"], "self_heal")
+            self.assertEqual(d_fail["mode"], "ci_fix")
+            self.assertEqual(d_fail["pr"], 12)
+
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                d_ok = dispatcher.run_once(
+                    repo,
+                    dry_run=True,
+                    self_heal_fn=lambda *a, **kw: {"state": "healed"},
+                    runner=_make_unstable_runner("success"),
+                )
+            self.assertEqual(d_ok["dispatched"], "reviewer")
+            self.assertEqual(d_ok["pr"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

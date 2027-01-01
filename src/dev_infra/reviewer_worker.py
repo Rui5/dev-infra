@@ -56,10 +56,35 @@ MAX_REVIEWER_INFRA_RETRIES = 2
 REVIEW_STATE_START = "<!-- devkit-review-state:start -->"
 REVIEW_STATE_END = "<!-- devkit-review-state:end -->"
 REVIEW_PASSED_MARKER_FMT = "<!-- devkit-review-passed: sha={sha} tier={tier} round={round} -->"
+_REVIEW_PASSED_MARKER_RE = re.compile(
+    r"<!--\s*devkit-review-passed:\s*sha=([0-9a-fA-F]+)\s+tier=(1-safe|[123])\b"
+)
 _STATE_RE = re.compile(
     re.escape(REVIEW_STATE_START) + r"\s*(\{.*?\})\s*" + re.escape(REVIEW_STATE_END),
     re.DOTALL,
 )
+
+
+def _find_matching_passed_tier(
+    comments: Sequence[Any],
+    head_sha: str,
+    cfg: ProjectConfig,
+) -> Optional[str]:
+    if not head_sha:
+        return None
+    allowed = set(cfg.allowed_authors)
+    for comment in reversed(list(comments or ())):
+        if not isinstance(comment, dict):
+            continue
+        author_obj = comment.get("author")
+        login = author_obj.get("login") if isinstance(author_obj, dict) else None
+        if allowed and login and login not in allowed:
+            continue
+        body = str(comment.get("body") or "")
+        for match in _REVIEW_PASSED_MARKER_RE.finditer(body):
+            if match.group(1) == head_sha:
+                return match.group(2)
+    return None
 
 
 def _now_iso() -> str:
@@ -392,7 +417,10 @@ def _finalize_review_pass(
     if tier1_waived:
         tier_marker = "1-safe"
         auto_ship = True
-        gate_line = "None (Tier 1 safe waiver: deterministic + adversarial audit + gemini-decision-2 cleared)"
+        if tier1_analysis.get("decisions") is None and isinstance(tier1_analysis.get("secondary_audit"), dict):
+            gate_line = "None (Tier 1 safe waiver: deterministic + dual cross-family adversarial audit cleared)"
+        else:
+            gate_line = "None (Tier 1 safe waiver: deterministic + adversarial audit + gemini-decision-2 cleared)"
     else:
         tier_marker = str(tier)
         auto_ship = cfg.autofix.auto_ship_enabled_for_tier(tier)
@@ -488,6 +516,7 @@ def run_once(
     arbiter_fn: Optional[Callable[..., dict[str, Any]]] = None,
     decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     tier1_audit_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    tier1_secondary_audit_fn: Optional[Callable[..., dict[str, Any]]] = None,
     tier1_decisions_fn: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, Any]:
@@ -555,6 +584,56 @@ def run_once(
                 )
 
                 if prev_state.get("last_reviewed_sha") == head_sha:
+                    def _persist_reviewed() -> None:
+                        cur_state = _read_state(state_path)
+                        rev_map = dict(cur_state.get("reviewed_shas") or {})
+                        rev_map[str(pr_num)] = head_sha
+                        cur_state["reviewed_shas"] = rev_map
+                        infra_map = dict(cur_state.get("infra_failures") or {})
+                        infra_map.pop(f"{pr_num}:{head_sha}", None)
+                        cur_state["infra_failures"] = infra_map
+                        atomic_private_json(state_path, cur_state, repo_root=cfg.repo_root)
+
+                    passed_tier = _find_matching_passed_tier(view_data.get("comments") or [], head_sha, cfg)
+                    if passed_tier is not None and (REVIEW_NEEDED in labels or REVIEW_PASSED not in labels):
+                        if passed_tier == "3":
+                            _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER3_LABEL], remove=[TIER2_LABEL, TIER1_SAFE_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+                        elif passed_tier == "2":
+                            _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER2_LABEL], remove=[TIER3_LABEL, TIER1_SAFE_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+                        elif passed_tier == "1-safe":
+                            _edit_pr_labels(gh, cfg.repo, pr_num, add=[TIER1_SAFE_LABEL], remove=[TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+                        else:
+                            _edit_pr_labels(gh, cfg.repo, pr_num, remove=[TIER1_SAFE_LABEL, TIER2_LABEL, TIER3_LABEL], cwd=cfg.repo_root, strict=True, runner=runner)
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[REVIEW_PASSED],
+                            remove=[REVIEW_NEEDED, REVIEW_CHANGES_REQUESTED],
+                            cwd=cfg.repo_root,
+                            strict=True,
+                            runner=runner,
+                        )
+                        _persist_reviewed()
+                        status = {"project": cfg.project, "state": "review_passed_repaired", "pr": pr_num, "tier": passed_tier, "sha": head_sha, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+                    if prev_state.get("open_findings") and REVIEW_NEEDED in labels and REVIEW_CHANGES_REQUESTED not in labels:
+                        _edit_pr_labels(
+                            gh,
+                            cfg.repo,
+                            pr_num,
+                            add=[REVIEW_CHANGES_REQUESTED],
+                            remove=[REVIEW_NEEDED],
+                            cwd=cfg.repo_root,
+                            strict=True,
+                            runner=runner,
+                        )
+                        _persist_reviewed()
+                        status = {"project": cfg.project, "state": "changes_requested_repaired", "pr": pr_num, "sha": head_sha, "ts": _now_iso()}
+                        atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                        return status
+                    _persist_reviewed()
                     status = {"project": cfg.project, "state": "skipped_unchanged_sha", "pr": pr_num, "sha": head_sha, "ts": _now_iso()}
                     atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                     return status
@@ -574,26 +653,6 @@ def run_once(
                 tier1_analysis: Optional[dict[str, Any]] = None
                 eval_res: dict[str, Any] = {}
                 try:
-                    if int(prev_state.get("round", 0)) == 0:
-                        revise_ctx = str(prev_state.get("owner_revise_context") or "").strip()
-                        extra_ctx = f" Owner /revise context to verify thoroughly: {revise_ctx}" if revise_ctx else ""
-                        prompt = (
-                            f"[PR #{pr_num} | review | round 1]\n"
-                            f"Read-only adversarial audit against {base_ref}. Do NOT edit any files.{extra_ctx} "
-                            f"Return JSON {{findings:[{{category,summary,verify,file}}],summary}}. "
-                            f"Allowed blocking categories: {sorted(BLOCKING_CATEGORIES)}."
-                        )
-                    else:
-                        prompt = (
-                            f"[PR #{pr_num} | review | round {int(prev_state.get('round', 0)) + 1}]\n"
-                            f"Checklist-locked verification-only review against previous SHA {prev_state.get('last_reviewed_sha')}. "
-                            f"Do NOT edit files or raise new style critiques. "
-                            f"Existing open findings: {json.dumps(prev_state.get('open_findings') or [])}. "
-                            f"Return JSON {{checklist_updates:{{Fid:'resolved'|'still_open'}},new_regressions:[...],summary}}."
-                        )
-                    review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
-                    validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
-
                     diff_proc = runner(
                         ["git", "diff", f"{base_ref}...HEAD"],
                         cwd=wt,
@@ -605,6 +664,37 @@ def run_once(
                     if not pr_diff:
                         fb_proc = runner(["git", "diff", base_ref], cwd=wt, check=False, capture_output=True, text=True)
                         pr_diff = fb_proc.stdout if fb_proc.returncode == 0 else ""
+
+                    embedded_diff = pr_diff[:24000]
+                    sandbox_hint = (
+                        "Stay within this worktree; decide from the diff below first and use direct git commands "
+                        "without pipes or redirections; never call read_file on .git or external paths. "
+                    )
+                    if int(prev_state.get("round", 0)) == 0:
+                        revise_ctx = str(prev_state.get("owner_revise_context") or "").strip()
+                        extra_ctx = f" Owner /revise context to verify thoroughly: {revise_ctx}" if revise_ctx else ""
+                        prompt = (
+                            f"[PR #{pr_num} | review | round 1]\n"
+                            f"Read-only adversarial audit against {base_ref}. Do NOT edit any files.{extra_ctx} "
+                            f"{sandbox_hint}"
+                            f"Return JSON {{findings:[{{category,summary,verify,file}}],summary}}. "
+                            f"Allowed blocking categories: {sorted(BLOCKING_CATEGORIES)}.\n\n"
+                            f"Changed files ({len(changed_files)}): {changed_files}\n\n"
+                            f"Diff (truncated):\n{embedded_diff}"
+                        )
+                    else:
+                        prompt = (
+                            f"[PR #{pr_num} | review | round {int(prev_state.get('round', 0)) + 1}]\n"
+                            f"Checklist-locked verification-only review against previous SHA {prev_state.get('last_reviewed_sha')}. "
+                            f"Do NOT edit files or raise new style critiques. {sandbox_hint}"
+                            f"Existing open findings: {json.dumps(prev_state.get('open_findings') or [])}. "
+                            f"Return JSON {{checklist_updates:{{Fid:'resolved'|'still_open'}},new_regressions:[...],summary}}.\n\n"
+                            f"Changed files ({len(changed_files)}): {changed_files}\n\n"
+                            f"Diff (truncated):\n{embedded_diff}"
+                        )
+                    review_out = _invoke_phase(wt, cfg, "review", prompt, agy_bin=agy_bin, runner=runner)
+                    validate_diff_guardrails(wt, cfg, base_ref=target_ref, phase="design", runner=runner)
+
                     prd_path = wt / "docs/PRD.md"
                     prd_text = ""
                     if prd_path.is_file():
@@ -651,6 +741,7 @@ def run_once(
                                 base_ref=target_ref,
                                 agy_bin=agy_bin,
                                 audit_fn=tier1_audit_fn,
+                                secondary_audit_fn=tier1_secondary_audit_fn,
                                 decisions_fn=tier1_decisions_fn,
                                 runner=runner,
                             )

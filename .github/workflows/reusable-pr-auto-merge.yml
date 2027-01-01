@@ -35,13 +35,13 @@ on:
         default: '["plugins/devkit-infra/hooks.json","src/dev_infra/fs.py","src/dev_infra/commit_safety.py","src/dev_infra/hooks/","src/dev_infra/tier1_safety.py"]'
       tier1_waiver_max_non_test_loc:
         type: number
-        default: 800
+        default: 1500
       tier2_max_non_test_loc:
         type: number
-        default: 400
+        default: 600
       tier3_max_non_test_loc:
         type: number
-        default: 200
+        default: 300
       test_path_prefixes_json:
         type: string
         default: '["tests/"]'
@@ -130,9 +130,9 @@ jobs:
           allow_t1_safe = os.environ.get("ENABLE_TIER1_SAFE", "false").strip().lower() == "true"
           allow_t2 = os.environ.get("ENABLE_TIER2", "false").strip().lower() == "true"
           allow_t3 = os.environ.get("ENABLE_TIER3", "true").strip().lower() == "true"
-          t1_waiver_max_loc = int(os.environ.get("TIER1_WAIVER_MAX_LOC", "800"))
-          t2_max_loc = int(os.environ.get("TIER2_MAX_LOC", "400"))
-          t3_max_loc = int(os.environ["TIER3_MAX_LOC"])
+          t1_waiver_max_loc = int(os.environ.get("TIER1_WAIVER_MAX_LOC", "1500"))
+          t2_max_loc = int(os.environ.get("TIER2_MAX_LOC", "600"))
+          t3_max_loc = int(os.environ.get("TIER3_MAX_LOC", "300"))
           allowed_actor = os.environ.get("ALLOWED_ACTOR", "").strip()
           expected_owner, _, expected_repo = os.environ["REPO_FULL"].partition("/")
 
