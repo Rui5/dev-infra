@@ -605,3 +605,74 @@ def should_autopilot_manage_ops(
             return False, "no_health_url"
 
     return True, "managed"
+
+
+_QUOTA_TOKENS = ("resource_exhausted", "code 429", 'error_code":429', "quota reached", "rate limit")
+_RESETS_IN_RE = re.compile(r"resets\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", re.IGNORECASE)
+_ESCALATION_MARKER_RE = re.compile(r"<!--\s*devkit-escalation:\s*([^>]+?)\s*-->")
+_BLOCKING_ESCALATION_TOKENS = ("auto:needs-human", "needs human", "disputed")
+
+
+def is_quota_error(text_or_exc: Any) -> bool:
+    """Return True if an exception or message indicates a retryable quota/429 limit."""
+    low = str(text_or_exc or "").lower()
+    return any(tok in low for tok in _QUOTA_TOKENS)
+
+
+def parse_quota_cooldown_seconds(text: str, default: int = 1800) -> int:
+    """Parse 'Resets in XhYmZs' cooldown hint, clamped to [300, 3900] seconds."""
+    m = _RESETS_IN_RE.search(str(text or ""))
+    if not m or not any(m.groups()):
+        return default
+    secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    return max(300, min(3900, secs)) if secs > 0 else default
+
+
+def render_escalation_marker(
+    kind: str, *, base_sha: str = "", dev_infra_sha: str = "", sha: str = "", restore_label: str = ""
+) -> str:
+    """Render an HTML marker tagging a non-security auto:needs-human escalation."""
+    parts = [f"kind={kind}"]
+    for k, v in (("base_sha", base_sha), ("dev_infra_sha", dev_infra_sha), ("sha", sha), ("restore_label", restore_label)):
+        if v:
+            parts.append(f"{k}={v}")
+    return f"<!-- devkit-escalation: {' '.join(parts)} -->"
+
+
+def parse_latest_escalation_marker(
+    comments: Sequence[Any], *, allowed_authors: Sequence[str] = (), head_sha: str = ""
+) -> Optional[dict[str, str]]:
+    """Return fields from the latest non-superseded allowed-author escalation marker."""
+    allowed = set(allowed_authors)
+    for comment in reversed(list(comments or ())):
+        if not isinstance(comment, dict):
+            continue
+        author_obj = comment.get("author")
+        login = author_obj.get("login") if isinstance(author_obj, dict) else author_obj
+        if allowed and login and str(login) not in allowed:
+            continue
+        body = str(comment.get("body") or "")
+        matches = list(_ESCALATION_MARKER_RE.finditer(body))
+        if not matches:
+            if any(tok in body.lower() for tok in _BLOCKING_ESCALATION_TOKENS):
+                return None
+            continue
+        kv = {k.strip(): v.strip() for tok in matches[-1].group(1).split() if "=" in tok for k, _, v in [tok.partition("=")]}
+        if head_sha and kv.get("sha") != head_sha:
+            return None
+        if kv.get("kind"):
+            return kv
+    return None
+
+
+def current_dev_infra_sha(
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> str:
+    """Return HEAD SHA of the running dev-infra checkout, or empty string on error."""
+    root = Path(__file__).resolve().parents[2]
+    try:
+        proc = runner(["git", "rev-parse", "HEAD"], cwd=root, check=False, capture_output=True, text=True)
+    except Exception:
+        return ""
+    sha = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    return sha if _HEX_SHA_RE.fullmatch(sha) else ""

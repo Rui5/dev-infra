@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -2824,6 +2825,231 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
             prompt_arg = next(a for a in agy_calls[0] if a.startswith("-p="))
             self.assertIn("BypassSandbox=true", prompt_arg)
             self.assertIn("Do NOT run git add, git commit, or git push", prompt_arg)
+
+    def test_quota_429_defers_reviewer_revision_and_dispatcher_without_retrying(self) -> None:
+        self.assertFalse(autofix_worker._is_transient_error(RuntimeError("RESOURCE_EXHAUSTED: code 429")))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            _git(repo, "checkout", "-b", "autofix/issue-77")
+            (repo / "src/mod.py").write_text("VALUE = 77\n", encoding="utf-8")
+            _git(repo, "add", "src/mod.py")
+            _git(repo, "commit", "-m", "fix(#77)")
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            _git(repo, "push", "-u", "origin", "autofix/issue-77")
+            _git(repo, "checkout", "main")
+
+            marker = reviewer_worker.render_review_state(
+                {
+                    "round": 1,
+                    "last_reviewed_sha": sha,
+                    "open_findings": [{"id": "F1", "severity": "medium", "summary": "fix"}],
+                    "resolved_history": [],
+                    "reopened_counts": {},
+                    "stall_rounds": 0,
+                    "last_open_count": 1,
+                }
+            )
+            comments: list[str] = []
+            edits: list[list[str]] = []
+            real_run = subprocess.run
+            active_label = ["review:needed"]
+            view_comments: list[dict] = []
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if Path(cmd_list[0]).name == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 77,
+                                        "title": "fix(#77)",
+                                        "headRefName": "autofix/issue-77",
+                                        "headRefOid": sha,
+                                        "labels": [{"name": active_label[0]}],
+                                        "author": {"login": "owner1"},
+                                        "isDraft": True,
+                                        "url": "https://github.com/example-owner/app/pull/77",
+                                    }
+                                ]
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(
+                            json.dumps(
+                                {
+                                    "comments": view_comments,
+                                    "files": [{"path": "src/mod.py", "additions": 1, "deletions": 1}],
+                                }
+                            ),
+                            cmd_list,
+                        )
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append(cmd_list[-1])
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        edits.append(cmd_list)
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            quota_exc = RuntimeError("RESOURCE_EXHAUSTED: code 429. Resets in 20m.")
+            with (
+                patch("dev_infra.reviewer_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.reviewer_worker._invoke_phase", side_effect=quota_exc),
+            ):
+                r_rev = reviewer_worker.run_once(repo, runner=fake_runner)
+            self.assertEqual(r_rev["state"], "quota_deferred")
+            self.assertGreater(r_rev["retry_after"], time.time())
+            self.assertEqual(comments, [])
+            self.assertEqual(edits, [])
+
+            # Dispatcher skips PR #77 during active cooldown
+            dispatched: list[str] = []
+            with patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"):
+                d_skip = dispatcher.run_once(
+                    repo,
+                    runner=fake_runner,
+                    reviewer_fn=lambda *a, **kw: (dispatched.append("rev") or {"state": "review_passed"}),
+                    revision_fn=lambda *a, **kw: (dispatched.append("fix") or {"state": "revision_pushed"}),
+                )
+            self.assertEqual(dispatched, [])
+            self.assertNotEqual(d_skip.get("dispatched"), "review")
+
+            # Revision worker also defers on quota 429 without escalating
+            active_label[0] = "review:changes-requested"
+            view_comments.append({"author": {"login": "owner1"}, "body": marker})
+            with (
+                patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.autofix_worker._invoke_phase", side_effect=quota_exc),
+            ):
+                r_fix = autofix_worker.run_pr_revision(repo, pr_override=77, runner=fake_runner)
+            self.assertEqual(r_fix["state"], "quota_deferred")
+            self.assertGreater(r_fix["retry_after"], time.time())
+            self.assertEqual(comments, [])
+            self.assertEqual(edits, [])
+
+    def test_dispatcher_priority35_recovers_stale_ci_and_infra_and_blocks_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = load_project_config(repo)
+            old_base = "1" * 40
+            new_base = subprocess.run(["git", "rev-parse", "origin/main"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            old_infra = "2" * 40
+            new_infra = "3" * 40
+            pr_sha = "4" * 40
+            stale_marker = auto_heal.render_escalation_marker(
+                "stale_ci", base_sha=old_base, sha=pr_sha, restore_label="review:needed"
+            )
+            infra_marker = auto_heal.render_escalation_marker(
+                "infra", dev_infra_sha=old_infra, sha=pr_sha, restore_label="review:needed"
+            )
+
+            # Seed reviewer infra_failures and autofix revision_attempts to verify clearing on infra recovery
+            rev_sp = reviewer_worker.state_paths(cfg)[1]
+            af_sp = autofix_worker.state_paths(cfg)[1]
+            rev_sp.parent.mkdir(parents=True, exist_ok=True)
+            af_sp.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(rev_sp.parent, 0o700)
+            os.chmod(af_sp.parent, 0o700)
+            rev_sp.write_text(json.dumps({"infra_failures": {f"82:{pr_sha}": 2}}), encoding="utf-8")
+            af_sp.write_text(json.dumps({"revision_attempts": {f"82:{pr_sha}": 2}}), encoding="utf-8")
+            os.chmod(rev_sp, 0o600)
+            os.chmod(af_sp, 0o600)
+
+            pr_list_data: list[dict] = []
+            pr_views: dict[int, dict] = {}
+            label_edits: list[list[str]] = []
+            comments: list[tuple[str, str]] = []
+            recover_calls: list[int] = []
+            recover_result = {"state": "not_recovered"}
+            real_run = subprocess.run
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                cmd_list = [str(c) for c in cmd]
+                if Path(cmd_list[0]).name == "gh":
+                    if cmd_list[1:3] == ["pr", "list"]:
+                        return _ok(json.dumps(pr_list_data), cmd_list)
+                    if cmd_list[1:3] == ["pr", "view"]:
+                        return _ok(json.dumps(pr_views[int(cmd_list[3])]), cmd_list)
+                    if cmd_list[1:3] == ["pr", "edit"]:
+                        label_edits.append(cmd_list)
+                    if cmd_list[1:3] == ["pr", "comment"]:
+                        comments.append((cmd_list[3], cmd_list[-1]))
+                    return _ok("", cmd_list)
+                return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+            def _make_pr(num: int, extra_labels: list[str] | None = None) -> dict:
+                return {
+                    "number": num,
+                    "headRefName": f"feat/p-{num}",
+                    "headRefOid": pr_sha,
+                    "labels": [{"name": "auto:needs-human"}] + [{"name": l} for l in (extra_labels or [])],
+                    "author": {"login": "owner1"},
+                }
+
+            # (a) Refuse risk:high, sensitive/never_auto_ship_paths, and newer unmarked auto:needs-human
+            pr_list_data = [_make_pr(80, ["risk:high"]), _make_pr(81), _make_pr(83)]
+            pr_views = {
+                80: {"comments": [{"author": {"login": "owner1"}, "body": infra_marker}], "files": [{"path": "note.txt"}]},
+                81: {"comments": [{"author": {"login": "owner1"}, "body": infra_marker}], "files": [{"path": "src/auth.py"}]},
+                83: {
+                    "comments": [
+                        {"author": {"login": "owner1"}, "body": infra_marker},
+                        {"author": {"login": "owner1"}, "body": "Manual hold: auto:needs-human"},
+                    ],
+                    "files": [{"path": "note.txt"}],
+                },
+            }
+            with (
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.auto_heal.current_dev_infra_sha", return_value=new_infra),
+            ):
+                res_blocked = dispatcher.run_once(repo, runner=fake_runner)
+            self.assertNotIn(res_blocked.get("dispatched"), ("recover_infra", "recover_stale_ci"))
+            self.assertEqual(label_edits, [])
+
+            # (b) stale_ci returning not_recovered is deduped for same base_sha
+            pr_list_data = [_make_pr(84)]
+            pr_views = {84: {"comments": [{"author": {"login": "owner1"}, "body": stale_marker}], "files": [{"path": "note.txt"}]}}
+            with (
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.auto_heal.current_dev_infra_sha", return_value=new_infra),
+                patch("dev_infra.autofix_worker.try_recover_stale_ci_pr", side_effect=lambda *a, **kw: (recover_calls.append(kw["pr_number"]) or recover_result)),
+            ):
+                dispatcher.run_once(repo, runner=fake_runner)
+                dispatcher.run_once(repo, runner=fake_runner)
+            self.assertEqual(recover_calls, [84])
+            af_saved = json.loads(af_sp.read_text(encoding="utf-8"))
+            self.assertTrue(af_saved["stale_ci_checked"][f"84:{new_base}"])
+
+            # (c) stale_ci recovers when try_recover_stale_ci_pr succeeds (on fresh base_sha key)
+            af_saved["stale_ci_checked"] = {}
+            af_sp.write_text(json.dumps(af_saved), encoding="utf-8")
+            recover_result = {"state": "recovered", "pr": 84}
+            with (
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.auto_heal.current_dev_infra_sha", return_value=new_infra),
+                patch("dev_infra.autofix_worker.try_recover_stale_ci_pr", return_value=recover_result),
+            ):
+                res_sc = dispatcher.run_once(repo, runner=fake_runner)
+            self.assertEqual(res_sc["dispatched"], "recover_stale_ci")
+            self.assertEqual(res_sc["pr"], 84)
+
+            # (d) infra recovers when dev-infra SHA advances and clears failure counters
+            pr_list_data = [_make_pr(82)]
+            pr_views = {82: {"comments": [{"author": {"login": "owner1"}, "body": infra_marker}], "files": [{"path": "note.txt"}]}}
+            with (
+                patch("dev_infra.dispatcher.resolve_gh_bin", return_value="gh"),
+                patch("dev_infra.auto_heal.current_dev_infra_sha", return_value=new_infra),
+            ):
+                res_inf = dispatcher.run_once(repo, runner=fake_runner)
+            self.assertEqual(res_inf["dispatched"], "recover_infra")
+            self.assertEqual(res_inf["pr"], 82)
+            self.assertEqual(res_inf["restore"], "review:needed")
+            self.assertEqual(json.loads(rev_sp.read_text(encoding="utf-8"))["infra_failures"], {})
+            self.assertEqual(json.loads(af_sp.read_text(encoding="utf-8"))["revision_attempts"], {})
+            self.assertTrue(any("--add-label" in e and "review:needed" in e for e in label_edits))
 
 
 if __name__ == "__main__":

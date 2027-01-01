@@ -9,10 +9,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from dev_infra import tier1_safety
+from dev_infra import auto_heal, tier1_safety
 from dev_infra.autofix_worker import (
     AUTO_NEEDS_HUMAN,
     REVIEW_CHANGES_REQUESTED,
@@ -964,8 +965,17 @@ def run_once(
                 return status
             except Exception as exc:
                 safe_err = _sanitize_error_comment(str(exc), cfg)
-                fail_key = f"{pr_num}:{head_sha}"
                 state = _read_state(state_path)
+                if auto_heal.is_quota_error(exc):
+                    retry_after = time.time() + auto_heal.parse_quota_cooldown_seconds(str(exc))
+                    qmap = dict(state.get("quota_retry_after") or {})
+                    qmap[str(pr_num)] = retry_after
+                    state["quota_retry_after"] = qmap
+                    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                    status = {"project": cfg.project, "state": "quota_deferred", "pr": pr_num, "retry_after": retry_after, "ts": _now_iso()}
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
+                fail_key = f"{pr_num}:{head_sha}"
                 infra_failures = dict(state.get("infra_failures") or {})
                 fail_count = int(infra_failures.get(fail_key, 0)) + 1
                 infra_failures[fail_key] = fail_count
@@ -986,6 +996,7 @@ def run_once(
                     return status
                 owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
                 mention = f"@{owner} " if owner else ""
+                esc = "" if isinstance(exc, SafetyViolation) else "\n" + auto_heal.render_escalation_marker("infra", dev_infra_sha=auto_heal.current_dev_infra_sha(runner), sha=head_sha, restore_label=REVIEW_NEEDED)
                 runner(
                     [
                         gh,
@@ -995,7 +1006,7 @@ def run_once(
                         "--repo",
                         cfg.repo,
                         "--body",
-                        f"{mention}Reviewer failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
+                        f"{mention}Reviewer failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}{esc}",
                     ],
                     cwd=cfg.repo_root,
                     check=False,

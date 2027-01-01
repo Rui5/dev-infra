@@ -226,6 +226,89 @@ def try_auto_merge_pr(
     return {"merged": True, "state": "merged", "pr": pr_num, "tier": tier_label, "sha": head_sha}
 
 
+def _active_quota_prs(cfg: ProjectConfig) -> set[int]:
+    now, blocked = time.time(), set()
+    for p in (reviewer_worker.state_paths(cfg)[1], autofix_worker.state_paths(cfg)[1]):
+        if p.exists():
+            try:
+                qmap = json.loads(read_private(p)).get("quota_retry_after") or {}
+                blocked.update(int(k) for k, v in qmap.items() if str(k).isdigit() and float(v) > now)
+            except (OSError, ValueError, TypeError):
+                pass
+    return blocked
+
+
+def _try_recover_escalated(
+    repo: Path,
+    cfg: ProjectConfig,
+    prs: Sequence[dict[str, Any]],
+    *,
+    gh: str,
+    dry_run: bool,
+    gh_bin: Optional[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> Optional[dict[str, Any]]:
+    cur_infra = auto_heal.current_dev_infra_sha(runner)
+    af_state_path = autofix_worker.state_paths(cfg)[1]
+    af_state = autofix_worker._read_state(af_state_path)
+    checked = dict(af_state.get("stale_ci_checked") or {})
+    fetched_base, cur_base = False, ""
+    for pr in prs:
+        labels, pr_num = _labels_set(pr), int(pr.get("number", 0))
+        if autofix_worker.AUTO_NEEDS_HUMAN not in labels or "risk:high" in labels or not _is_authorized_pr(pr, cfg):
+            continue
+        vp = runner([gh, "pr", "view", str(pr_num), "--repo", cfg.repo, "--json", "comments,files"], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+        if vp.returncode != 0:
+            continue
+        try:
+            full = json.loads(vp.stdout or "{}")
+        except ValueError:
+            continue
+        files = [str(f.get("path") or "") for f in (full.get("files") or []) if isinstance(f, dict)]
+        if any(matches_any_path(p, cfg.never_auto_ship_paths) or tier1_safety.is_sensitive_code_path(p, cfg.autofix.test_path_prefixes) for p in files):
+            continue
+        marker = auto_heal.parse_latest_escalation_marker(full.get("comments") or [], allowed_authors=cfg.allowed_authors, head_sha=str(pr.get("headRefOid") or ""))
+        if not marker:
+            continue
+        kind = marker.get("kind")
+        if kind == "stale_ci" and marker.get("base_sha"):
+            if not fetched_base:
+                runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                bproc = runner(["git", "rev-parse", f"{cfg.ops.remote}/{cfg.default_branch}"], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                cur_base = (bproc.stdout or "").strip() if bproc.returncode == 0 else ""
+                fetched_base = True
+            check_key = f"{pr_num}:{cur_base}"
+            if cur_base and cur_base != marker["base_sha"] and not checked.get(check_key):
+                if dry_run:
+                    return {"project": cfg.project, "dispatched": "recover_stale_ci", "pr": pr_num, "dry_run": True}
+                out = autofix_worker.try_recover_stale_ci_pr(repo, pr_number=pr_num, gh_bin=gh_bin, runner=runner)
+                if out.get("state") == "recovered":
+                    return {"project": cfg.project, "dispatched": "recover_stale_ci", "pr": pr_num, "result": out, "ts": _now_iso()}
+                if out.get("state") == "not_recovered":
+                    checked[check_key] = True
+                    af_state["stale_ci_checked"] = checked
+                    atomic_private_json(af_state_path, af_state, repo_root=cfg.repo_root)
+        elif kind == "infra" and marker.get("dev_infra_sha") and cur_infra and cur_infra != marker["dev_infra_sha"]:
+            restore = marker.get("restore_label") or ""
+            if restore not in (autofix_worker.REVIEW_NEEDED, autofix_worker.REVIEW_CHANGES_REQUESTED):
+                continue
+            if dry_run:
+                return {"project": cfg.project, "dispatched": "recover_infra", "pr": pr_num, "restore": restore, "dry_run": True}
+            autofix_worker._edit_pr_labels(gh, cfg.repo, pr_num, add=[restore], remove=[autofix_worker.AUTO_NEEDS_HUMAN], cwd=cfg.repo_root, runner=runner)
+            runner([gh, "pr", "comment", str(pr_num), "--repo", cfg.repo, "--body", f"Auto-retrying after `dev-infra` updated (`{marker['dev_infra_sha'][:7]}` → `{cur_infra[:7]}`); restored `{restore}`."], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+            for sp, key in ((reviewer_worker.state_paths(cfg)[1], "infra_failures"), (autofix_worker.state_paths(cfg)[1], "revision_attempts")):
+                if sp.exists():
+                    try:
+                        st = json.loads(read_private(sp))
+                        m = dict(st.get(key) or {})
+                        st[key] = {k: v for k, v in m.items() if not str(k).startswith(f"{pr_num}:")}
+                        atomic_private_json(sp, st, repo_root=cfg.repo_root)
+                    except (OSError, ValueError):
+                        pass
+            return {"project": cfg.project, "dispatched": "recover_infra", "pr": pr_num, "restore": restore, "ts": _now_iso()}
+    return None
+
+
 def run_once(
     repo: Path,
     *,
@@ -275,6 +358,7 @@ def run_once(
                     reviewed_map = dict(json.loads(read_private(rev_state_path)).get("reviewed_shas") or {})
                 except (OSError, ValueError):
                     reviewed_map = {}
+            quota_blocked = _active_quota_prs(cfg)
 
             # Priority 0: review:passed PR with auto-ship enabled (self-heal dirty/CI or fallback auto-merge)
             merge_impl = auto_merge_fn or try_auto_merge_pr
@@ -283,7 +367,8 @@ def run_once(
                 pr_num = int(pr.get("number", 0))
                 sha = str(pr.get("headRefOid") or "")
                 if (
-                    autofix_worker.REVIEW_PASSED not in labels
+                    pr_num in quota_blocked
+                    or autofix_worker.REVIEW_PASSED not in labels
                     or autofix_worker.AUTO_NEEDS_HUMAN in labels
                     or "risk:high" in labels
                 ):
@@ -328,7 +413,8 @@ def run_once(
                 pr_num = int(pr.get("number", 0))
                 sha = str(pr.get("headRefOid") or "")
                 if (
-                    autofix_worker.REVIEW_NEEDED in labels
+                    pr_num not in quota_blocked
+                    and autofix_worker.REVIEW_NEEDED in labels
                     and autofix_worker.AUTO_NEEDS_HUMAN not in labels
                     and pr.get("mergeStateStatus") != "DIRTY"
                     and _is_authorized_pr(pr, cfg)
@@ -352,7 +438,7 @@ def run_once(
                 for pr in prs:
                     labels = _labels_set(pr)
                     pr_num = int(pr.get("number", 0))
-                    if autofix_worker.AUTO_NEEDS_HUMAN in labels or not _is_authorized_pr(pr, cfg):
+                    if pr_num in quota_blocked or autofix_worker.AUTO_NEEDS_HUMAN in labels or not _is_authorized_pr(pr, cfg):
                         continue
                     if pr.get("mergeStateStatus") == "DIRTY":
                         if dry_run:
@@ -461,13 +547,20 @@ def run_once(
             for pr in prs:
                 labels = _labels_set(pr)
                 pr_num = int(pr.get("number", 0))
-                if autofix_worker.REVIEW_CHANGES_REQUESTED in labels and autofix_worker.AUTO_NEEDS_HUMAN not in labels:
+                if pr_num not in quota_blocked and autofix_worker.REVIEW_CHANGES_REQUESTED in labels and autofix_worker.AUTO_NEEDS_HUMAN not in labels:
                     if dry_run:
                         return {"project": cfg.project, "dispatched": "revision", "pr": pr_num, "dry_run": True}
                     out = revision_fn(repo, pr_override=pr_num, gh_bin=gh_bin, runner=runner)
                     status = {"project": cfg.project, "dispatched": "revision", "pr": pr_num, "result": out, "ts": _now_iso()}
                     atomic_private_json(status_path, status, repo_root=cfg.repo_root)
                     return status
+
+            # Priority 3.5: recover non-security stale_ci / infra escalated PRs
+            rec = _try_recover_escalated(repo, cfg, prs, gh=gh, dry_run=dry_run, gh_bin=gh_bin, runner=runner)
+            if rec is not None:
+                if not dry_run:
+                    atomic_private_json(status_path, rec, repo_root=cfg.repo_root)
+                return rec
 
             # Priority 4: Proactive roadmap promotion (without dirtying primary checkout) + auto-triage
             roadmap_file = cfg.repo_root / cfg.roadmap.path
