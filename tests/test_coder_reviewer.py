@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -2607,6 +2608,173 @@ class CoderReviewerDispatcherTests(unittest.TestCase):
                 )
             self.assertEqual(d_ok["dispatched"], "reviewer")
             self.assertEqual(d_ok["pr"], 12)
+
+    def test_extract_json_object_and_invoke_phase_stderr_diagnostic(self) -> None:
+        self.assertEqual(
+            autofix_worker._extract_json_object("Note {not json} here\n{\"status\":\"ok\",\"summary\":\"done\"}"),
+            {"status": "ok", "summary": "done"},
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object(
+                "Intro\n```json\n{\"status\": \"ok\", \"meta\": {\"k\": 1}}\n```\nTrailing {brace}"
+            ),
+            {"status": "ok", "meta": {"k": 1}},
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object('{"status": "ok", "summary": "first"} then {"other": 1}'),
+            {"status": "ok", "summary": "first"},
+        )
+        self.assertEqual(
+            autofix_worker._extract_json_object('{"a": 1} {"b": 2}'),
+            {"b": 2},
+        )
+        self.assertIsNone(autofix_worker._extract_json_object("plain prose with no json"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            cfg = autofix_worker.load_project_config(repo)
+
+            def fake_runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="aborted after denial", stderr="permission auto-denied in print mode"
+                )
+
+            with self.assertRaisesRegex(ValueError, r"invalid_json in phase green: permission auto-denied"):
+                autofix_worker._invoke_phase(repo, cfg, "green", "prompt", runner=fake_runner)
+
+    def test_ci_fix_rebase_first_fast_path_and_fallback_with_utc_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = self._setup_repo(Path(tmp).resolve())
+            # Configure verify.tier1 to assert UTC and require flag.txt == "fixed" and extra.txt != "bad"
+            cfg_path = repo / ".dev-infra.json"
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            check_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import os, pathlib; "
+                    "assert os.environ.get('TZ') == 'UTC'; "
+                    "assert pathlib.Path('flag.txt').read_text().strip() == 'fixed'; "
+                    "assert not pathlib.Path('extra.txt').exists() or pathlib.Path('extra.txt').read_text().strip() != 'bad'"
+                ),
+            ]
+            cfg_obj["verify"] = {"tier0": check_cmd, "tier1": check_cmd}
+            (repo / "flag.txt").write_text("broken\n", encoding="utf-8")
+            cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".dev-infra.json", "flag.txt")
+            _git(repo, "commit", "-m", "chore: broken base")
+            _git(repo, "push", "origin", "main")
+
+            # PR branch created from broken base
+            _git(repo, "checkout", "-b", "autofix/issue-91")
+            (repo / "note.txt").write_text("pr change\n", encoding="utf-8")
+            _git(repo, "add", "note.txt")
+            _git(repo, "commit", "-m", "feat: note")
+            _git(repo, "push", "-u", "origin", "autofix/issue-91")
+
+            # Fix lands on origin/main
+            _git(repo, "checkout", "main")
+            (repo / "flag.txt").write_text("fixed\n", encoding="utf-8")
+            _git(repo, "add", "flag.txt")
+            _git(repo, "commit", "-m", "fix: repair flag")
+            _git(repo, "push", "origin", "main")
+
+            # (a) Rebase-first resolves CI without invoking agy and auto-reships prior /ship
+            agy_calls: list[list[str]] = []
+            gh_comments: list[str] = []
+            real_run = subprocess.run
+
+            def _make_runner(pr_branch: str, agy_side_effect=None):
+                def _runner(cmd, cwd=None, check=False, capture_output=True, text=True, env=None, timeout=None):
+                    cmd_list = [str(c) for c in cmd]
+                    head = Path(cmd_list[0]).name
+                    if head == "gh":
+                        if cmd_list[1:3] == ["pr", "view"]:
+                            return _ok(
+                                json.dumps(
+                                    {
+                                        "number": 91,
+                                        "title": "feat: note",
+                                        "headRefName": pr_branch,
+                                        "headRefOid": "abc",
+                                        "labels": [{"name": "review:passed"}, {"name": "tier:3"}],
+                                        "author": {"login": "owner1"},
+                                        "comments": [{"author": {"login": "owner1"}, "body": "/ship"}],
+                                        "files": [{"path": "note.txt"}],
+                                        "url": "https://github.com/example-owner/app/pull/91",
+                                    }
+                                ),
+                                cmd_list,
+                            )
+                        if cmd_list[1:3] == ["pr", "comment"] and "--body" in cmd_list:
+                            gh_comments.append(cmd_list[cmd_list.index("--body") + 1])
+                        return _ok("", cmd_list)
+                    if head == "git" and "push" in cmd_list:
+                        return _ok("", cmd_list)
+                    if head == "agy":
+                        agy_calls.append(cmd_list)
+                        if agy_side_effect is not None and cwd is not None:
+                            agy_side_effect(Path(cwd))
+                        return _ok(json.dumps({"status": "ok", "summary": "fallback fix"}), cmd_list)
+                    return real_run(cmd_list, cwd=cwd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+                return _runner
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                r_fast = autofix_worker.run_pr_self_heal(
+                    repo, pr_number=91, mode="ci_fix", ci_summary="flag broken", runner=_make_runner("autofix/issue-91")
+                )
+            self.assertEqual(r_fast["state"], "healed")
+            self.assertTrue(r_fast["rebase_resolved_ci"])
+            self.assertTrue(r_fast["clean_rebase"])
+            self.assertTrue(r_fast["reshipped"])
+            self.assertEqual(agy_calls, [])
+            self.assertIn("/ship", gh_comments)
+
+            # (b) When clean rebase succeeds but post-rebase still fails, resets to pre_heal_sha and invokes agy with headless rules
+            _git(repo, "checkout", "-b", "autofix/issue-92", "HEAD~1")
+            (repo / "extra.txt").write_text("bad\n", encoding="utf-8")
+            _git(repo, "add", "extra.txt")
+            _git(repo, "commit", "-m", "chore: pr introduces failing extra")
+            _git(repo, "push", "-u", "origin", "autofix/issue-92")
+            _git(repo, "checkout", "main")
+            pre_sha_92 = subprocess.run(
+                ["git", "rev-parse", "origin/autofix/issue-92"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            seen_head_in_agy: list[str] = []
+
+            def _fix_flag(wt_path: Path) -> None:
+                seen_head_in_agy.append(
+                    subprocess.run(
+                        ["git", "rev-parse", "HEAD"],
+                        cwd=wt_path,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+                )
+                (wt_path / "flag.txt").write_text("fixed\n", encoding="utf-8")
+                (wt_path / "extra.txt").write_text("good\n", encoding="utf-8")
+
+            with patch("dev_infra.autofix_worker.resolve_gh_bin", return_value="gh"):
+                r_fb = autofix_worker.run_pr_self_heal(
+                    repo,
+                    pr_number=92,
+                    mode="ci_fix",
+                    ci_summary="flag broken",
+                    runner=_make_runner("autofix/issue-92", agy_side_effect=_fix_flag),
+                )
+            self.assertEqual(r_fb["state"], "healed")
+            self.assertFalse(r_fb["rebase_resolved_ci"])
+            self.assertEqual(len(agy_calls), 1)
+            self.assertEqual(seen_head_in_agy, [pre_sha_92])
+            prompt_arg = next(a for a in agy_calls[0] if a.startswith("-p="))
+            self.assertIn("BypassSandbox=true", prompt_arg)
+            self.assertIn("Do NOT run git add, git commit, or git push", prompt_arg)
 
 
 if __name__ == "__main__":

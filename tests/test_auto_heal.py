@@ -43,17 +43,19 @@ def _proc(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess
 
 class AutoHealTest(unittest.TestCase):
     def test_hermetic_ci_env(self) -> None:
-        base = {"PATH": "/usr/bin", "PYTHONPATH": "/tmp/dirty", "CUSTOM": "1"}
+        base = {"PATH": "/usr/bin", "PYTHONPATH": "/tmp/dirty", "TZ": "America/Los_Angeles", "CUSTOM": "1"}
         env = auto_heal.hermetic_ci_env(base)
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
         self.assertEqual(env["GIT_CONFIG_KEY_0"], "user.useConfigOnly")
         self.assertEqual(env["GIT_CONFIG_VALUE_0"], "true")
+        self.assertEqual(env["TZ"], "UTC")
         self.assertNotIn("PYTHONPATH", env)
         self.assertEqual(env["CUSTOM"], "1")
         # Original mapping is not mutated.
         self.assertEqual(base["PYTHONPATH"], "/tmp/dirty")
+        self.assertEqual(base["TZ"], "America/Los_Angeles")
 
     def test_extract_run_id_from_url(self) -> None:
         self.assertEqual(

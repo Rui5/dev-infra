@@ -11,6 +11,7 @@ import tempfile
 import time
 from typing import Any, Callable, Optional, Sequence
 
+from dev_infra import auto_heal
 from dev_infra.config import load_project_config
 from dev_infra.watchdog import probe_health_url
 
@@ -29,7 +30,7 @@ def run_smoke(
 
     if cfg.verify.smoke:
         with tempfile.TemporaryDirectory(prefix="devkit-smoke-") as tmp_dir:
-            env = dict(os.environ)
+            env = auto_heal.hermetic_ci_env()
             env["DEV_INFRA_SMOKE_DATA_DIR"] = str(Path(tmp_dir).resolve())
             src_dir = cfg.repo_root / "src"
             if src_dir.is_dir():

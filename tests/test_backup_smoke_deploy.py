@@ -328,7 +328,12 @@ class BackupSmokeDeployTests(unittest.TestCase):
                             "smoke": [
                                 "python3",
                                 "-c",
-                                "import os, pathlib; assert pathlib.Path(os.environ['DEV_INFRA_SMOKE_DATA_DIR']).is_dir()",
+                                (
+                                    "import os, pathlib; "
+                                    "assert pathlib.Path(os.environ['DEV_INFRA_SMOKE_DATA_DIR']).is_dir(); "
+                                    "assert os.environ.get('TZ') == 'UTC'; "
+                                    "assert os.environ.get('GIT_CONFIG_GLOBAL') == os.devnull"
+                                ),
                             ]
                         },
                     }

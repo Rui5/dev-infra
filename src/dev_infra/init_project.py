@@ -556,6 +556,8 @@ def render_managed_workflows(
     merge_with_lines.append("      required_check: tier0-ci")
     if with_roadmap_sync:
         merge_with_lines.append("      roadmap_workflow: sync-roadmap-issues.yml")
+    if self_infra_repo:
+        merge_with_lines.append("      post_merge_workflow: float-v1-tag.yml")
     merge_with_lines.extend(
         [
             f"      enable_tier1_safe_auto_ship: {t1_safe_flag}",

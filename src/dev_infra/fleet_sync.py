@@ -10,7 +10,7 @@ import shlex
 import subprocess
 from typing import Any, Callable, Optional, Sequence
 
-from dev_infra import commit_safety, init_project, land_branch, ship_pr
+from dev_infra import auto_heal, commit_safety, init_project, land_branch, ship_pr
 from dev_infra.config import ConfigError, ProjectConfig, load_project_config
 from dev_infra.fs import read_private
 from dev_infra.ship_pr import resolve_gh_bin
@@ -345,7 +345,9 @@ def sync_repo(
 
     verify_msg = "skipped"
     if not skip_verify:
-        ok, verify_msg = land_branch.run_verify(wt_path, cfg, tier="0", runner=runner)
+        ok, verify_msg = land_branch.run_verify(
+            wt_path, cfg, tier="0", env=auto_heal.hermetic_ci_env(), runner=runner
+        )
         if not ok:
             result["state"] = "verify_failed"
             result["verify_error"] = verify_msg
