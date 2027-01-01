@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -119,10 +120,12 @@ class TransientError(RuntimeError):
 
 
 def _is_transient_error(exc: Exception) -> bool:
+    if auto_heal.is_quota_error(exc):
+        return False
     if isinstance(exc, (TransientError, TimeoutError, subprocess.TimeoutExpired)):
         return True
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("timeout", "timed out", "502", "503", "504", "rate limit", "connection reset", "temporarily unavailable"))
+    return any(tok in msg for tok in ("timeout", "timed out", "502", "503", "504", "connection reset", "temporarily unavailable"))
 
 
 def _edit_issue_labels(
@@ -1425,6 +1428,15 @@ def run_pr_revision(
                 status = {"project": cfg.project, "state": "revision_pushed", "pr": pr_num, "step_up": step_up, "ts": _now_iso()}
             except Exception as exc:
                 safe_err = _sanitize_error_comment(str(exc), cfg)
+                if auto_heal.is_quota_error(exc):
+                    retry_after = time.time() + auto_heal.parse_quota_cooldown_seconds(str(exc))
+                    qmap = dict(state.get("quota_retry_after") or {})
+                    qmap[str(pr_num)] = retry_after
+                    state["quota_retry_after"] = qmap
+                    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                    status = {"project": cfg.project, "state": "quota_deferred", "pr": pr_num, "retry_after": retry_after, "ts": _now_iso()}
+                    atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                    return status
                 attempt_count = prev_rev_attempts + 1
                 if not isinstance(exc, SafetyViolation) and attempt_count < max_rev_attempts:
                     rev_attempts[rev_key] = attempt_count
@@ -1444,6 +1456,11 @@ def run_pr_revision(
                     state["revision_attempts"] = rev_attempts
                     owner = cfg.allowed_authors[0] if cfg.allowed_authors else ""
                     mention = f"@{owner} " if owner else ""
+                    esc = (
+                        ""
+                        if isinstance(exc, SafetyViolation)
+                        else "\n" + auto_heal.render_escalation_marker("infra", dev_infra_sha=auto_heal.current_dev_infra_sha(runner), sha=head_sha, restore_label=REVIEW_CHANGES_REQUESTED)
+                    )
                     runner(
                         [
                             gh,
@@ -1453,7 +1470,7 @@ def run_pr_revision(
                             "--repo",
                             cfg.repo,
                             "--body",
-                            f"{mention}Revision failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}",
+                            f"{mention}Revision failed and escalated to `{AUTO_NEEDS_HUMAN}`: {safe_err}{esc}",
                         ],
                         cwd=cfg.repo_root,
                         check=False,
@@ -1691,6 +1708,12 @@ def run_pr_self_heal(
 
             if attempts >= int(cfg.autofix.max_ci_heal_attempts):
                 msg = f"Self-heal budget exhausted ({attempts}/{cfg.autofix.max_ci_heal_attempts}) for mode `{mode}` on PR #{pr_number}."
+                if mode == "ci_fix":
+                    runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                    bsha = runner(["git", "rev-parse", f"{cfg.ops.remote}/{cfg.default_branch}"], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                    base_sha = (bsha.stdout or "").strip() if bsha.returncode == 0 else ""
+                    if base_sha:
+                        msg = f"{msg}\n{auto_heal.render_escalation_marker('stale_ci', base_sha=base_sha, sha=str(pr.get('headRefOid') or ''), restore_label=REVIEW_NEEDED)}"
                 runner(
                     [gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", msg],
                     cwd=cfg.repo_root,
@@ -1997,7 +2020,17 @@ def run_pr_self_heal(
                     "ts": _now_iso(),
                 }
             except Exception as exc:
-                status = {"project": cfg.project, "state": "heal_failed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "error": str(exc)[:400], "ts": _now_iso()}
+                if auto_heal.is_quota_error(exc):
+                    retry_after = time.time() + auto_heal.parse_quota_cooldown_seconds(str(exc))
+                    heal_attempts[str(pr_number)] = attempts
+                    state["pr_heal_attempts"] = heal_attempts
+                    qmap = dict(state.get("quota_retry_after") or {})
+                    qmap[str(pr_number)] = retry_after
+                    state["quota_retry_after"] = qmap
+                    atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                    status = {"project": cfg.project, "state": "quota_deferred", "pr": pr_number, "mode": mode, "retry_after": retry_after, "ts": _now_iso()}
+                else:
+                    status = {"project": cfg.project, "state": "heal_failed", "pr": pr_number, "mode": mode, "attempt": attempts + 1, "error": str(exc)[:400], "ts": _now_iso()}
             finally:
                 if wt.exists():
                     runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
@@ -2006,6 +2039,77 @@ def run_pr_self_heal(
             return status
     except LockBusy:
         return {"project": cfg.project, "state": "busy", "ts": _now_iso()}
+
+
+def try_recover_stale_ci_pr(
+    repo: Path,
+    *,
+    pr_number: int,
+    gh_bin: Optional[str] = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, Any]:
+    """Deterministically rebase and recover a non-sensitive stale_ci escalated PR if UTC CI turns green."""
+    from dev_infra import tier1_safety
+
+    cfg = load_project_config(repo)
+    if not cfg.repo:
+        return {"project": cfg.project, "state": "not_recovered", "reason": "no_repo"}
+    _, state_path, status_path, lock_path = state_paths(cfg)
+    private_directory(state_path.parent, repo_root=cfg.repo_root)
+    is_sensitive = lambda p: tier1_safety.is_sensitive_code_path(p, cfg.autofix.test_path_prefixes)
+    try:
+        with exclusive_lock(lock_path, repo_root=cfg.repo_root):
+            gh = resolve_gh_bin(gh_bin)
+            wt: Optional[Path] = None
+            try:
+                view = runner([gh, "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "headRefName,labels,comments,files"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+                pr = json.loads(view.stdout or "{}")
+                if not isinstance(pr, dict):
+                    raise ValueError("invalid pr payload")
+                labels = {l["name"] if isinstance(l, dict) else str(l) for l in (pr.get("labels") or [])}
+                pr_files = [str(f.get("path") or "") for f in (pr.get("files") or []) if isinstance(f, dict)]
+                branch = str(pr.get("headRefName") or "")
+                if "risk:high" in labels or not branch or any(matches_any_path(p, cfg.never_auto_ship_paths) or is_sensitive(p) for p in pr_files):
+                    return {"project": cfg.project, "state": "not_recovered", "reason": "protected_pr", "pr": pr_number}
+                base_ref = f"{cfg.ops.remote}/{cfg.default_branch}"
+                runner(["git", "fetch", cfg.ops.remote, cfg.default_branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                runner(["git", "fetch", cfg.ops.remote, branch], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                cfg.paths.worktree_root.mkdir(parents=True, exist_ok=True)
+                wt = cfg.paths.worktree_root / f"recover-pr-{pr_number}"
+                if wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+                runner(["git", "worktree", "add", "--detach", str(wt), f"{cfg.ops.remote}/{branch}"], cwd=cfg.repo_root, check=True, capture_output=True, text=True)
+                pre_sha = runner(["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True).stdout.strip()
+                if not _try_rebase_resolves_ci(wt, cfg, base_ref, pre_sha, runner=runner):
+                    return {"project": cfg.project, "state": "not_recovered", "reason": "rebase_did_not_fix_ci", "pr": pr_number}
+                can_reship, _ = auto_heal.should_reship_after_heal(pr.get("comments") or [], labels - {AUTO_NEEDS_HUMAN}, cfg, mode="rebase", delta_files=[], clean_rebase=True, pr_files=pr_files, never_auto_ship_paths=cfg.never_auto_ship_paths, is_sensitive_fn=is_sensitive)
+                runner(["git", "push", "--force-with-lease", cfg.ops.remote, f"HEAD:{branch}"], cwd=wt, check=True, capture_output=True, text=True)
+                _edit_pr_labels(gh, cfg.repo, pr_number, add=[] if can_reship else [REVIEW_NEEDED], remove=[AUTO_NEEDS_HUMAN, REVIEW_PASSED, TIER1_SAFE_LABEL, TIER2_LABEL, TIER3_LABEL, REVIEW_CHANGES_REQUESTED], cwd=wt, runner=runner)
+                runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", f"Auto-recovered after `{base_ref}` advanced: clean rebase verified green under `TZ=UTC`."], cwd=wt, check=False, capture_output=True, text=True)
+                if can_reship:
+                    runner([gh, "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", "/ship"], cwd=wt, check=False, capture_output=True, text=True)
+                state = _read_state(state_path)
+                ha = dict(state.get("pr_heal_attempts") or {})
+                ha.pop(str(pr_number), None)
+                state["pr_heal_attempts"] = ha
+                atomic_private_json(state_path, state, repo_root=cfg.repo_root)
+                status = {"project": cfg.project, "state": "recovered", "pr": pr_number, "reshipped": can_reship, "ts": _now_iso()}
+                atomic_private_json(status_path, status, repo_root=cfg.repo_root)
+                return status
+            except (subprocess.SubprocessError, OSError, ValueError) as exc:
+                return {
+                    "project": cfg.project,
+                    "state": "not_recovered",
+                    "reason": "recovery_error",
+                    "error": _sanitize_error_comment(str(exc), cfg),
+                    "pr": pr_number,
+                    "ts": _now_iso(),
+                }
+            finally:
+                if wt is not None and wt.exists():
+                    runner(["git", "worktree", "remove", "--force", str(wt)], cwd=cfg.repo_root, check=False, capture_output=True, text=True)
+    except LockBusy:
+        return {"project": cfg.project, "state": "busy", "pr": pr_number}
 
 
 def run_main_ci_self_heal(

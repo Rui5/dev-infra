@@ -663,6 +663,106 @@ class AutoHealTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 auto_heal.should_autopilot_manage_ops(managed_cfg, kind="backup", agents_dir=agents)
 
+    def test_quota_helpers_and_staleness_safe_escalation_markers(self) -> None:
+        self.assertTrue(auto_heal.is_quota_error(RuntimeError("RESOURCE_EXHAUSTED: code 429")))
+        self.assertTrue(auto_heal.is_quota_error("Quota reached for model"))
+        self.assertFalse(auto_heal.is_quota_error("SyntaxError: invalid syntax"))
+        self.assertEqual(auto_heal.parse_quota_cooldown_seconds("Resets in 1h 2m 3s"), 3723)
+        self.assertEqual(auto_heal.parse_quota_cooldown_seconds("Resets in 10s"), 300)
+        self.assertEqual(auto_heal.parse_quota_cooldown_seconds("Resets in 5h"), 3900)
+        self.assertEqual(auto_heal.parse_quota_cooldown_seconds("no hint", default=900), 900)
+
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        marker = auto_heal.render_escalation_marker(
+            "stale_ci", base_sha=sha1, sha=sha2, restore_label="review:needed"
+        )
+        parsed = auto_heal.parse_latest_escalation_marker(
+            [{"author": {"login": "owner1"}, "body": f"Escalated\n{marker}"}],
+            allowed_authors=("owner1",),
+            head_sha=sha2,
+        )
+        self.assertEqual(
+            parsed,
+            {"kind": "stale_ci", "base_sha": sha1, "sha": sha2, "restore_label": "review:needed"},
+        )
+        # head_sha mismatch returns None
+        self.assertIsNone(
+            auto_heal.parse_latest_escalation_marker(
+                [{"author": {"login": "owner1"}, "body": marker}],
+                allowed_authors=("owner1",),
+                head_sha="c" * 40,
+            )
+        )
+        # Newer unmarked auto:needs-human / needs human / disputed comment blocks stale marker
+        for phrase in ("Re-adding auto:needs-human manually", "Still needs human review", "Review disputed"):
+            self.assertIsNone(
+                auto_heal.parse_latest_escalation_marker(
+                    [
+                        {"author": {"login": "owner1"}, "body": marker},
+                        {"author": {"login": "owner1"}, "body": phrase},
+                    ],
+                    allowed_authors=("owner1",),
+                    head_sha=sha2,
+                )
+            )
+        # Unauthorized author comment does not override or provide marker
+        self.assertEqual(
+            auto_heal.parse_latest_escalation_marker(
+                [
+                    {"author": {"login": "owner1"}, "body": marker},
+                    {"author": {"login": "stranger"}, "body": "auto:needs-human"},
+                ],
+                allowed_authors=("owner1",),
+                head_sha=sha2,
+            ),
+            parsed,
+        )
+        # Missing, empty, or null author fails closed when allowed_authors is non-empty (F1)
+        for bad_comment in (
+            {"author": None, "body": marker},
+            {"author": {}, "body": marker},
+            {"author": {"login": ""}, "body": marker},
+            {"body": marker},
+        ):
+            self.assertIsNone(
+                auto_heal.parse_latest_escalation_marker(
+                    [bad_comment],
+                    allowed_authors=("owner1",),
+                    head_sha=sha2,
+                )
+            )
+            # Also does not override a legitimate earlier allowed-author marker
+            self.assertEqual(
+                auto_heal.parse_latest_escalation_marker(
+                    [
+                        {"author": {"login": "owner1"}, "body": marker},
+                        {**bad_comment, "body": "auto:needs-human"},
+                    ],
+                    allowed_authors=("owner1",),
+                    head_sha=sha2,
+                ),
+                parsed,
+            )
+        # Recovery marker is terminal and supersedes an older infra marker on same head_sha (F2)
+        infra_marker = auto_heal.render_escalation_marker(
+            "infra", dev_infra_sha=sha1, sha=sha2, restore_label="review:needed"
+        )
+        rec_marker = auto_heal.render_escalation_marker(
+            "recovered", dev_infra_sha="d" * 40, sha=sha2
+        )
+        self.assertIsNone(
+            auto_heal.parse_latest_escalation_marker(
+                [
+                    {"author": {"login": "owner1"}, "body": infra_marker},
+                    {"author": {"login": "owner1"}, "body": f"Auto-retrying\n{rec_marker}"},
+                    {"author": {"login": "owner1"}, "body": "Review loop halted: arbiter owner_question"},
+                ],
+                allowed_authors=("owner1",),
+                head_sha=sha2,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
