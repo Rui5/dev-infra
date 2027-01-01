@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from dev_infra import auto_heal
 from dev_infra.config import load_project_config
-from dev_infra.watchdog import probe_health_url, resolve_health_ca_file
+from dev_infra.watchdog import probe_configured_health_url
 
 
 def run_smoke(
@@ -59,7 +59,7 @@ def run_smoke(
 
     if cfg.ops.health_url:
         active_prober = prober or (
-            lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
+            lambda u, t: probe_configured_health_url(cfg, u, timeout=t)
         )
         ok, detail = active_prober(cfg.ops.health_url, float(min(timeout, cfg.ops.health_timeout_seconds)))
         duration_ms = int((time.monotonic() - start) * 1000)

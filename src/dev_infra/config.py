@@ -1084,6 +1084,17 @@ def load_project_config(
             raise ConfigError(f"'{field_name}' must be a boolean or null")
         return val
 
+    def _opt_ca_file(val: Any) -> Optional[Path]:
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise ConfigError("'ops.health_ca_file' must be a string or null")
+        stripped = val.strip()
+        if not stripped:
+            return None
+        ca_path = Path(stripped).expanduser()
+        return ca_path if ca_path.is_absolute() else (paths.data_root / ca_path)
+
     ops = OpsConfig(
         launchd_prefix=str(raw_ops.get("launchd_prefix", f"org.{project}")).strip() or f"org.{project}",
         remote=str(raw_ops.get("remote", "origin")).strip() or "origin",
@@ -1110,15 +1121,7 @@ def load_project_config(
         ),
         start_if_stopped=bool(raw_ops.get("start_if_stopped", True)),
         health_url=(str(raw_ops["health_url"]).strip() if raw_ops.get("health_url") else None),
-        health_ca_file=(
-            (
-                Path(str(raw_ops["health_ca_file"]).strip()).expanduser()
-                if Path(str(raw_ops["health_ca_file"]).strip()).expanduser().is_absolute()
-                else (paths.data_root / str(raw_ops["health_ca_file"]).strip())
-            )
-            if raw_ops.get("health_ca_file")
-            else None
-        ),
+        health_ca_file=_opt_ca_file(raw_ops.get("health_ca_file")),
         start_command=_as_str_tuple(raw_ops.get("start_command"), "ops.start_command", allow_none=True),
         stop_command=_as_str_tuple(raw_ops.get("stop_command"), "ops.stop_command", allow_none=True),
         build_command=_as_str_tuple(raw_ops.get("build_command"), "ops.build_command", allow_none=True),

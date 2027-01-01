@@ -29,7 +29,7 @@ from dev_infra.fs import (
 )
 from dev_infra.land_branch import run_verify
 from dev_infra.ops_notify import send_ops_notification
-from dev_infra.watchdog import is_quarantined, probe_health_url, resolve_health_ca_file
+from dev_infra.watchdog import is_quarantined, probe_configured_health_url
 
 
 def _now_iso() -> str:
@@ -377,10 +377,10 @@ def run_poll(
             health_detail = "no_health_url"
             if fail_reason is None and cfg.ops.health_url:
                 attempts = max(1, int(health_retries))
+                active_prober = prober or (
+                    lambda u, t: probe_configured_health_url(cfg, u, timeout=t)
+                )
                 for attempt in range(attempts):
-                    active_prober = prober or (
-                        lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
-                    )
                     health_ok, health_detail = active_prober(cfg.ops.health_url, float(cfg.ops.health_timeout_seconds))
                     if health_ok:
                         break

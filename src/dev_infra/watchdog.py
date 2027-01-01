@@ -50,20 +50,40 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AUTO_CA_RELPATHS = ("config/localhost.crt", "tls/localhost.crt", "config/ca.crt", "tls/ca.crt")
 
 
+def _is_safe_ca_file(path: Path, *, within: Optional[Path] = None) -> bool:
+    """Return True iff path is an existing regular file with no symlink leaf/ancestors or '..' traversal."""
+    candidate = Path(path).expanduser().absolute()
+    if candidate.is_symlink() or not candidate.is_file():
+        return False
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return False
+    if resolved != candidate:
+        return False
+    if within is not None:
+        try:
+            within_resolved = Path(within).resolve()
+        except OSError:
+            return False
+        if not resolved.is_relative_to(within_resolved):
+            return False
+    return True
+
+
 def resolve_health_ca_file(cfg: ProjectConfig) -> Optional[Path]:
     """Return a non-symlink explicit or auto-discovered loopback HTTPS CA cert path."""
     if cfg.ops.health_ca_file is not None:
-        p = Path(cfg.ops.health_ca_file)
-        return p if (not p.is_symlink() and p.is_file()) else None
+        p = Path(cfg.ops.health_ca_file).expanduser()
+        return p if _is_safe_ca_file(p) else None
     if not cfg.ops.health_url:
         return None
     parsed = urllib.parse.urlparse(cfg.ops.health_url)
     if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
         return None
-    data_root_resolved = cfg.paths.data_root.resolve()
     for rel in _AUTO_CA_RELPATHS:
         cand = cfg.paths.data_root / rel
-        if not cand.is_symlink() and cand.is_file() and cand.resolve().is_relative_to(data_root_resolved):
+        if _is_safe_ca_file(cand, within=cfg.paths.data_root):
             return cand
     return None
 
@@ -87,6 +107,16 @@ def probe_health_url(
         return False, f"HTTP {exc.code}"
     except Exception as exc:
         return False, str(exc)[:180]
+
+
+def probe_configured_health_url(
+    cfg: ProjectConfig, url: str, *, timeout: float = 3.0
+) -> tuple[bool, str]:
+    """Probe a configured health URL, failing closed if explicit ops.health_ca_file is invalid."""
+    ca_file = resolve_health_ca_file(cfg)
+    if cfg.ops.health_ca_file is not None and ca_file is None:
+        return False, f"invalid_health_ca_file: {cfg.ops.health_ca_file}"
+    return probe_health_url(url, timeout=timeout, ca_file=ca_file)
 
 
 def read_status(cfg: ProjectConfig) -> dict[str, Any]:
@@ -145,7 +175,7 @@ def run_check(
         return status
 
     active_prober = prober or (
-        lambda u, t: probe_health_url(u, timeout=t, ca_file=resolve_health_ca_file(cfg))
+        lambda u, t: probe_configured_health_url(cfg, u, timeout=t)
     )
     ts = time.time() if now_ts is None else now_ts
     try:

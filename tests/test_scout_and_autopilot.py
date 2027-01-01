@@ -257,6 +257,7 @@ class ScoutAndAutopilotTests(unittest.TestCase):
                 dispatch_fn=fake_dispatch,
                 deploy_fn=fake_deploy,
                 watchdog_fn=fake_watchdog,
+                self_update_fn=None,
             )
             self.assertEqual(res["projects_checked"], 2)
             by_proj = {r["project"]: r for r in res["results"]}
@@ -290,6 +291,7 @@ class ScoutAndAutopilotTests(unittest.TestCase):
                 dispatch_fn=lambda *a, **kw: {"state": "idle"},
                 deploy_fn=lambda *a, **kw: (called_ops.append("deploy") or {"state": "up_to_date"}),
                 watchdog_fn=lambda *a, **kw: (called_ops.append("watchdog") or {"state": "healthy"}),
+                self_update_fn=None,
             )
             self.assertEqual(called_ops, [])
             ev_res = res_e["results"][0]
@@ -321,6 +323,7 @@ class ScoutAndAutopilotTests(unittest.TestCase):
                 dispatch_fn=lambda *a, **kw: {"state": "idle"},
                 deploy_fn=lambda *a, **kw: (called_ops.append("deploy") or {"state": "up_to_date"}),
                 watchdog_fn=lambda *a, **kw: (called_ops.append("watchdog") or {"state": "healthy"}),
+                self_update_fn=None,
             )
             self.assertEqual(called_ops, ["deploy"])
             self.assertEqual(res_exp["results"][0]["watchdog"], {"state": "skipped", "reason": "explicit_disabled"})
@@ -421,6 +424,15 @@ class ScoutAndAutopilotTests(unittest.TestCase):
             self.assertEqual((clone / "f.txt").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["state"], "up_to_date")
 
+            # linked worktree (.git file instead of .git directory) skips
+            wt_dir = root / "dev-infra-wt"
+            _git(clone, "worktree", "add", "-b", "wt-branch", str(wt_dir), "HEAD")
+            self.assertTrue((wt_dir / ".git").is_file())
+            self.assertEqual(
+                autopilot.sync_clean_dev_infra_checkout(wt_dir),
+                {"state": "skipped", "reason": "not_primary_checkout"},
+            )
+
             # diverged main skips
             (clone / "local.txt").write_text("local\n", encoding="utf-8")
             _git(clone, "add", "local.txt")
@@ -429,6 +441,80 @@ class ScoutAndAutopilotTests(unittest.TestCase):
             _git(seed, "commit", "-am", "v3")
             _git(seed, "push", "origin", "main")
             self.assertEqual(autopilot.sync_clean_dev_infra_checkout(clone)["reason"], "diverged")
+
+    def test_run_fleet_cycle_self_update_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            alpha = self._setup_repo(root, "alpha")
+            reg = root / "cfg/projects.json"
+            state_dir = root / "cfg/state"
+            fleet.register_project(alpha, registry_path=reg)
+
+            # Case 1: updated recorded in summary and persisted status.json
+            upd_payload = {"state": "updated", "from": "11111111", "to": "22222222"}
+            res_upd = autopilot.run_fleet_cycle(
+                registry_path=reg,
+                state_dir=state_dir,
+                skip_ops=True,
+                dispatch_fn=lambda *a, **kw: {"state": "idle"},
+                self_update_fn=lambda **kw: upd_payload,
+            )
+            self.assertEqual(res_upd["state"], "ok")
+            self.assertEqual(res_upd["self_update"], upd_payload)
+            status_disk = autopilot.read_status(state_dir)
+            self.assertEqual(status_disk["self_update"], upd_payload)
+
+            # Case 2: would_update recorded during dry_run=True
+            seen_dry: list[bool] = []
+            would_payload = {"state": "would_update", "from": "11111111", "to": "22222222"}
+
+            def _would_upd(**kw):
+                seen_dry.append(bool(kw.get("dry_run")))
+                return would_payload
+
+            res_dry = autopilot.run_fleet_cycle(
+                registry_path=reg,
+                state_dir=state_dir,
+                skip_ops=True,
+                dry_run=True,
+                dispatch_fn=lambda *a, **kw: {"state": "idle"},
+                self_update_fn=_would_upd,
+            )
+            self.assertEqual(seen_dry, [True])
+            self.assertEqual(res_dry["state"], "dry_run")
+            self.assertEqual(res_dry["self_update"], would_payload)
+
+            # Case 3: self_update_fn exception is isolated and dispatch still runs
+            dispatched: list[str] = []
+
+            def _boom(**kw):
+                raise RuntimeError("self-update failed")
+
+            res_err = autopilot.run_fleet_cycle(
+                registry_path=reg,
+                state_dir=state_dir,
+                skip_ops=True,
+                dispatch_fn=lambda r, **kw: (dispatched.append(Path(r).name) or {"state": "idle"}),
+                self_update_fn=_boom,
+            )
+            self.assertEqual(res_err["state"], "ok")
+            self.assertNotIn("self_update", res_err)
+            self.assertEqual(dispatched, ["alpha"])
+
+            # Case 4: self_update_fn=None disables self-update without invoking runner
+            def _fail_runner(*args, **kwargs):
+                raise AssertionError("runner must not be called")
+
+            res_none = autopilot.run_fleet_cycle(
+                registry_path=reg,
+                state_dir=state_dir,
+                skip_ops=True,
+                dispatch_fn=lambda *a, **kw: {"state": "idle"},
+                self_update_fn=None,
+                runner=_fail_runner,
+            )
+            self.assertEqual(res_none["state"], "ok")
+            self.assertNotIn("self_update", res_none)
 
 
 if __name__ == "__main__":

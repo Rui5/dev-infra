@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev_infra import config, deploy_watcher, init_project, live_checkout, ops_notify, watchdog
+from dev_infra import config, deploy_watcher, init_project, live_checkout, ops_notify, smoke, watchdog
 from dev_infra.fs import StorageError, write_exec_wrapper, write_launch_agent_plist
 
 
@@ -851,13 +851,191 @@ class OpsAndInitTests(unittest.TestCase):
             cert.symlink_to(ext_cert)
             self.assertIsNone(watchdog.resolve_health_ca_file(cfg))
 
-            # Reject parent-directory symlink traversal outside data_root
+            # Reject parent-directory symlink traversal outside data_root (auto and explicit)
             sym_exp.unlink()
             cert.unlink()
             (data_root / "config").rmdir()
             (data_root / "config").symlink_to(outside)
             (outside / "localhost.crt").write_text("dummy", encoding="utf-8")
             self.assertIsNone(watchdog.resolve_health_ca_file(cfg))
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg_exp))
+
+            # Missing explicit health_ca_file returns None
+            cfg_missing = _write_cfg({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": "missing.crt"})
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg_missing))
+
+            # Valid explicit absolute health_ca_file resolves directly
+            cfg_abs = _write_cfg({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": str(ext_cert)})
+            self.assertEqual(watchdog.resolve_health_ca_file(cfg_abs), ext_cert)
+
+            # Reject explicit absolute health_ca_file with symlinked parent directory
+            sym_parent = root / "sym-parent"
+            sym_parent.symlink_to(outside)
+            cfg_abs_sym_parent = _write_cfg(
+                {"health_url": "https://127.0.0.1:8443/health", "health_ca_file": str(sym_parent / "ext.crt")}
+            )
+            self.assertIsNone(watchdog.resolve_health_ca_file(cfg_abs_sym_parent))
+
+    def test_health_ca_file_config_validation_and_parsing(self) -> None:
+        with self.assertRaises(config.ConfigError):
+            config.validate_host_defaults_payload({"ops": {"health_ca_file": "config/localhost.crt"}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "svc"
+            data_root = root / "svc-data"
+            repo.mkdir()
+            (data_root / "config").mkdir(parents=True)
+            cert = data_root / "config" / "localhost.crt"
+            cert.write_text("dummy-cert", encoding="utf-8")
+            ext_cert = root / "ext.crt"
+            ext_cert.write_text("dummy-ext", encoding="utf-8")
+            fake_home = root / "fake-home"
+            (fake_home / "certs").mkdir(parents=True)
+
+            def _load(ops: dict) -> config.ProjectConfig:
+                (repo / ".dev-infra.json").write_text(
+                    json.dumps(
+                        {
+                            "project": "svc",
+                            "paths": {"worktree_root": str(root / "work"), "data_root": str(data_root)},
+                            "ops": ops,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return config.load_project_config(repo)
+
+            # Whitespace-only and empty string yield None and preserve auto-discovery
+            for blank in ("   ", ""):
+                cfg_blank = _load({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": blank})
+                self.assertIsNone(cfg_blank.ops.health_ca_file)
+                self.assertEqual(watchdog.resolve_health_ca_file(cfg_blank), cert)
+
+            # Non-string values raise ConfigError
+            for bad_val in (True, 123, ["config/localhost.crt"]):
+                with self.assertRaises(config.ConfigError):
+                    _load({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": bad_val})
+
+            # Absolute path preserved without resolving symlinks
+            cfg_abs = _load({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": str(ext_cert)})
+            self.assertEqual(cfg_abs.ops.health_ca_file, ext_cert)
+
+            # Tilde path expands against HOME
+            with patch.dict(os.environ, {"HOME": str(fake_home)}):
+                cfg_tilde = _load({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": "~/certs/ca.crt"})
+            self.assertEqual(cfg_tilde.ops.health_ca_file, fake_home / "certs" / "ca.crt")
+
+    def test_default_prober_ca_wiring_and_fail_closed(self) -> None:
+        os.environ["DEV_INFRA_DISABLE_EXTERNAL_NOTIFY"] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data_root = root / "svc-data"
+            (data_root / "config").mkdir(parents=True)
+            cert = data_root / "config" / "localhost.crt"
+            cert.write_text("dummy-cert", encoding="utf-8")
+
+            # watchdog.run_check and smoke.run_smoke default prober=None wiring
+            repo = root / "svc"
+            repo.mkdir()
+            def _write_svc_cfg(ops: dict) -> None:
+                (repo / ".dev-infra.json").write_text(
+                    json.dumps(
+                        {
+                            "project": "svc",
+                            "paths": {"worktree_root": str(root / "work"), "data_root": str(data_root)},
+                            "ops": ops,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            _write_svc_cfg({"health_url": "https://127.0.0.1:8443/health"})
+            with patch("dev_infra.watchdog.probe_health_url", return_value=(True, "HTTP 200")) as mock_probe:
+                wd_ok = watchdog.run_check(repo, dry_run=True)
+                self.assertEqual(wd_ok["state"], "healthy")
+                mock_probe.assert_called_once_with("https://127.0.0.1:8443/health", timeout=3.0, ca_file=cert)
+
+                mock_probe.reset_mock()
+                sm_ok = smoke.run_smoke(repo)
+                self.assertTrue(sm_ok["ok"])
+                self.assertEqual(sm_ok["mode"], "health_url")
+                mock_probe.assert_called_once_with("https://127.0.0.1:8443/health", timeout=3.0, ca_file=cert)
+
+            # Fail closed on missing explicit health_ca_file
+            _write_svc_cfg({"health_url": "https://127.0.0.1:8443/health", "health_ca_file": "missing.crt"})
+            with patch("dev_infra.watchdog.probe_health_url", return_value=(True, "HTTP 200")) as mock_probe:
+                wd_bad = watchdog.run_check(repo, dry_run=True)
+                mock_probe.assert_not_called()
+                self.assertEqual(wd_bad["state"], "dry_run_unhealthy")
+                self.assertIn("invalid_health_ca_file", wd_bad["detail"])
+
+                sm_bad = smoke.run_smoke(repo)
+                mock_probe.assert_not_called()
+                self.assertFalse(sm_bad["ok"])
+                self.assertIn("invalid_health_ca_file", sm_bad["detail"])
+
+            # deploy_watcher.run_poll default prober=None wiring and fail-closed rollback
+            origin = root / "origin.git"
+            _git(root, "init", "-b", "main", "--bare", str(origin))
+            app = root / "app"
+            app_data = root / "app-data"
+            (app_data / "config").mkdir(parents=True)
+            app_cert = app_data / "config" / "localhost.crt"
+            app_cert.write_text("dummy-cert", encoding="utf-8")
+            _git(root, "clone", str(origin), str(app))
+            _git(app, "checkout", "-b", "main")
+            _git(app, "config", "user.name", "Synthetic")
+            _git(app, "config", "user.email", "dev@example.invalid")
+            base_cfg = {
+                "project": "app",
+                "paths": {"worktree_root": str(root / "app-work"), "data_root": str(app_data)},
+                "verify": {"tier0": ["python3", "-c", "print('ok')"], "tier1": ["python3", "-c", "print('ok')"]},
+                "ops": {
+                    "health_url": "https://127.0.0.1:8443/health",
+                    "start_command": ["python3", "-c", "print('reloaded')"],
+                    "app_reload_paths": ["src/"],
+                },
+            }
+            (app / ".dev-infra.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+            (app / "src").mkdir()
+            (app / "src/app.py").write_text("v = 1\n", encoding="utf-8")
+            _git(app, "add", ".")
+            _git(app, "commit", "-m", "v1")
+            _git(app, "push", "-u", "origin", "main")
+
+            pusher = root / "pusher"
+            _git(root, "clone", "-b", "main", str(origin), str(pusher))
+            _git(pusher, "config", "user.name", "Synthetic")
+            _git(pusher, "config", "user.email", "dev@example.invalid")
+            (pusher / "src/app.py").write_text("v = 2\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v2")
+            _git(pusher, "push", "origin", "main")
+
+            daytime = datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc)
+            with patch("dev_infra.watchdog.probe_health_url", return_value=(True, "HTTP 200")) as mock_probe:
+                dp_ok = deploy_watcher.run_poll(app, now=daytime, health_retries=1, health_retry_delay=0.0)
+                self.assertEqual(dp_ok["state"], "reloaded")
+                mock_probe.assert_called_once_with("https://127.0.0.1:8443/health", timeout=3.0, ca_file=app_cert)
+
+            bad_cfg = json.loads(json.dumps(base_cfg))
+            bad_cfg["ops"]["health_ca_file"] = "missing.crt"
+            (pusher / ".dev-infra.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+            _git(pusher, "add", ".dev-infra.json")
+            _git(pusher, "commit", "-m", "configure missing ca")
+            _git(pusher, "push", "origin", "main")
+            _git(app, "pull", "--ff-only", "origin", "main")
+            (pusher / "src/app.py").write_text("v = 3\n", encoding="utf-8")
+            _git(pusher, "add", "src/app.py")
+            _git(pusher, "commit", "-m", "v3")
+            _git(pusher, "push", "origin", "main")
+
+            with patch("dev_infra.watchdog.probe_health_url", return_value=(True, "HTTP 200")) as mock_probe:
+                dp_bad = deploy_watcher.run_poll(app, now=daytime, health_retries=1, health_retry_delay=0.0)
+                mock_probe.assert_not_called()
+                self.assertEqual(dp_bad["state"], "rolled_back")
+                self.assertIn("invalid_health_ca_file", dp_bad["health"])
 
     def test_probe_health_url_uses_ca_file_and_catches_invalid_pem(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

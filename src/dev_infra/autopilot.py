@@ -139,8 +139,8 @@ def sync_clean_dev_infra_checkout(
 ) -> dict[str, Any]:
     """Fast-forward a clean primary dev-infra main checkout when origin/main advances."""
     root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
-    if not (root / ".git").exists():
-        return {"state": "skipped", "reason": "not_git_repo"}
+    if not (root / ".git").is_dir():
+        return {"state": "skipped", "reason": "not_primary_checkout"}
     br = runner(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, check=False, capture_output=True, text=True)
     if br.returncode != 0 or (br.stdout or "").strip() != "main":
         return {"state": "skipped", "reason": "not_on_main"}
@@ -268,7 +268,7 @@ def run_fleet_cycle(
                 "results": results,
                 "ts": _now_iso(),
             }
-            if self_upd.get("state") == "updated":
+            if self_upd.get("state") in {"updated", "would_update"}:
                 summary["self_update"] = self_upd
             if not dry_run:
                 atomic_private_json(status_path, summary)
